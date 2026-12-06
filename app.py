@@ -1044,7 +1044,8 @@ def domain_analysis():
         verified_rate = (verified / count) if count else 0.0
         level, state, grasp = judge_level(count, fill_rate)
         if count and verified_rate < 0.5 and level == 3:
-            level, state = 2, "追加調査"
+            # 確認済みの業務が半分未満なら、分析状態も業務把握も1段下げる（「追加調査」「一部」）
+            level, state, grasp = next((lv, st, gr) for lv, st, gr, _c, _f in C.ANALYSIS_LEVELS if lv == 2)
         rows.append(
             {
                 "domain": d,
