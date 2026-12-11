@@ -1628,6 +1628,60 @@ def survey_month_analysis(period, survey=None, loaded=None):
 
 
 # ----- 活動状況（開始 → 要求定義 → 要件定義 → 作成/伴走 → テスト → 確認 → 完了） -----
+# ===== 着手の順番と予定時期（順番待ちの案件を、着手優先度の高い順に並べる） =====
+START_CAPACITY_KEY = "starts_per_month"
+START_CAPACITY_DEFAULT = 2
+PRIORITY_RANK = {"高": 0, "中": 1, "低": 2}
+DETAIL_HIGH = 0.75
+
+
+def starts_per_month():
+    """1か月に着手できる件数（管理画面で変えられる。予定時期の目安の計算に使う）"""
+    try:
+        n = int(str(Setting.get(START_CAPACITY_KEY, START_CAPACITY_DEFAULT) or "").strip())
+    except ValueError:
+        n = START_CAPACITY_DEFAULT
+    return max(1, min(99, n))
+
+
+def start_queue(tasks=None):
+    """順番待ち（状態が「受付」）の案件を、着手する順に並べる: 着手優先度の高い順 → 月間の時間が長い順 → 登録の早い順"""
+    tasks = Task.query.filter(Task.status == "受付").all() if tasks is None else [t for t in tasks if t.status == "受付"]
+    return sorted(tasks, key=lambda t: (PRIORITY_RANK.get(t.ai_priority or "", 3), -(t.monthly_minutes or 0), t.created_at or datetime.max, t.id or 0))
+
+
+def start_month(rank, today=None):
+    """順番 rank（1 始まり）の案件に着手する月の目安。来月から、1か月に着手できる件数ずつ進む"""
+    today = today or datetime.now()
+    months = today.year * 12 + today.month - 1 + (rank - 1) // starts_per_month() + 1
+    return f"{months // 12}年{months % 12 + 1}月ごろ"
+
+
+def start_plan():
+    """順番待ちの案件ごとの着手順番と予定時期: {task.id: {"rank", "total", "month", "priority"}}。順番は Gr・役割で絞らず、全体で数える"""
+    queue = start_queue()
+    return {t.id: {"rank": i, "total": len(queue), "month": start_month(i), "priority": t.ai_priority or ""} for i, t in enumerate(queue, 1)}
+
+
+def start_plan_tip():
+    return ("順番は、AI が判定した着手優先度（高・中・低）の高い順です。同じ優先度なら月間の時間が長い順、それも同じなら登録の早い順に並べます。"
+            f"予定時期は、1か月に着手できる件数（いまは {starts_per_month()} 件）から計算した目安で、ほかの業務の登録や優先度の見直しで前後します。")
+
+
+def flow_detail(steps):
+    """聞き取った流れの具体さ（0〜1）。手順の数と、手順ごとに「何を受け取り・どこで・何を作ってだれに渡すか」が書けている割合"""
+    steps = [x for x in steps or [] if isinstance(x, dict) and str(x.get("action") or "").strip()]
+    if not steps:
+        return 0.0
+
+    def filled(x):
+        got = bool(step_receives(x) or str(x.get("input") or "").strip())
+        where = bool(str(x.get("system") or "").strip())
+        made = bool(str(x.get("output") or "").strip() or str(x.get("to") or "").strip())
+        return (got + where + made) / 3
+    return round(min(len(steps), 4) / 4 * 0.4 + sum(filled(x) for x in steps) / len(steps) * 0.6, 2)
+
+
 def board_data(tasks, done_limit=8):
     floor = datetime.min
 
@@ -1637,7 +1691,7 @@ def board_data(tasks, done_limit=8):
     active = sorted([t for t in tasks if t.status == "対応中"], key=lambda t: (t.stage_index, since(t)), reverse=True)
     hold = sorted([t for t in tasks if t.status == "保留"], key=since, reverse=True)
     done = sorted([t for t in tasks if t.status == "完了"], key=lambda t: t.completed_at or since(t), reverse=True)
-    waiting = sorted([t for t in tasks if t.status == "受付"], key=lambda t: t.created_at or floor, reverse=True)
+    waiting = start_queue(tasks)
     return {
         "active": active,
         "hold": hold,
@@ -4967,6 +5021,7 @@ FINALIZE_PROMPT = """あなたは製造部「PC定型業務ゼロ化プロジェ
 - 受けた案件をそのまま自動化しない。まずアウトプットと「なぜやるのか」を確認し、ECRS（排除・結合・入替・簡素化）でムリ・ムダ・ムラを取り除いてから、残る作業を自動化する。
 - 目的が不明、できたものの利用者が分からない業務は廃止候補。同じ情報を何度も入力している、同じものを複数人が作っている業務は結合候補。
 - AI の推定は改善チームが確認して確定する。断定せず、確認すべき点も示す。
+- priority は着手優先度。月間の時間・困りごとの大きさ・改善の効果の見込みに加えて、流れの具体さで決める。手順・受け取るもの・受け取り元・使うシステムやファイル名・できるもの・渡す相手が具体的に聞き取れていて、すぐ着手できる業務ほど高くする。手順が少ない、あいまい、「分からない」が多くて聞き直しが要る業務は 1 段下げる。
 - 勤務が「夜勤」「昼勤・夜勤の両方」の業務は、間接部門が不在の時間帯でも回る対策（自動配信、翌朝の確認に寄せる、引き継ぎ資料の自動作成など）を優先して考える。
 - 本人の希望（wish）が「なくしたい」なら目的と利用者の確認を最優先にし排除の案から、「減らしたい」なら結合・入替・簡素化の案を出して残る作業に自動化の手段を付け、「まずは相談したい」なら改善チームがヒアリングで聞くべき質問を用意する。
 - 使える道具: search_similar_tasks（登録済みの業務から似たものを探す。related はここで実際に見つかった業務名だけにする）、duplicate_outputs（同じできるものを複数人が作っている組）。結合の案はこの結果に基づいて書き、結果に無い業務名を作らない。道具は各1回まで。
@@ -5393,6 +5448,8 @@ def rule_analyze(task, candidate_tasks):
         priority = "中"
     else:
         priority = "低"
+    if priority != "高" and flow_detail(task.steps) >= DETAIL_HIGH:  # 流れが具体的に書けている業務は、すぐ着手できるので 1 段上げる
+        priority = "高" if priority == "中" else "中"
 
     summary = f"「{task.name}」は{task.frequency or '頻度不明'}の業務で、月間約 {fmt_num(minutes / 60, 1)} 時間。"
     if flags:
@@ -5456,6 +5513,7 @@ DEFAULT_SETTINGS = {
     "project_name": "PC定型業務ゼロ化プロジェクト",
     "ai_suggestions": "[]",
     "board_show_names": "1",
+    "starts_per_month": "2",
     "openai_api_url": "",
     "openai_api_key": "",
     "openai_model": "",
@@ -6716,7 +6774,7 @@ def api_task_create():
     if find_employee(r.emp_id) is None:
         register_member(r.emp_id, r.name, r.workplace_id, r.work_pattern, r.shift_team)
     db.session.commit()
-    return jsonify({"success": True, "task": _task_json(task), "first_impression": task.ai_extra_dict.get("first_impression") or "", **_state(r)})
+    return jsonify({"success": True, "task": _task_json(task), "first_impression": task.ai_extra_dict.get("first_impression") or "", "plan": start_plan().get(task.id), **_state(r)})
 
 
 # ===== 画面: 改善案件 =====
@@ -7248,6 +7306,7 @@ def save_settings():
     for key in ("project_name",):
         Setting.set(key, (request.form.get(key) or "").strip())
     Setting.set("board_show_names", "1" if request.form.get("board_show_names") else "0")
+    Setting.set(START_CAPACITY_KEY, str(max(1, min(99, _int_or(request.form.get(START_CAPACITY_KEY) or START_CAPACITY_DEFAULT, START_CAPACITY_DEFAULT)))))
     db.session.commit()
     flash("設定を保存しました。", "success")
     return redirect(url_for("admin.index"))
@@ -8147,13 +8206,14 @@ def index():
         workplaces=workplaces,
         selected_wp=selected,
         show_names=board_shows_names(),
+        plan=start_plan(),
     )
 
 @bp_board.route("/<int:task_id>")
 def task_detail(task_id):
     task = _get_or_404(Task, task_id)
     task_flow, task_legend = flow_view(build_task_flow(task, names=board_shows_names()))
-    return render_template("board/detail.html", task=task, task_flow=task_flow, task_legend=task_legend, show_names=board_shows_names())
+    return render_template("board/detail.html", task=task, task_flow=task_flow, task_legend=task_legend, show_names=board_shows_names(), plan=start_plan().get(task.id))
 
 def board_shows_names():
     return Setting.get("board_show_names", "1") != "0"
@@ -8864,6 +8924,7 @@ TEMPLATES = {
         <input class="form-check-input" type="checkbox" name="board_show_names" value="1" id="board-show-names" {% if settings.board_show_names != '0' %}checked{% endif %}>
         <label class="form-check-label small" for="board-show-names">活動状況に登録者の氏名を表示する（外すとGr・役割名のみ）</label>
       </div>
+      <div class="mb-2"><label class="form-label small mb-0" for="starts-per-month">1か月に着手できる件数{{ C.tip("順番待ちの案件の「着手の予定時期」の目安を計算するのに使います。順番が早い案件から、来月に N 件、その次の月に N 件…と割り当てます。") }}</label><input type="number" name="starts_per_month" id="starts-per-month" class="form-control form-control-sm" style="max-width: 7rem" min="1" max="99" value="{{ C.starts_per_month() }}"></div>
       <button class="btn btn-primary btn-sm">保存</button>
     </div></form>
 
@@ -9503,9 +9564,10 @@ TEMPLATES = {
   {% if b.waiting %}
   <ul class="pb-waiting">
     {% for t in b.waiting %}
+    {% set p = plan.get(t.id) %}
     <li>
-      <span class="text-truncate"><a href="{{ url_for('cases.detail' if current_user else 'board.task_detail', task_id=t.id) }}">{{ t.name }}</a></span>
-      <span class="pb-dim">{{ t.workplace.name if t.workplace else '' }}{% if show_names and t.respondent %} {{ t.respondent.name }}{% endif %}</span>
+      <span class="text-truncate">{% if p %}<span class="pb-rank" title="着手順番">{{ p.rank }}</span>{% endif %}<a href="{{ url_for('cases.detail' if current_user else 'board.task_detail', task_id=t.id) }}">{{ t.name }}</a></span>
+      <span class="pb-dim">{{ t.workplace.name if t.workplace else '' }}{% if show_names and t.respondent %} {{ t.respondent.name }}{% endif %}{% if p %}<span class="pb-when">着手予定 {{ p.month }}</span>{% endif %}</span>
     </li>
     {% endfor %}
   </ul>
@@ -9574,6 +9636,7 @@ TEMPLATES = {
 <div class="card mb-3"><div class="card-body">
   <h5 class="card-title">進み具合</h5>
   {{ stepper(task) }}
+  {% if plan %}<p class="mb-0 mt-2">着手順番 <b>{{ plan.rank }} 番目</b>（順番待ち {{ plan.total }} 件中）・着手の予定時期 <b>{{ plan.month }}</b>{{ C.tip(C.start_plan_tip()) }}</p>{% endif %}
   {% set note = task.progress_note or (task.result_note if task.status == '完了' else '') %}
   {% if note %}<p class="mb-0 mt-2">{{ note }}</p>{% endif %}
 </div></div>
@@ -11337,7 +11400,10 @@ TEMPLATES = {
 <div class="rq" id="rq">
   <div class="rq-top">
     <h1 class="rq-title">自動化したい業務を登録</h1>
-    <p class="rq-lead">チャットボットとの対話を通じて業務内容・業務フローを整理します。整理された内容は自動化したい業務として登録され、今後の自動化・業務改善の検討対象となります。所要時間は1件2〜3分。正確でなくて大丈夫、あとで改善チームが確認します。</p>
+    <div class="rq-intro">
+      <p class="rq-lead">AI と対話して、現在の業務の流れを登録しよう</p>
+      <p class="rq-sub">なるべく正確に、詳細に書けば書くほど、自動化の着手優先度を AI が高く判定します。</p>
+    </div>
   </div>
 
   <section class="card rq-card rq-sec" id="sec-person">
@@ -11423,6 +11489,11 @@ TEMPLATES = {
         <div class="rq-check"><i class="bi bi-check-lg"></i></div>
         <div class="fw-semibold" id="rq-result-title"></div>
         <div class="rq-impression" id="rq-impression"></div>
+        <div class="rq-plan d-none" id="rq-plan">
+          <div class="rq-plan-item"><div class="rq-plan-label">AI が判定した着手優先度</div><div class="rq-plan-value" id="rq-plan-priority"></div></div>
+          <div class="rq-plan-item"><div class="rq-plan-label">着手順番</div><div class="rq-plan-value" id="rq-plan-rank"></div><div class="rq-plan-note" id="rq-plan-total"></div></div>
+          <div class="rq-plan-item"><div class="rq-plan-label">着手の予定時期{{ C.tip(C.start_plan_tip()) }}</div><div class="rq-plan-value" id="rq-plan-month"></div></div>
+        </div>
         <div class="small text-muted mt-1">改善チームが内容を確認して連絡します。活動状況にも載ります。</div>
         <div class="d-flex flex-wrap justify-content-center gap-2 mt-3">
           <button type="button" class="btn btn-primary d-none" id="rq-next-monthly"></button>
@@ -13306,6 +13377,8 @@ body.flow-max-open { overflow: hidden; }
 .pb-waiting li:first-child { border-top: 0; }
 .pb-waiting a { color: inherit; text-decoration: none; }
 .pb-waiting a:hover { text-decoration: underline; }
+.pb-rank { display: inline-flex; align-items: center; justify-content: center; min-width: 1.6rem; height: 1.6rem; margin-right: 0.6rem; padding: 0 0.35rem; border-radius: 999px; background: #eef1f4; color: var(--ui-text-2); font-size: 0.8rem; font-weight: 700; }
+.pb-when { margin-left: 0.75rem; white-space: nowrap; }
 .pb-dim { color: #6c757d; white-space: nowrap; font-size: 0.88rem; }
 /* タブレット以下: 1列に積む */
 @media (max-width: 991.98px) {
@@ -13879,7 +13952,14 @@ summary { transition: color 0.15s ease; }
 .fe-cls-dupout .fe-text { transform: skewX(6deg); }
 
 /* ---- 自動化したい業務を登録: 業務の選択・月次アンケートからの続き・AI との聞き取り ---- */
-.rq-lead { color: var(--ui-text-2); margin: 0.25rem 0 0; max-width: 46rem; }
+.rq-intro { flex: 1 1 100%; }
+.rq-lead { margin: 0.25rem 0 0; font-size: 1.05rem; font-weight: 600; }
+.rq-sub { margin: 0.2rem 0 0; font-size: 0.9rem; color: var(--ui-text-2); }
+.rq-plan { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.6rem; margin: 0.9rem auto 0.6rem; }
+.rq-plan-item { min-width: 10rem; padding: 0.6rem 1rem; border-radius: var(--ui-radius-sm); background: var(--ui-fill); }
+.rq-plan-label { font-size: 0.78rem; color: var(--ui-text-2); }
+.rq-plan-value { font-size: 1.25rem; font-weight: 700; line-height: 1.4; }
+.rq-plan-note { font-size: 0.75rem; color: var(--ui-text-2); }
 .rq-registered { display: flex; flex-direction: column; gap: 0.25rem; margin-bottom: 0.75rem; }
 .rq-reg { display: flex; align-items: center; gap: 0.5rem; padding: 0.35rem 0.6rem; background: var(--ui-fill); border-radius: var(--ui-radius-sm); }
 .rq-reg-name { font-weight: 600; }
@@ -14677,6 +14757,14 @@ summary { transition: color 0.15s ease; }
     finalBox.classList.add("d-none");
     $("rq-result-title").textContent = "「" + j.task.name + "」を登録しました（月 約 " + j.task.hours + " 時間）";
     $("rq-impression").textContent = j.first_impression || "";
+    var plan = j.plan || null;  // 着手順番と予定時期（順番待ちの中での位置）
+    $("rq-plan").classList.toggle("d-none", !plan);
+    if (plan) {
+      $("rq-plan-priority").textContent = plan.priority || "－";
+      $("rq-plan-rank").textContent = plan.rank + " 番目";
+      $("rq-plan-total").textContent = "順番待ち " + plan.total + " 件中";
+      $("rq-plan-month").textContent = plan.month;
+    }
     resultBox.classList.remove("d-none");
     resultBox.scrollIntoView({ behavior: "smooth", block: "center" });
     conv = null;
