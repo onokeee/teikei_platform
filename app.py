@@ -5484,6 +5484,7 @@ DEFAULT_WORKPLACES = ["製造1課", "製造2課", "組立課", "検査・品質�
 
 DEFAULT_SETTINGS = {
     "project_name": "PC定型業務ゼロ化プロジェクト",
+    "project_subtitle": "定型作業・判断する業務を自動化しよう",
     "ai_suggestions": "[]",
     "board_show_names": "1",
     "starts_per_month": "2",
@@ -7229,7 +7230,7 @@ def index():
 
 @bp_admin.post("/settings")
 def save_settings():
-    for key in ("project_name",):
+    for key in ("project_name", "project_subtitle"):
         Setting.set(key, (request.form.get(key) or "").strip())
     Setting.set("board_show_names", "1" if request.form.get("board_show_names") else "0")
     Setting.set(START_CAPACITY_KEY, str(max(1, min(99, _int_or(request.form.get(START_CAPACITY_KEY) or START_CAPACITY_DEFAULT, START_CAPACITY_DEFAULT)))))
@@ -8836,6 +8837,7 @@ TEMPLATES = {
     <form method="post" action="{{ url_for('admin.save_settings') }}" class="card mb-3"><div class="card-body">
       <h5 class="card-title">プロジェクト設定</h5>
       <div class="mb-2"><label class="form-label small mb-0">ポータル名</label><input type="text" name="project_name" class="form-control form-control-sm" value="{{ settings.project_name }}"></div>
+      <div class="mb-2"><label class="form-label small mb-0" for="project-subtitle">サブタイトル{{ C.tip("画面の左上、プロジェクト名の下に小さく出す一言です。空にすると出しません。") }}</label><input type="text" name="project_subtitle" id="project-subtitle" class="form-control form-control-sm" maxlength="40" value="{{ settings.project_subtitle }}"></div>
       <div class="form-check mb-2">
         <input class="form-check-input" type="checkbox" name="board_show_names" value="1" id="board-show-names" {% if settings.board_show_names != '0' %}checked{% endif %}>
         <label class="form-check-label small" for="board-show-names">活動状況に登録者の氏名を表示する（外すとGr・役割名のみ）</label>
@@ -8960,7 +8962,7 @@ TEMPLATES = {
 <header class="app-header sticky-top">
 <nav class="navbar navbar-expand-xl app-nav">
   <div class="container">
-    <a class="navbar-brand" href="{{ url_for('main.index' if current_user else 'board.index') }}"><span class="brand-mark">0</span>PC定型業務ゼロ化プロジェクト</a>
+    <a class="navbar-brand" href="{{ url_for('main.index' if current_user else 'board.index') }}"><span class="brand-mark">0</span><span class="brand-text"><span class="brand-name">PC定型業務ゼロ化プロジェクト</span>{% if settings.project_subtitle %}<span class="brand-sub">{{ settings.project_subtitle }}</span>{% endif %}</span></a>
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#nav" aria-label="メニュー">
       <span class="navbar-toggler-icon"></span>
     </button>
@@ -13339,6 +13341,8 @@ hr { border-color: var(--ui-line); opacity: 1; }
 }
 .app-nav .navbar-brand { display: inline-flex; align-items: center; gap: 0.55rem; font-weight: 700; letter-spacing: -0.02em; color: var(--ui-text); font-size: 1rem; }
 .app-nav .navbar-brand:hover { color: var(--ui-text); text-decoration: none; }
+.brand-text { display: inline-flex; flex-direction: column; justify-content: center; line-height: 1.2; }
+.brand-sub { font-size: 0.68rem; font-weight: 500; letter-spacing: 0; color: var(--ui-text-2); white-space: nowrap; }
 .brand-mark { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 8px; background: linear-gradient(135deg, var(--c-blue), var(--c-indigo)); color: #fff; font-weight: 800; font-size: 0.95rem; font-family: "Inter", sans-serif; letter-spacing: 0; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.15); }
 .app-nav .nav-link { color: var(--ui-text); font-weight: 500; border-radius: 999px; white-space: nowrap; }
 .app-nav .nav-link:hover { color: var(--ui-text); background: rgba(0, 0, 0, 0.05); text-decoration: none; }
