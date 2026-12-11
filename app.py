@@ -64,7 +64,7 @@ def split_list(value):
 def join_list(values):
     return SEP.join([v for v in values if v])
 
-# ---- パートB 検討する業務（1業務ごと） ----
+# ---- B 登録する業務（1業務ごと） ----
 OUTPUT_USERS = ["自分", "職場内", "上司", "他部署", "顧客・社外", "分からない"]
 INPUT_SOURCES = ["生産管理システム", "品質システム", "設備データ", "紙の帳票", "メール", "他のExcel", "人から聞く", "その他"]
 TOOLS = ["Excel", "Access", "メール", "社内システム", "紙", "VBA・マクロ", "RPA", "その他"]
@@ -146,20 +146,15 @@ BUILD_STAGE_SELF = "伴走"
 # ---- 案件候補・改善意欲の判定 ----
 CANDIDATE_WISHES = {"なくしたい", "減らしたい"}
 UNKNOWN_ANSWERS = {"不明", "分からない", "わからない", "未確認", "未定"}
-SELF_IMPROVE_POSITIVE = {SELF_IMPROVE_YES, "取り組みたい", "教えてもらえれば取り組みたい"}
+SELF_IMPROVE_POSITIVE = {SELF_IMPROVE_YES}
 STANCE_MONTHS = 6
 
-# ---- AI分析のフラグ ----
+# ---- AI分析（フラグ・改善案の項目） ----
 AI_FLAGS = ["目的不明", "廃止候補", "統合候補", "重複入力候補", "自動化候補", "判断業務", "要ヒアリング"]
 AI_PLAN_KEYS = ("tobe_steps", "saving_minutes_per_month", "hearing_questions")
 
 # ---- 月次アンケート（voiceloop 方式: 月度ごとの設問セット。基本設問は毎月同じで KPI につなぐ） ----
-SHIFTS_PER_MONTH = 20
-
-
-def shifts_per_month(pattern=None):
-    return SHIFTS_PER_MONTH
-
+SHIFTS_PER_MONTH = 20  # 1か月の出勤日数の目安（1シフトあたりの時間 × これ ＝ 月間時間）
 MONTHLY_HOURS_OPTIONS = {
     "15分未満": 0.125, "15〜30分": 0.375, "30〜45分": 0.625, "45分〜1時間": 0.875, "1〜1.5時間": 1.25,
     "1.5〜2時間": 1.75, "2〜3時間": 2.5, "3〜4時間": 3.5, "4〜6時間": 5.0, "6時間以上": 7.0,
@@ -404,15 +399,12 @@ class Task(db.Model):
 
     @property
     def unknown_required(self):
-        out = []
-        for key, label in C.REQUIRED_FIELDS:
-            if key == "purpose" and (self.purpose or "").strip() and self.purpose_unknown:
-                out.append(label)
-            elif key == "output" and (self.output or "").strip() in C.UNKNOWN_ANSWERS:
-                out.append(label)
-            elif key == "output_users" and self.output_users_list and set(self.output_users_list) <= {"分からない"}:
-                out.append(label)
-        return out
+        unknown = {
+            "purpose": (self.purpose or "").strip() and self.purpose_unknown,
+            "output": (self.output or "").strip() in C.UNKNOWN_ANSWERS,
+            "output_users": self.output_users_list and set(self.output_users_list) <= {"分からない"},
+        }
+        return [label for key, label in C.REQUIRED_FIELDS if unknown.get(key)]
 
     @property
     def missing_required(self):
@@ -481,13 +473,16 @@ class Task(db.Model):
         dates = {"start": self.created_at}
         for log in self.stage_logs:
             dates[log.stage] = log.at
-        if self.stage_at and self.stage_key not in dates:
-            dates[self.stage_key] = self.stage_at
         return dates
 
     @property
     def stage_since(self):
-        return self.stage_at or self.stage_dates.get(self.stage_key) or self.created_at
+        return self.stage_at or self.created_at
+
+    @property
+    def board_note(self):
+        """活動状況に出すひとこと（進み具合のメモ。なければ、完了した案件は結果のメモ）"""
+        return self.progress_note or (self.result_note if self.status == "完了" else "")
 
     def set_stage(self, key, by=""):
         if key not in C.STAGE_INDEX:
@@ -839,7 +834,7 @@ def clean_team(pattern, team):
 def remember_person(emp_id, name=None, workplace_id=None, work_pattern=None, shift_team=None):
     emp = find_employee(emp_id)
     if emp is None:
-        return False
+        return
     if name and emp.name != name:
         emp.name = name
     if workplace_id:
@@ -847,15 +842,14 @@ def remember_person(emp_id, name=None, workplace_id=None, work_pattern=None, shi
     if work_pattern in C.WORK_PATTERNS:
         emp.work_pattern = work_pattern
         emp.shift_team = clean_team(work_pattern, shift_team)
-    return True
 
 def register_member(emp_id, name="", workplace_id=None, work_pattern="", shift_team=""):
     if not norm_emp_id(emp_id):
-        return False
+        return
     if find_employee(emp_id) is None:
         db.session.add(Employee(emp_id=norm_emp_id(emp_id), name=name or "", source="answer"))
         db.session.flush()
-    return remember_person(emp_id, name, workplace_id, work_pattern, shift_team)
+    remember_person(emp_id, name, workplace_id, work_pattern, shift_team)
 
 def newest_period(emp_id):
     if not emp_key(emp_id):
@@ -885,6 +879,18 @@ def previous_choice(emp_id):
 
 # ===== 集計・KPI・次アクション提案 =====
 # ----- KPI・ダッシュボードのグラフ -----
+def time_totals(tasks):
+    """月間時間の合計・削減時間・年間削減工数（時間）と削減率。ダッシュボードと活動状況の成果で同じ数え方にする"""
+    total = sum(t.monthly_minutes or 0 for t in tasks)
+    saved = sum(t.saved_minutes for t in tasks)
+    return {
+        "total_hours": total / 60.0,
+        "saved_hours": saved / 60.0,
+        "saved_annual_hours": saved * 12 / 60.0,
+        "reduction_rate": (saved / total * 100.0) if total else 0.0,
+    }
+
+
 def kpis():
     tasks = Task.query.all()
     people = dx_people()
@@ -893,8 +899,6 @@ def kpis():
     m_stats = member_stats(member_rows(), m_periods)
     latest = m_stats[m_periods[-1]] if m_periods else None
 
-    total_minutes = sum(t.monthly_minutes or 0 for t in tasks)
-    saved_minutes = sum(t.saved_minutes for t in tasks)
     completed = [t for t in tasks if t.status == "完了"]
     status_counts = Counter(t.status for t in tasks)
     sufficient = [t for t in tasks if t.is_sufficient]
@@ -911,9 +915,7 @@ def kpis():
         "response_period": period_label(m_periods[-1]) if m_periods else "",
         "response_answered": latest["answered"] if latest else 0,
         "response_members": latest["members"] if latest else 0,
-        "total_hours": total_minutes / 60.0,
-        "saved_annual_hours": saved_minutes * 12 / 60.0,
-        "reduction_rate": (saved_minutes / total_minutes * 100.0) if total_minutes else 0.0,
+        **time_totals(tasks),
         "status_counts": status_counts,
         "completed_count": len(completed),
         "candidate_count": len(candidates),
@@ -995,10 +997,10 @@ def name_sort_key(name):
     text = unicodedata.normalize("NFKC", name or "").lower()
     return "".join(chr(ord(ch) - 0x60) if "ァ" <= ch <= "ヶ" else ch for ch in text)
 
-def candidate_tasks(limit=None):
+def candidate_tasks(limit):
     tasks = [t for t in Task.query.all() if t.is_candidate]
     tasks.sort(key=lambda t: t.monthly_minutes or 0, reverse=True)
-    return tasks[:limit] if limit else tasks
+    return tasks[:limit]
 
 _NORMALIZE_RE = re.compile(r"[\s　（）()・,、。.／/\-−―「」『』]")
 
@@ -1156,7 +1158,7 @@ def person_stance(emp_id):
             .order_by(MonthlyResponse.period.desc(), MonthlyResponse.id.desc()).all())
     return latest_stance(rows)
 
-# ----- DX人財情報 -----
+# ----- 人財（回答した人ごとの意欲・自主改善。人財一覧・ダッシュボード・出力で使う） -----
 def _positive(last_check, stance, stance_row):
     if last_check is not None and (stance_row is None or last_check >= (stance_row.created_at or datetime.min)):
         return True
@@ -1305,8 +1307,8 @@ def _merge_spans(spans):
             out.append([start, end])
     return out
 
-def set_member_excluded(emp, excluded, now=None):
-    now = now or datetime.now()
+def set_member_excluded(emp, excluded):
+    now = datetime.now()
     if excluded and emp.active is not False:
         emp.active, emp.excluded_at = False, now
     elif not excluded and emp.active is False:
@@ -1356,7 +1358,7 @@ def _responses_by_period():
     return periods, {p: by_period[p] for p in periods}
 
 def _hours_month(responses):
-    return sum(r.hours_shift * C.shifts_per_month(r.work_pattern) for r in responses)
+    return sum(r.hours_shift * C.SHIFTS_PER_MONTH for r in responses)
 
 
 def monthly_question_stats(survey, responses):
@@ -1424,7 +1426,7 @@ def _member_groups(dim, row):
         return [row["workplace"] or "未設定"]
     return survey_pattern_groups(row["work_pattern"], row["shift_team"])
 
-def _survey_group_names(dim, responses=(), member=()):
+def _survey_group_names(dim, responses, member):
     if dim != "wp":
         return list(C.SURVEY_PATTERN_ORDER)
     names = [w.name for w in _workplaces()]
@@ -1477,7 +1479,7 @@ def _transition(prev_rs, rs, of, order):
     used = [x for x in order if any(x in pair for pair in counts)]
     return {"labels": used, "rows": [[counts.get((a, b), 0) for b in used] for a in used]}
 
-def survey_mentioned_tasks(rs, limit=SURVEY_TASK_ROWS):
+def survey_mentioned_tasks(rs):
     """回答で挙げられた業務名（行っている・なくしたい）。人数・なくしたい人数・挙げた月数・主な Gr・役割・登録の有無"""
     vocab = map_vocab()
     registered = {k for t in Task.query.all() for k in task_name_keys(t, vocab)}
@@ -1501,7 +1503,7 @@ def survey_mentioned_tasks(rs, limit=SURVEY_TASK_ROWS):
              "wps": "・".join(w for w, _n in x["wps"].most_common(3)), "registered": pending_key(x["name"], vocab) in registered}
             for x in found.values()]
     rows.sort(key=lambda x: (-x["people"], -x["wants"], x["name"]))
-    return {"rows": rows[:limit], "total": len(rows), "registered": sum(1 for x in rows if x["registered"])}
+    return {"rows": rows[:C.SURVEY_TASK_ROWS], "total": len(rows), "registered": sum(1 for x in rows if x["registered"])}
 
 def survey_question_trends(periods, by_period=None):
     """選択式の設問ごとの、月度ごとの選択肢の割合（基本設問と、追加した設問）。時間は30分・1時間・2時間・4時間の区切りにまとめる"""
@@ -1567,7 +1569,7 @@ def survey_trend_analysis(periods, loaded=None):
         changes = survey_person_changes(prs, rs)
         hours_by = Counter()
         for r in rs:
-            hours_by[r.work_pattern if r.work_pattern in C.WORK_PATTERNS else "未設定"] += r.hours_shift * C.shifts_per_month(r.work_pattern)
+            hours_by[r.work_pattern if r.work_pattern in C.WORK_PATTERNS else "未設定"] += r.hours_shift * C.SHIFTS_PER_MONTH
         m.update(period=p, label=period_label(p), first_time=len(keys - seen), continued=len(keys & pkeys),
                  stopped=len(pkeys - keys), change_down=changes["down"], change_same=changes["same"], change_up=changes["up"],
                  hours_by_pattern={k: round_half_up(hours_by.get(k, 0.0), 1) for k in list(C.WORK_PATTERNS) + ["未設定"]})
@@ -1605,7 +1607,6 @@ def survey_month_analysis(period, survey=None, loaded=None):
     }
 
 
-# ----- 活動状況（開始 → 要求定義 → 要件定義 → 作成/伴走 → テスト → 確認 → 完了） -----
 # ===== 着手の順番と予定時期（順番待ちの案件を、着手優先度の高い順に並べる） =====
 START_CAPACITY_KEY = "starts_per_month"
 START_CAPACITY_DEFAULT = 2
@@ -1660,6 +1661,7 @@ def flow_detail(steps):
     return round(min(len(steps), 4) / 4 * 0.4 + sum(filled(x) for x in steps) / len(steps) * 0.6, 2)
 
 
+# ----- 活動状況のボード（開始 → 要求定義 → 要件定義 → 作成/伴走 → テスト → 確認 → 完了。順番待ちは着手の順） -----
 def board_data(tasks, done_limit=8):
     floor = datetime.min
 
@@ -1814,8 +1816,7 @@ def _clean_vocab(data):
                 row["user"] = r.get("user") if r.get("user") in USER_CHOICES else (defaults[key]["user"] if key in defaults else "")
             if group == "media":
                 row["shape"] = r.get("shape") if r.get("shape") in SHAPE_CHOICES else "doc"
-                method = r.get("method") if "method" in r else (defaults[key].get("method", "") if key in defaults else "")
-                row["method"] = str(method or "")[:20]
+                row["method"] = str(r.get("method") or "")[:20]
             if group == "methods":
                 row["kind"] = r.get("kind") if r.get("kind") in METHOD_KIND_CHOICES else "channel"
                 row["direction"] = r.get("direction") if r.get("direction") in DIRECTION_CHOICES else ""
@@ -2461,7 +2462,7 @@ class Diagram:
             lines.append(f'  click {i} "{url}" "{esc(tip)}"')
         return "\n".join(lines)
 
-    # ---- グラフ JSON（エディタ・保存用） ----
+    # ---- グラフ JSON（手修正を重ねる前の自動生成の図） ----
     def to_graph(self):
         nodes = []
         for i, n in self.nodes.items():
@@ -2483,7 +2484,7 @@ class Diagram:
                     "source": "auto", "reversed": False, "label_edited": False,
                 }
             )
-        return {"schema": 2, "nodes": nodes, "edges": edges, "suppressed_nodes": [], "suppressed_edges": [], "view": None}
+        return {"nodes": nodes, "edges": edges}
 
 def _node_type(n):
     return n.get("type") if n.get("type") in ("work", "info") else CLS_TYPE.get(n.get("cls"), "work")
@@ -2491,7 +2492,12 @@ def _node_type(n):
 def _cls_for(cls, ntype):
     return cls if CLS_TYPE.get(cls) == ntype else ("source" if ntype == "info" else "work")
 
+def shown_pair(e):
+    """線の見えている向き（出どころ, 行き先）。向きを反転した線は to から from へ"""
+    return (e.get("to"), e.get("from")) if e.get("reversed") else (e.get("from"), e.get("to"))
+
 def graph_to_diagram(graph):
+    """手修正を重ねた図（merge_graph の結果）を、閲覧用の流れ図にする"""
     d = Diagram("LR")
     for n in graph.get("nodes", []):
         ntype = _node_type(n)
@@ -2503,14 +2509,11 @@ def graph_to_diagram(graph):
             d.nodes[n["id"]]["same"] = True
         if n.get("url"):
             d.click(n["id"], n["url"], "案件詳細を開く")
-    types = {i: x["type"] for i, x in d.nodes.items()}
     for e in graph.get("edges", []):
-        a, b = (e["to"], e["from"]) if e.get("reversed") else (e["from"], e["to"])
-        if a not in types or b not in types:
-            continue
-        kind = e.get("type") if e.get("type") in ("work", "info") else ("work" if types[a] == "work" and types[b] == "work" else "info")
-        d.edge(a, b, kind, e.get("label") or "", e.get("method") or "", e.get("handoff") or "", bool(e.get("show_method")), bool(e.get("inferred")) or (types[a] == "info" and types[b] == "info"), note=e.get("note") or "", method_guess=bool(e.get("method_guess")),
-               method_edited=bool(e.get("method_edited")))
+        a, b = shown_pair(e)
+        if a in d.nodes and b in d.nodes:
+            d.edge(a, b, e["type"], e.get("label") or "", e.get("method") or "", e.get("handoff") or "", bool(e.get("show_method")), bool(e.get("inferred")), note=e.get("note") or "",
+                   method_guess=bool(e.get("method_guess")), method_edited=bool(e.get("method_edited")))
     return d.derive_roles()
 
 
@@ -2637,7 +2640,6 @@ def merge_graph(auto, saved):
                 m["handoff"], m["handoff_edited"] = se.get("handoff"), True
         edges.append(m)
         seen.add(e["id"])
-    shown_pair = lambda e: (e["to"], e["from"]) if e.get("reversed") else (e["from"], e["to"])
     pairs = {shown_pair(e) for e in edges}  # 見えている向きで重複を見る
     fed = defaultdict(set)
     for e in edges:
@@ -2646,10 +2648,8 @@ def merge_graph(auto, saved):
     for se in saved_edges:
         if se.get("source") != "manual" or se.get("id") in seen:
             continue
-        a, b = redirect.get(se.get("from"), se.get("from")), redirect.get(se.get("to"), se.get("to"))
-        orig_b = se.get("to")
-        if se.get("reversed"):
-            a, b, orig_b = b, a, se.get("from")  # 向きを反転した手の線は、見えている向きにそろえる（同じ向きの自動の線と重複させない）
+        a, orig_b = shown_pair(se)  # 向きを反転した手の線は、見えている向きにそろえる（同じ向きの自動の線と重複させない）
+        a, b = redirect.get(a, a), redirect.get(orig_b, orig_b)
         tid = _task_id_of(a)
         # 相手の箱が消えて別の箱に付け替わったときだけ、同じだれの自分の箱へ寄せる（今もある箱へ引いた線はそのまま）
         if tid and orig_b not in by_id and b in by_id and by_id[b].get("source") == "auto" and by_id[b].get("cls") == "work" and b not in fed[tid] and normalize_text(by_id[b].get("who")):
@@ -2659,8 +2659,7 @@ def merge_graph(auto, saved):
         m = dict(se, id=f"{a}->{b}", auto_method="", auto_show_method=False, auto_method_guess=False, method_guess=False, auto_handoff="", reversed=False, **{"from": a, "to": b})
         if m.get("method") and not vocab_row("methods", m["method"]):
             m["method"], m["show_method"], m["method_edited"] = "", False, False
-        ta, tb = by_id[a].get("type"), by_id[b].get("type")
-        m["type"] = "work" if ta == "work" and tb == "work" else (m.get("type") if m.get("type") in ("work", "info") else "info")
+        m["type"] = "work" if by_id[a].get("type") == "work" and by_id[b].get("type") == "work" else "info"
         edges.append(m)
         seen.add(m["id"])
         pairs.add((a, b))
@@ -2722,7 +2721,7 @@ def sanitize_graph(data):
         )
     view = data.get("view") if isinstance(data.get("view"), dict) else None
     return {
-        "schema": 2, "nodes": nodes, "edges": edges,
+        "nodes": nodes, "edges": edges,
         "suppressed_nodes": [str(x)[:80] for x in (data.get("suppressed_nodes") or [])][:2000],
         "suppressed_edges": [str(x)[:170] for x in (data.get("suppressed_edges") or [])][:4000],
         "view": {"x": _num(view.get("x")) or 0, "y": _num(view.get("y")) or 0, "zoom": _num(view.get("zoom")) or 1} if view else None,
@@ -3208,49 +3207,48 @@ def writeback_candidates(saved, tasks_by_id):
         return (node_of(node_id).get("text") or "").strip()
 
     for n in saved.get("nodes", []):
-        if n.get("text_edited") and str(n.get("id", "")).startswith("t"):
-            t = task_of(n["id"])
-            new = (n.get("text") or "").strip()
-            if t and new and new != t.name:
-                key, refs, partial = pending_key(t.name), [], []
-                for o in tasks_by_id.values():
-                    if o.id == t.id:
-                        continue
-                    for f in ("prev_task", "next_task"):
-                        for p in task_names(getattr(o, f)):
-                            if pending_key(p) == key:
-                                refs.append((o, f))
-                            elif _mentions(p, t.name):
-                                partial.append((o, f, p))
-                refs = list(dict.fromkeys(refs))
-                text = f"業務名「{t.name}」を「{new}」に変更"
-                if refs:
-                    text += "（" + "、".join(dict.fromkeys(f"「{o.name}」" for o, _ in refs)) + f"の前後の業務に書いた「{t.name}」も直す）"
+        t = task_of(n.get("id")) if n.get("text_edited") else None
+        new = (n.get("text") or "").strip()
+        if t and new and new != t.name:
+            key, refs, partial = pending_key(t.name), [], []
+            for o in tasks_by_id.values():
+                if o.id == t.id:
+                    continue
+                for f in ("prev_task", "next_task"):
+                    for p in task_names(getattr(o, f)):
+                        if pending_key(p) == key:
+                            refs.append((o, f))
+                        elif _mentions(p, t.name):
+                            partial.append((o, f, p))
+            refs = list(dict.fromkeys(refs))
+            text = f"業務名「{t.name}」を「{new}」に変更"
+            if refs:
+                text += "（" + "、".join(dict.fromkeys(f"「{o.name}」" for o, _ in refs)) + f"の前後の業務に書いた「{t.name}」も直す）"
+            cands.append(
+                {
+                    "id": f"rename:{t.id}", "task_id": t.id, "text": text,
+                    "ops": [{"task_id": t.id, "field": "name", "action": "set", "value": new, "old": t.name}]
+                           + [{"task_id": o.id, "field": f, "action": "rename", "old": t.name, "value": new} for o, f in refs],
+                }
+            )
+            for o, f, p in partial:
+                to = p.replace(t.name, new) if t.name in p else new
+                side = "前の業務" if f == "prev_task" else "後の業務"
                 cands.append(
                     {
-                        "id": f"rename:{t.id}", "task_id": t.id, "text": text,
-                        "ops": [{"task_id": t.id, "field": "name", "action": "set", "value": new, "old": t.name}]
-                               + [{"task_id": o.id, "field": f, "action": "rename", "old": t.name, "value": new} for o, f in refs],
+                        "id": f"rename:{t.id}:{o.id}:{f}:{nid('r', p)}", "task_id": o.id, "checked": False,
+                        "text": f"「{o.name}」の{side}に書いた「{p}」を「{to}」に直す（業務名「{t.name}」と名前の一部だけが同じなので、選んだときだけ直す）",
+                        "ops": [{"task_id": o.id, "field": f, "action": "rename", "old": p, "value": to}],
                     }
                 )
-                for o, f, p in partial:
-                    to = p.replace(t.name, new) if t.name in p else new
-                    side = "前の業務" if f == "prev_task" else "後の業務"
-                    cands.append(
-                        {
-                            "id": f"rename:{t.id}:{o.id}:{f}:{nid('r', p)}", "task_id": o.id, "checked": False,
-                            "text": f"「{o.name}」の{side}に書いた「{p}」を「{to}」に直す（業務名「{t.name}」と名前の一部だけが同じなので、選んだときだけ直す）",
-                            "ops": [{"task_id": o.id, "field": f, "action": "rename", "old": p, "value": to}],
-                        }
-                    )
 
     for e in saved.get("edges", []):
         if e.get("source") != "manual":
             continue
-        a, b = (e["to"], e["from"]) if e.get("reversed") else (e["from"], e["to"])
+        a, b = shown_pair(e)
         ta, tb = task_of(a), task_of(b)
         na, nb = node_of(a), node_of(b)
-        if ta and tb and ta.id != tb.id and a.startswith("t") and b.startswith("t"):
+        if ta and tb and ta.id != tb.id:
             cands.append(
                 {
                     "id": f"seq:{ta.id}:{tb.id}", "task_id": ta.id, "link": f"{a}->{b}",
@@ -3261,7 +3259,7 @@ def writeback_candidates(saved, tasks_by_id):
                     ],
                 }
             )
-        elif tb and not ta and b.startswith("t"):
+        elif tb and not ta:
             src = text_of(a)
             if na.get("type") == "info":
                 if not src or src in PLACEHOLDER_TEXTS or src.endswith("（名前未確認）"):
@@ -3312,7 +3310,7 @@ def writeback_candidates(saved, tasks_by_id):
             continue
         a, b = str(eid).split("->", 1)
         ta, tb = task_of(a), task_of(b)
-        if ta and tb and ta.id != tb.id and a.startswith("t") and b.startswith("t"):
+        if ta and tb and ta.id != tb.id:
             if mentions_task(ta.next_task, tb.name) or mentions_task(tb.prev_task, ta.name):
                 cands.append(
                     {
@@ -3324,11 +3322,11 @@ def writeback_candidates(saved, tasks_by_id):
                         ],
                     }
                 )
-        elif ta and a.startswith("t") and node_of(b).get("cls") == "pending" and _pending_name(text_of(b)):
+        elif ta and node_of(b).get("cls") == "pending" and _pending_name(text_of(b)):
             name = _pending_name(text_of(b))
             cands.append({"id": f"unnext:{ta.id}:{b}", "task_id": ta.id, "unlink": f"{a}->{b}", "text": f"「{ta.name}」の後の業務から「{name}」を外す",
                           "ops": [{"task_id": ta.id, "field": "next_task", "action": "remove", "value": name, "exact": True}]})
-        elif tb and b.startswith("t") and node_of(a).get("cls") == "pending" and _pending_name(text_of(a)):
+        elif tb and node_of(a).get("cls") == "pending" and _pending_name(text_of(a)):
             name = _pending_name(text_of(a))
             cands.append({"id": f"unprev:{tb.id}:{a}", "task_id": tb.id, "unlink": f"{a}->{b}", "text": f"「{tb.name}」の前の業務から「{name}」を外す",
                           "ops": [{"task_id": tb.id, "field": "prev_task", "action": "remove", "value": name, "exact": True}]})
@@ -4038,6 +4036,10 @@ def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
             seen.append((name, node))
         return node
 
+    def unnamed(no, method):
+        # 受け取るものの名前がないときの箱（「メールで受け取る内容」など）
+        return info(f"{vocab_label('methods', method)}で受け取る内容", hint=_method_medium(method), key=nid("s", f"{no}:{method}"))
+
     for x in steps:
         sid = f"st{x['no']}"
         action = (x.get("action") or "") if _SHOW_NAMES.get() else mask_person_names(x.get("action") or "")
@@ -4049,7 +4051,7 @@ def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
         recs = step_receives(x)
         src = None if recs else find(inp)
         if system and role == "line" and not to and not recs:
-            node = src or (info(inp, hint=_method_medium(m)) if inp else info(f"{vocab_label('methods', m)}で受け取る内容", hint=_method_medium(m), key=nid("s", f"{x['no']}:{m}")))
+            node = src or (info(inp, hint=_method_medium(m)) if inp else unnamed(x["no"], m))
             d.info_edge(node, sid, m)
         else:
             covered = _receive_covers(recs)
@@ -4062,7 +4064,7 @@ def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
                 if r_role == "line" or not r["from"]:
                     what = r["what"]
                     node = find(what) if what else None
-                    node = node or (info(what, hint=_method_medium(r_m or how_m)) if what else info(f"{vocab_label('methods', r_m)}で受け取る内容", hint=_method_medium(r_m), key=nid("s", f"{x['no']}:{r_m}")))
+                    node = node or (info(what, hint=_method_medium(r_m or how_m)) if what else unnamed(x["no"], r_m))
                     d.info_edge(node, sid, r_m or how_m)
                 else:
                     prev_out = find(r["what"]) if r["what"] else None
@@ -4326,7 +4328,6 @@ def _ai_stamp(at=None):
     return (at or datetime.now()).strftime("%Y/%m/%d %H:%M")
 
 _LAST_ERROR = {"text": ""}
-_NO_TOOLS = set()
 
 
 def ai_status_text():
@@ -4356,6 +4357,7 @@ _SUPPORTED_VALUES = re.compile(r"supported values are:?\s*(.+)", re.IGNORECASE)
 _RETRY_IN = re.compile(r"try again in\s+([\d.]+)\s*(ms|s|m)\b", re.IGNORECASE)
 _LLM = {"key": None, "client": None}
 _QUIRKS = {}  # モデル名 -> 覚えた呼び方 {"set": {引数: 値}, "drop": {引数, ...}, "api": "responses"}
+_NO_TOOLS = set()  # 道具（tools）つきの呼び出しを断られた (接続先, モデル名)。以後は道具なしで送る
 _waiting = [0]
 _waiting_lock = threading.Lock()
 
@@ -4425,12 +4427,11 @@ def _pick_effort(message_low, current):
     return "none"
 
 
-def _fix_for(message, kwargs):
-    """エラー文から、次に試す直し方を決める。戻り値は (set_, drop) か None"""
-    low = message.lower()
-    if "reasoning_effort" in low and ("function tools" in low or "does not support" in low):
-        return {"reasoning_effort": _pick_effort(low, kwargs.get("reasoning_effort"))}, None
-    if "reasoning_effort" in low and "unrecognized" in low:
+def _fix_for(message_low, attempt):
+    """エラー文（小文字）から、次に試す直し方を決める。戻り値は (set_, drop) か None"""
+    if "reasoning_effort" in message_low and ("function tools" in message_low or "does not support" in message_low):
+        return {"reasoning_effort": _pick_effort(message_low, attempt.get("reasoning_effort"))}, None
+    if "reasoning_effort" in message_low and "unrecognized" in message_low:
         return None, "reasoning_effort"
     return None
 
@@ -4583,12 +4584,13 @@ def _create(**kwargs):
                         _waiting[0] -= 1
                 continue
             fixes += 1
+            low = str(e).lower()
             # 道具のために 'none' を送って断られた（GPT-6 系）→ このモデルは Responses API に切り替える
-            if _api_for(model) != "responses" and _wants_responses(str(e).lower(), attempt):
+            if _api_for(model) != "responses" and _wants_responses(low, attempt):
                 _learn(model, api="responses", drop="reasoning_effort")
                 attempt = _apply_quirks(kwargs)
                 continue
-            fix = _fix_for(str(e), attempt)
+            fix = _fix_for(low, attempt)
             if fix is None:
                 raise
             set_, drop = fix
@@ -4656,13 +4658,14 @@ def _extract_json(text, brackets="{}"):
 
 def _ai_turn(messages, tools=None):
     """AI に1回聞く。戻り値は (文章, 道具の呼び出しの一覧)。失敗したら (None, []) で、理由は _LAST_ERROR に残す"""
-    key = (_api_base(), _model())
+    base, model = _api_base(), _model()
+    key = (base, model)
     if tools and key in _NO_TOOLS:
         tools = None
-    if not key[0].startswith(("http://", "https://")):
+    if not base.startswith(("http://", "https://")):
         _LAST_ERROR["text"] = "接続できません: " + C.AI_URL_HINT
         return None, []
-    kwargs = {"model": _model(), "messages": messages}
+    kwargs = {"model": model, "messages": messages}
     if tools:
         kwargs.update(tools=tools, tool_choice="auto")
     try:
@@ -4672,7 +4675,7 @@ def _ai_turn(messages, tools=None):
             if not tools or getattr(e, "status_code", None) != 400:
                 raise
             log.warning("ChatGPT API: 道具（tools）つきの呼び出しが拒否されたため、道具なしで再試行します: %s", e)
-            resp = _create(model=_model(), messages=[{"role": m["role"], "content": m["content"]} for m in messages if m["role"] != "tool" and m.get("content")])
+            resp = _create(model=model, messages=[{"role": m["role"], "content": m["content"]} for m in messages if m["role"] != "tool" and m.get("content")])
             _NO_TOOLS.add(key)
     except Exception as e:
         log.warning("ChatGPT API: 呼び出しに失敗しました: %s", e)
@@ -4770,10 +4773,10 @@ def _call_ai(system, user_input, tools=None, handlers=None):
     retried_empty = False
     for _ in range(C.AI_TOOL_ROUNDS):
         text, calls = _ai_turn(messages, tools=tools)
-        if text is None and not calls:
+        if text is None:
             return None
         if not calls:
-            if (text or "").strip():
+            if text.strip():
                 return text
             if not retried_empty:
                 retried_empty = True
@@ -4793,7 +4796,6 @@ def _call_ai(system, user_input, tools=None, handlers=None):
     return _ai_turn(messages)[0]
 
 
-# ----- 自動化したい業務を登録: 聞き取りの会話と、その結果からの登録内容・ECRS の案 -----
 # ----- AI の聞き取りの設定（管理メニューで変えられる。指示書はここから組み立てる） -----
 INTAKE_CONFIG_KEY = "intake_config"
 INTAKE_RULE_LIMITS = {"max_questions": (1, 20), "step_limit": (3, 30), "min_steps": (1, 30), "reply_chars": (20, 200), "chips_min": (1, 10), "chips_max": (1, 10)}
@@ -4812,7 +4814,7 @@ INTAKE_TOOL_LINES = (
     ("check_duplicate", "二重登録の確認", "業務名が決まったら1回呼ぶ。本人が同じ名前を登録済みなら、そのことを伝えて「別の業務として続けるか」を聞く。二重登録でなければ、そのことには触れない（「二重登録ではありません」などと書かない）。本人は登録を取り消せないので取り消しは勧めず、取り消したいと言われたら改善チームに連絡するよう伝える。"),
     ("search_similar_tasks", "似た業務（同じ成果物を作っている人）", "手順が2つそろったら1回呼び、他の人が同じ成果物を作っていれば「同じGr・役割で同じものを作っている人がいます。同じ流れですか？」と確かめる。"),
 )
-# 聞く項目の既定（key, 項目名, 聞き方, 選択肢, 対象, 回数に数える, 任意, 使う）。選択肢の {methods} は業務マップの区分の方法、{done} は手順の終わりの語、{step_limit} は手順の上限
+# 聞く項目の既定（key, 項目名, 聞き方, 選択肢, 対象, 回数に数える, 任意, 使う）。聞き方・選択肢の {methods} は業務マップの区分の方法、{done} は手順の終わりの語、{step_limit} は手順の上限に置き換わる
 INTAKE_ITEMS = (
     ("steps", "手順", "最初に何をするか → 次に何をするか（相手が「{done}」と言うか、手順が {step_limit} 個になるまで繰り返す）", "", "all", False, False, True),
     ("shift", "いつやるか", "この業務をいつやるか。手順が2つ以上そろったら一度だけ聞き、答えを state.shift に入れる", "", "shift", True, False, True),
@@ -4835,6 +4837,11 @@ DEFAULT_INTAKE_CONFIG = {
 def _split_choices(text):
     """「、」「,」「／」「/」「改行」で区切った選択肢（重複と空は除く）"""
     return list(dict.fromkeys(x.strip() for x in re.split(r"[、,，／/\n]", str(text or "")) if x.strip()))
+
+
+def _done_word(chip_done):
+    """手順の終わりの選択肢の、括弧の前の語（「ここまで（手順はこれで全部）」なら「ここまで」）"""
+    return chip_done.split("（")[0].strip() or chip_done
 
 
 def _clean_intake_config(data):
@@ -4891,7 +4898,7 @@ def _intake_config():
 
 def build_intake_prompt(cfg, work_pattern=None, methods=None):
     """聞き取りの指示書を設定から組み立てる。work_pattern を渡すと、その人に聞かない項目を外す。methods が None なら {methods} のまま"""
-    done_short = cfg["chip_done"].split("（")[0].strip() or cfg["chip_done"]
+    done_short = _done_word(cfg["chip_done"])
     fill = {"{done}": done_short, "{step_limit}": str(cfg["step_limit"]), "{frequencies}": "／".join(C.FREQUENCIES), "{durations}": "／".join(C.DURATIONS),
             "{methods}": "／".join(methods) if methods is not None else "{methods}"}
 
@@ -4913,8 +4920,9 @@ def build_intake_prompt(cfg, work_pattern=None, methods=None):
     for n, item in enumerate(items, 1):
         note = "" if allowed is not None else {"shift": "（交代勤務の人だけ）", "normal": "（普通勤務の人だけ）"}.get(item["when"], "")
         parts = [(sub(item["ask"]) or item["label"]).rstrip("。")]
-        if chips_line(item):
-            parts.append(chips_line(item))
+        chips = chips_line(item)
+        if chips:
+            parts.append(chips)
         if item["key"].startswith("c"):
             parts.append(f"答えは state.notes に「{item['label']}: <答え>」として残す")
         order.append(f"  {n}. {note}{item['label']}: " + "。".join(parts) + "。")
@@ -4922,9 +4930,10 @@ def build_intake_prompt(cfg, work_pattern=None, methods=None):
     elements = [f"  ・{label}: {text}" for key, label, text in INTAKE_ELEMENTS if cfg["elements"].get(key, True)]
     elements.append("  ・どうする: action は「何を・どこから・どうする」が分かる文に書き直す（例:「生産管理システムから前日の実績を集める」）。")
     tools = [f"- {name}: {text}" for name, _label, text in INTAKE_TOOL_LINES if cfg["tools"].get(name, True)]
-    counted = [x["label"] for x in items if x["counted"] and x["key"] != "steps"]
-    uncounted = [x["label"] for x in items if not x["counted"] and x["key"] != "steps"]
-    required = [x["label"] for x in items if x["key"] != "steps" and not x["optional"]]
+    asked = [x for x in items if x["key"] != "steps"]  # 手順のほかに聞く項目
+    counted = [x["label"] for x in asked if x["counted"]]
+    uncounted = [x["label"] for x in asked if not x["counted"]]
+    required = [x["label"] for x in asked if not x["optional"]]
     extra = [l.strip() for l in cfg["extra"].splitlines() if l.strip()]
     freq_text, dur_text = fill["{frequencies}"], fill["{durations}"]
     lines = [
@@ -4993,6 +5002,7 @@ def build_intake_prompt(cfg, work_pattern=None, methods=None):
 
 INTAKE_PROMPT = build_intake_prompt(DEFAULT_INTAKE_CONFIG)  # 既定の指示書（管理画面で変えると、実際に送る指示書は変わる）
 
+# ----- 自動化したい業務を登録: 聞き取りの会話と、その結果からの登録内容・ECRS の案 -----
 FINALIZE_PROMPT = """あなたは製造部「PC定型業務ゼロ化プロジェクト」の業務分析アシスタントです。聞き取りで組み立てた1件のPCの定型・定期業務の現状の流れ（state と会話記録）を読み、改善チームが使う情報を JSON で返します。
 
 プロジェクトの原則:
@@ -5094,7 +5104,7 @@ def _clean_state(data, mask=True):
         return base
     clip = _masked_clip if mask else _plain_clip
     base["title"] = clip(_as_text(data.get("title")), 200)
-    steps = []
+    steps, limit = [], _intake_config()["step_limit"]
     for x in _as_list(data.get("steps")):
         if not isinstance(x, dict) or not str(x.get("action") or "").strip():
             continue
@@ -5113,7 +5123,7 @@ def _clean_state(data, mask=True):
             "output": field("output", 200), "to": field("to", 100), "how": field("how", 60), "use": field("use", 120),
             "how_from": field("how_from", 60) or (hows[0] if len(hows) == 1 else ""),
         })
-        if len(steps) >= _intake_config()["step_limit"]:
+        if len(steps) >= limit:
             break
     base["steps"] = steps
     for key in ("sources", "outputs", "recipients", "pains", "unknowns"):
@@ -5157,10 +5167,7 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
     data = _extract_json(_call_ai(system, items, tools=INTAKE_TOOLS if tools is None else tools, handlers=handlers))
     if not isinstance(data, dict):
         return None
-    try:
-        remaining = max(0, int(data.get("remaining")))
-    except (TypeError, ValueError):
-        remaining = 0
+    remaining = max(0, _int_or(data.get("remaining"), 0))
     new_state = _clean_state(data.get("state") if isinstance(data.get("state"), dict) and data.get("state") else state, mask=False)
     reply = str(data.get("reply") or "").strip()[:400]
     chips = [str(c).strip()[:40] for c in _as_list(data.get("chips")) if str(c).strip()][:6]
@@ -5171,7 +5178,7 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
 
 def _drop_done_chip(reply, chips, chip_done):
     """手順がまだ1つもないうちは「ここまで（手順はこれで全部）」を出さない（選択肢と「全部なら『ここまで』を押して」の添え書きを外す）"""
-    short = chip_done.split("（")[0].strip() or chip_done
+    short = _done_word(chip_done)
     chips = [c for c in chips if c != chip_done and c.split("（")[0].strip() != short]
     reply = re.sub(r"[^。？?！!\n]*[「『]" + re.escape(short) + r"[」』][^。？?！!\n]*押[^。？?！!\n]*[。！!]?", "", reply).strip()
     return reply, chips
@@ -5278,9 +5285,9 @@ def intake_handlers(r, used=None):
         for t in Task.query.all():
             for x in t.steps:
                 recs = step_receives(x)
-                for r in recs:
-                    if r["from"] and field_role(r["from"])[0] != "line":
-                        counter[(r["from"], "取り出し元")] += 1
+                for rec in recs:
+                    if rec["from"] and field_role(rec["from"])[0] != "line":
+                        counter[(rec["from"], "取り出し元")] += 1
                 for name in _names(x.get("system")):
                     if normalize_text(name) not in _receive_covers(recs) and field_role(name)[0] != "line" and not _is_destination(name, x.get("action")):
                         counter[(name, "取り出し元")] += 1
@@ -5499,7 +5506,7 @@ DEFAULT_SETTINGS = {
     "project_subtitle": "定型作業・判断する業務を自動化しよう",
     "ai_suggestions": "[]",
     "board_show_names": "1",
-    "starts_per_month": "2",
+    START_CAPACITY_KEY: str(START_CAPACITY_DEFAULT),
     "openai_api_url": "",
     "openai_api_key": "",
     "openai_model": "",
@@ -5824,16 +5831,6 @@ DEMO_AI_EXTRA = {
 DEMO_MASTERS_KEY = "demo_masters"
 
 
-def _demo_master(cache, model, name, sort, created):
-    obj = cache.get(name)
-    if obj is None:
-        obj = model(name=name, sort=sort)
-        db.session.add(obj)
-        db.session.flush()
-        cache[name] = obj
-        created.append(obj.id)
-    return obj
-
 def _demo_state(row, mask=True):
     steps = [dict(x, no=i) for i, x in enumerate(row["steps"], 1)]
     return _clean_state({
@@ -5852,13 +5849,20 @@ def seed_demo():
 
     resp_by_name = {}
     for i, (name, wp) in enumerate(DEMO_RESPONDENTS):
-        workplace = _demo_master(wp_by_name, Workplace, wp, 100 + i, created["workplaces"])
+        workplace = wp_by_name.get(wp)
+        if workplace is None:  # ない Gr・役割はデモのために作り、デモを消すときに一緒に消す
+            workplace = Workplace(name=wp, sort=100 + i)
+            db.session.add(workplace)
+            db.session.flush()
+            wp_by_name[wp] = workplace
+            created["workplaces"].append(workplace.id)
         emp_id = f"DEMO-{i + 1:03d}"
         r = _respondent_for(emp_id)
         if r is None:
+            pattern, team = _demo_shift(i)
             r = Respondent(
                 emp_id=emp_id,
-                name=name, workplace=workplace, is_demo=True, work_pattern=_demo_shift(i)[0], shift_team=_demo_shift(i)[1],
+                name=name, workplace=workplace, is_demo=True, work_pattern=pattern, shift_team=team,
                 created_at=base + timedelta(days=i),
             )
             db.session.add(r)
@@ -5989,8 +5993,7 @@ def _clear_demo_masters():
     made = _json_typed(Setting.get(DEMO_MASTERS_KEY), {})
     for sid in made.get("surveys") or []:
         s = db.session.get(MonthlySurvey, sid)
-        used = s is not None and MonthlyResponse.query.filter(db.or_(MonthlyResponse.survey_id == s.id, MonthlyResponse.period == s.period)).first() is not None
-        if s is not None and not used and s.questions == default_questions():
+        if s is not None and s.questions == default_questions() and MonthlyResponse.query.filter(db.or_(MonthlyResponse.survey_id == s.id, MonthlyResponse.period == s.period)).first() is None:
             db.session.delete(s)
     used = _workplace_usage()
     for wid in made.get("workplaces") or []:
@@ -6082,6 +6085,53 @@ def authenticate(user_id, password):
         return {"emp_id": admin_id, "name": "管理者"}
     return None
 
+# 管理画面に出す設定の状態（ユーザーIDの確かめ方・ログイン）
+def ldap_status_text():
+    api, server = ldap_auth.api_config()["url"], ldap_auth.ldap_config()["server"]
+    if api or server:
+        return ("LDAP（API）" if api else "LDAP（サーバー）") + "でユーザーIDを確かめます。人財一覧にない人も、見つかれば回答できます。"
+    return "LDAP は未設定です。人財一覧に載っている人だけが回答できます。新しい人が回答できるようにするには、config.py の LDAP_API_URL か LDAP_SERVER を設定してください。"
+
+def auth_status_text():
+    admin_id, admin_password = admin_credentials()
+    if admin_id == DEFAULT_ADMIN_ID and admin_password == DEFAULT_ADMIN_PASSWORD:
+        return f"ログイン: ID「{admin_id}」（既定のパスワード）。本番では config.py の ADMIN_ID / ADMIN_PASSWORD を変更してください"
+    return f"ログイン: ID「{admin_id}」（config.py で設定したパスワード）"
+
+def _safe_next(value):
+    value = (value or "").strip()
+    if value.startswith("/") and not value.startswith("//"):
+        return value
+    return None
+
+@bp_auth.route("/login", methods=["GET", "POST"])
+def login():
+    nxt = _safe_next(request.values.get("next"))
+    if session.get("user"):
+        return redirect(nxt or url_for("main.index"))
+    error = None
+    user_id = ""
+    if request.method == "POST":
+        user_id = (request.form.get("emp_id") or "").strip()
+        password = request.form.get("password") or ""
+        if not user_id or not password:
+            error = "IDとパスワードを入力してください"
+        else:
+            user = authenticate(user_id, password)
+            if user is None:
+                error = "IDまたはパスワードが正しくありません"
+            else:
+                session["user"] = user
+                session.permanent = True
+                return redirect(nxt or url_for("main.index"))
+    return render_template("auth/login.html", error=error, emp_id=user_id, next=nxt or "")
+
+@bp_auth.post("/logout")
+def logout():
+    session.clear()
+    flash("ログアウトしました。", "secondary")
+    return redirect(url_for("board.index"))
+
 # ===== メール送信（SMTP）: 「自動化したい業務の手順書を送る」を推進メンバーへ届ける =====
 # 作りは AIワークハブのメール設定と同じ: config.py の値が初期値で、管理 → メール設定 で保存した値を上に重ねる。
 # 社内リレー（ポート25・暗号化なし・認証なし）が前提。暗号化と認証は config.py だけで決める（画面には出さない）。
@@ -6140,9 +6190,8 @@ def mail_settings():
     )
 
 
-def mail_problems(s=None):
+def mail_problems(s):
     """手順書を送れない理由。空なら送れる（テスト送信モードなら、ホスト名がなくても .eml に残せる）"""
-    s = s or mail_settings()
     out = []
     if not s.host and not s.dry_run:
         out.append("送信サーバーのホスト名が未設定です")
@@ -6166,9 +6215,8 @@ def mail_portal_name():
     return Setting.get("project_name") or DEFAULT_SETTINGS["project_name"]
 
 
-def mail_body(body, sender_line="", s=None):
+def mail_body(body, sender_line, s):
     """実際に送る本文: 冒頭の断り書き → 送信者の行 → 本文（管理画面の見本もこれを使うので、見たものと送られるものがずれない）"""
-    s = s or mail_settings()
     parts = []
     if s.body_header.strip():
         parts.append(s.body_header.replace("{app}", mail_portal_name()).strip("\n"))
@@ -6178,8 +6226,7 @@ def mail_body(body, sender_line="", s=None):
     return "\n\n".join(p for p in parts if p)
 
 
-def build_mail(subject, body, attachments=(), sender_line="", s=None):
-    s = s or mail_settings()
+def build_mail(subject, body, attachments, sender_line, s):
     msg = EmailMessage()
     name = s.sender_name or mail_portal_name()
     msg["From"] = formataddr((str(Header(name, "utf-8")), s.sender)) if name else s.sender
@@ -6317,55 +6364,16 @@ def mail_status_text(s=None):
 def file_size_label(n):
     return f"{n / 1048576:.1f} MB" if n >= 1048576 else f"{max(1, round(n / 1024))} KB"
 
-
-def ldap_status_text():
-    api, server = ldap_auth.api_config()["url"], ldap_auth.ldap_config()["server"]
-    if api or server:
-        return ("LDAP（API）" if api else "LDAP（サーバー）") + "でユーザーIDを確かめます。人財一覧にない人も、見つかれば回答できます。"
-    return "LDAP は未設定です。人財一覧に載っている人だけが回答できます。新しい人が回答できるようにするには、config.py の LDAP_API_URL か LDAP_SERVER を設定してください。"
-
-def auth_status_text():
-    admin_id, admin_password = admin_credentials()
-    if admin_id == DEFAULT_ADMIN_ID and admin_password == DEFAULT_ADMIN_PASSWORD:
-        return f"ログイン: ID「{admin_id}」（既定のパスワード）。本番では config.py の ADMIN_ID / ADMIN_PASSWORD を変更してください"
-    return f"ログイン: ID「{admin_id}」（config.py で設定したパスワード）"
-
-def _safe_next(value):
-    value = (value or "").strip()
-    if value.startswith("/") and not value.startswith("//"):
-        return value
-    return None
-
-@bp_auth.route("/login", methods=["GET", "POST"])
-def login():
-    nxt = _safe_next(request.values.get("next"))
-    if session.get("user"):
-        return redirect(nxt or url_for("main.index"))
-    error = None
-    user_id = ""
-    if request.method == "POST":
-        user_id = (request.form.get("emp_id") or "").strip()
-        password = request.form.get("password") or ""
-        if not user_id or not password:
-            error = "IDとパスワードを入力してください"
-        else:
-            user = authenticate(user_id, password)
-            if user is None:
-                error = "IDまたはパスワードが正しくありません"
-            else:
-                session["user"] = user
-                session.permanent = True
-                return redirect(nxt or url_for("main.index"))
-    return render_template("auth/login.html", error=error, emp_id=user_id, next=nxt or "")
-
-@bp_auth.post("/logout")
-def logout():
-    session.clear()
-    flash("ログアウトしました。", "secondary")
-    return redirect(url_for("board.index"))
-
 # ===== 画面: ダッシュボード =====
 bp_main = Blueprint("main", __name__)
+
+
+def people_summary(everyone):
+    """意欲の集計: 登録で選んだ意欲ごと・月次の進め方（直近の答え。古すぎるものは数えない）ごとの人数"""
+    latest_stances = Counter(p["stance_latest"] for p in everyone if p["stance_latest"] and not p["stance_old"])
+    wish_counts = [("登録: " + opt, len([p for p in everyone if p["wish"] == opt])) for opt in C.DX_WISH_OPTIONS]
+    wish_counts += [("月次の進め方: " + opt, latest_stances.get(opt, 0)) for opt in C.STANCE_OPTIONS]
+    return wish_counts
 
 
 def _resolve_urls(suggestions):
@@ -6417,7 +6425,7 @@ def ai_suggest():
         "目的不明の業務": [t.name for t in tasks if t.purpose_unknown][:10],
         "月間時間上位の案件候補": [
             {"業務": t.name, "月間時間（時間）": round_half_up((t.monthly_minutes or 0) / 60, 1), "改善希望": t.wish}
-            for t in sorted([t for t in tasks if t.is_candidate], key=lambda x: -(x.monthly_minutes or 0))[:8]
+            for t in candidate_tasks(8)
         ],
     }
     result = suggest_actions_ai(context)
@@ -6445,6 +6453,13 @@ def _int_or(value, default):
         return int(value)
     except (TypeError, ValueError):
         return default
+
+def _json_error(message=None, status=400, **extra):
+    """JSON の API が受け付けないときの応答（success: false に、message・errors などを添える）"""
+    body = dict(success=False, **extra)
+    if message is not None:
+        body["message"] = message
+    return jsonify(body), status
 
 def _check_emp_id(raw, missing):
     info = lookup(raw)
@@ -6564,6 +6579,11 @@ def _options():
         "self_improve_yes": C.SELF_IMPROVE_YES,
     }
 
+def _doc_options():
+    """「自動化したい業務の手順書を送る」を出すときだけ、添付の上限を返す（メールを送れない設定なら None で、ボタンを出さない）"""
+    s = mail_settings()
+    return None if mail_problems(s) else {"max_mb": s.max_mb, "max_files": DOC_MAX_FILES}
+
 def _entry_args():
     args = request.args
     return norm_emp_id(args.get("emp")), (args.get("task") or "").strip()[:200], (args.get("src") or "").strip(), args.get("m", type=int)
@@ -6579,12 +6599,6 @@ def index():
     else:
         session.pop("monthly_handoff", None)
     return render_template("survey/index.html", state=_state(None), options=_options(), emp=emp, prefill=task, monthly=monthly, doc=_doc_options())
-
-
-def _doc_options():
-    """「自動化したい業務の手順書を送る」を出すときだけ、添付の上限を返す（メールを送れない設定なら None で、ボタンを出さない）"""
-    s = mail_settings()
-    return None if mail_problems(s) else {"max_mb": s.max_mb, "max_files": DOC_MAX_FILES}
 
 @bp_survey.route("/start")
 def start():
@@ -6608,7 +6622,7 @@ def api_respondent():
     elif work_pattern == C.SHIFT_PATTERN and not shift_team:
         errors["shift_team"] = "選択してください"
     if errors:
-        return jsonify({"success": False, "errors": errors}), 400
+        return _json_error(errors=errors)
     newest = current_period() >= newest_period(emp_id)
     r = _respondent_for(emp_id)
     if r is None:
@@ -6750,96 +6764,14 @@ def _clean_messages(items):
 def _need_respondent(emp_id=None):
     r = _session_respondent()
     if r is None:
-        return None, (jsonify({"success": False, "message": "先に「基本情報」を保存してください", "errors": {"_": "respondent"}}), 400)
+        return None, _json_error("先に「基本情報」を保存してください", errors={"_": "respondent"})
     if emp_id is not None and emp_key(emp_id) != emp_key(r.emp_id):
-        return None, (jsonify({"success": False, "message": "画面のユーザーIDと登録先の人が違います。「基本情報」を入れ直してください", "errors": {"_": "respondent"}}), 409)
+        return None, _json_error("画面のユーザーIDと登録先の人が違います。「基本情報」を入れ直してください", 409, errors={"_": "respondent"})
     emp = find_employee(r.emp_id)
     if emp is not None and emp.active is False:
         session.pop("respondent_id", None)
-        return None, (jsonify({"success": False, "message": EMP_EXCLUDED, "errors": {"_": "respondent", "emp_id": EMP_EXCLUDED}}), 400)
+        return None, _json_error(EMP_EXCLUDED, errors={"_": "respondent", "emp_id": EMP_EXCLUDED})
     return r, None
-
-
-# ----- API: 自動化したい業務の手順書を送る（メールで推進メンバーへ。AI は呼ばない） -----
-def _clean_filename(name):
-    name = os.path.basename(str(name or "").replace("\\", "/")).strip()
-    name = re.sub(r'[\x00-\x1f\x7f"]', "", name)[:150].strip()
-    return name or "手順書"
-
-
-@bp_survey.post("/api/procedure")
-def api_procedure():
-    s = mail_settings()
-    try:
-        request.max_content_length = (s.max_mb + 1) * 1024 * 1024  # 添付の上限に、入力欄の分を足す（ほかの送り口は 2MB のまま）
-    except AttributeError:  # Flask 3.1 より前は1件ごとに変えられない
-        pass
-    if mail_problems(s):
-        return jsonify({"success": False, "message": "いまは手順書を送れません。推進メンバーに知らせてください"}), 400
-    form = request.form
-    r, err = _need_respondent(form.get("emp_id"))
-    if err:
-        return err
-    v = {k: (form.get(k) or "").strip() for k in ("title", "workers", "frequency", "duration", "shift", "wish", "note")}
-    v.update(title=v["title"][:200], workers=v["workers"][:200], note=v["note"][:2000])
-    shift_worker = r.work_pattern == C.SHIFT_PATTERN
-    files = [f for f in request.files.getlist("files") if f and f.filename]
-    errors = {}
-    if not v["title"]:
-        errors["title"] = "業務名を入れてください"
-    if not v["workers"]:
-        errors["workers"] = "作業対象者を入れてください"
-    for key, choices in (("frequency", C.FREQUENCIES), ("duration", C.DURATIONS), ("wish", C.WISHES)):
-        if v[key] not in choices:
-            errors[key] = "選んでください"
-    if shift_worker and v["shift"] not in C.SHIFT_OPTIONS:
-        errors["shift"] = "選んでください"
-    attachments = []
-    if not files:
-        errors["files"] = "手順書のファイルを選んでください"
-    elif len(files) > DOC_MAX_FILES:
-        errors["files"] = f"ファイルは {DOC_MAX_FILES} 個までです"
-    else:
-        attachments = [{"filename": _clean_filename(f.filename), "data": f.read()} for f in files]
-        empty = [a["filename"] for a in attachments if not a["data"]]
-        total = sum(len(a["data"]) for a in attachments)
-        if empty:
-            errors["files"] = "中身が空のファイルがあります: " + "、".join(empty)
-        elif total > s.max_mb * 1024 * 1024:
-            errors["files"] = f"合計 {s.max_mb} MB までです（いま {file_size_label(total)}）"
-    if errors:
-        return jsonify({"success": False, "errors": errors}), 400
-    name = r.name or ""
-    pattern = (r.work_pattern or "") + (f"（{r.shift_team}）" if r.shift_team else "")
-    lines = [
-        "「自動化したい業務の手順書を送る」から依頼が届きました。",
-        "添付の手順書から手順を抜き出して、「自動化したい業務を登録」で登録してください。",
-        "",
-        "■ 依頼した人",
-        f"ユーザーID: {r.emp_id}",
-        f"氏名: {name or '（不明）'}",
-        f"Gr・役割: {r.workplace.name if r.workplace else '（未選択）'}",
-        f"勤務形態: {pattern or '（未選択）'}",
-        "",
-        "■ 業務",
-        f"業務名: {v['title']}",
-        f"作業対象者: {v['workers']}",
-        f"頻度: {C.FREQUENCY_HINTS.get(v['frequency'], v['frequency'])}",
-        f"1回の時間: {v['duration']}",
-    ]
-    if shift_worker:
-        lines.append(f"この業務はいつやりますか: {v['shift']}")
-    lines += [f"この業務をどうしたいですか: {v['wish']}", "補足: " + (v["note"] or "（なし）"), "",
-              f"■ 手順書（{len(attachments)} 個・合計 {file_size_label(sum(len(a['data']) for a in attachments))}）"]
-    lines += [f"・{a['filename']}（{file_size_label(len(a['data']))}）" for a in attachments]
-    lines += ["", "登録する画面（依頼した人のユーザーIDと業務名を入れた状態で開きます）:", url_for("survey.index", emp=r.emp_id, task=v["title"], _external=True),
-              "", "受け付けた日時: " + datetime.now().strftime("%Y/%m/%d %H:%M")]
-    sender_line = f"送信者: {name}（ユーザーID: {r.emp_id}）" if name else f"送信者: ユーザーID {r.emp_id}"
-    try:
-        rec = send_mail("手順書の依頼", f"【手順書の依頼】{v['title']}（{name or r.emp_id}）", "\n".join(lines), attachments, sender_line=sender_line, user=r.emp_id)
-    except MailError as e:
-        return jsonify({"success": False, "message": "送れませんでした。少し時間をおいてもう一度送るか、推進メンバーに知らせてください（" + str(e) + "）"}), 502
-    return jsonify({"success": True, "dry_run": rec["dry_run"]})
 
 
 @bp_survey.post("/api/intake")
@@ -6854,31 +6786,29 @@ def api_intake():
         state["title"] = mask_person_names(str(data.get("title")).strip())[:200]
     image = data.get("image") or None
     if image is not None and (not isinstance(image, str) or not _IMAGE_PREFIX.match(image)):
-        return jsonify({"success": False, "message": "写真は PNG・JPEG・WebP・GIF の画像にしてください"}), 400
+        return _json_error("写真は PNG・JPEG・WebP・GIF の画像にしてください")
     if not ai_enabled():
-        return jsonify({"success": False, "message": "いまは AI の聞き取りを使えません。改善チームに連絡してください"}), 400
+        return _json_error("いまは AI の聞き取りを使えません。改善チームに連絡してください")
     used = set()
     origin = "monthly" if data.get("origin") == "monthly" else ""
     result = ai_intake(messages, state, image, r.work_pattern or "", handlers=intake_handlers(r, used), tools=intake_tools_for(state), origin=origin)
     if result is None:
-        return jsonify({"success": False, "message": "AI から応答がありませんでした。もう一度送ってください（" + (_LAST_ERROR["text"] or "原因不明") + "）"}), 502
+        return _json_error("AI から応答がありませんでした。もう一度送ってください（" + (_LAST_ERROR["text"] or "原因不明") + "）", 502)
     result["state"]["checked"] = sorted(set(state["checked"]) | used)[:20]
-    result["view"], draw = _flow_views(result["state"], r)
-    count = len(result["view"]["steps"])
-    shown = max(0, min(_int_or(data.get("shown") or 0, 0), count))
-    result["frames"] = [draw(i) for i in range(shown + 1, count + 1)]
-    result["diagram"] = draw(count) if count else ""
+    result.update(_flow_views(result["state"], r, _int_or(data.get("shown") or 0, 0)))
     return jsonify({"success": True, **result})
 
 
-def _flow_views(state, r):
-    """聞き取りの state から、画面に見せる手順（氏名を置き換えたもの）と流れ図を作る。frames は手順が1つずつ増えていく図"""
+def _flow_views(state, r, shown=0):
+    """聞き取りの state から、画面に見せる手順（氏名を置き換えたもの）と流れ図を作る。
+    frames は画面に出ている shown 個の手順のあとに1つずつ足していく図、diagram は手順すべての図"""
     view = _clean_state(state)
     steps = view["steps"]
     own = r.workplace.name if r.workplace else ""
     purpose = view.get("purpose") or ""
     draw = lambda upto: build_steps_flow(steps[:upto], own, purpose).render()
-    return {"title": view["title"], "steps": steps}, draw
+    return {"view": {"title": view["title"], "steps": steps}, "frames": [draw(i) for i in range(max(0, shown) + 1, len(steps) + 1)],
+            "diagram": draw(len(steps)) if steps else ""}
 
 
 @bp_survey.post("/api/flow")
@@ -6889,10 +6819,7 @@ def api_flow():
     if err:
         return err
     state = _clean_state(data.get("state") or {}, mask=False)
-    view, draw = _flow_views(state, r)
-    count = len(view["steps"])
-    return jsonify({"success": True, "state": state, "view": view,
-                    "frames": [draw(i) for i in range(1, count + 1)], "diagram": draw(count) if count else ""})
+    return jsonify({"success": True, "state": state, **_flow_views(state, r)})
 
 
 _STATE_TEXT_FIELDS = (("output", "outputs"), ("inputs_note", "sources"), ("output_users_note", "recipients"), ("pains_note", "pains"))
@@ -6958,8 +6885,6 @@ def _finalize_task(task, state, messages, refresh=False, use_ai=True):
         cands = related_tasks_for(task, limit=40)
         data = ai_finalize(state, messages, task.wish, cands, task.shift or "", handlers=finalize_handlers(task), current=task_payload(task) if refresh else None)
     if data is None:
-        if any(extra.get(k) for k in C.AI_PLAN_KEYS) and not extra.get("ai_plan_at") and task.ai_source == "openai" and task.ai_at:
-            extra["ai_plan_at"] = _ai_stamp(task.ai_at)
         for key in _fill_from_state(task, state):
             mark(key, True)
         _apply_rule_analysis(task)
@@ -7039,19 +6964,17 @@ def api_task_create():
     if wish not in C.WISHES:
         errors["wish"] = "この業務をどうしたいかを選んでください"
     shift = str(data.get("shift") or state.get("shift") or "").strip()
-    if (r.work_pattern or "") == "交代勤務":
+    if r.work_pattern == C.SHIFT_PATTERN:
         if shift not in C.SHIFT_OPTIONS:
             errors["shift"] = "この業務をいつやるか（昼勤／夜勤／両方）を選んでください"
     else:
         shift = "普通勤務"
     if errors:
-        return jsonify({"success": False, "errors": errors, "message": next(iter(errors.values()))}), 400
+        return _json_error(next(iter(errors.values())), errors=errors)
     dup = next((t for t in r.tasks if normalize_text(t.name) == normalize_text(name)), None)
     if dup is not None and not data.get("force"):
-        return jsonify({
-            "success": False, "message": f"同じ名前の業務「{dup.name}」を登録済みです",
-            "duplicate": {"id": dup.id, "name": dup.name, "hours": round_half_up((dup.monthly_minutes or 0) / 60, 1), "created_at": dup.created_at.strftime("%Y/%m/%d") if dup.created_at else ""},
-        }), 409
+        return _json_error(f"同じ名前の業務「{dup.name}」を登録済みです", 409, duplicate={
+            "id": dup.id, "name": dup.name, "hours": round_half_up((dup.monthly_minutes or 0) / 60, 1), "created_at": dup.created_at.strftime("%Y/%m/%d") if dup.created_at else ""})
     headcount = min(999, max(1, _int_or(data.get("headcount") or 1, 1)))
     task = Task(
         respondent_id=r.id, workplace_id=r.workplace_id, name=name, frequency=frequency, duration=duration, headcount=headcount, wish=wish, shift=shift,
@@ -7068,6 +6991,88 @@ def api_task_create():
         register_member(r.emp_id, r.name, r.workplace_id, r.work_pattern, r.shift_team)
     db.session.commit()
     return jsonify({"success": True, "task": _task_json(task), "first_impression": task.ai_extra_dict.get("first_impression") or "", "plan": start_plan().get(task.id), **_state(r)})
+
+
+# ----- API: 自動化したい業務の手順書を送る（メールで推進メンバーへ。AI は呼ばない） -----
+def _clean_filename(name):
+    name = os.path.basename(str(name or "").replace("\\", "/")).strip()
+    name = re.sub(r'[\x00-\x1f\x7f"]', "", name)[:150].strip()
+    return name or "手順書"
+
+
+@bp_survey.post("/api/procedure")
+def api_procedure():
+    s = mail_settings()
+    try:
+        request.max_content_length = (s.max_mb + 1) * 1024 * 1024  # 添付の上限に、入力欄の分を足す（ほかの送り口は 2MB のまま）
+    except AttributeError:  # Flask 3.1 より前は1件ごとに変えられない
+        pass
+    if mail_problems(s):
+        return _json_error("いまは手順書を送れません。推進メンバーに知らせてください")
+    form = request.form
+    r, err = _need_respondent(form.get("emp_id"))
+    if err:
+        return err
+    v = {k: (form.get(k) or "").strip() for k in ("title", "workers", "frequency", "duration", "shift", "wish", "note")}
+    v.update(title=v["title"][:200], workers=v["workers"][:200], note=v["note"][:2000])
+    shift_worker = r.work_pattern == C.SHIFT_PATTERN
+    files = [f for f in request.files.getlist("files") if f and f.filename]
+    errors = {}
+    if not v["title"]:
+        errors["title"] = "業務名を入れてください"
+    if not v["workers"]:
+        errors["workers"] = "作業対象者を入れてください"
+    for key, choices in (("frequency", C.FREQUENCIES), ("duration", C.DURATIONS), ("wish", C.WISHES)):
+        if v[key] not in choices:
+            errors[key] = "選んでください"
+    if shift_worker and v["shift"] not in C.SHIFT_OPTIONS:
+        errors["shift"] = "選んでください"
+    attachments, total = [], 0
+    if not files:
+        errors["files"] = "手順書のファイルを選んでください"
+    elif len(files) > DOC_MAX_FILES:
+        errors["files"] = f"ファイルは {DOC_MAX_FILES} 個までです"
+    else:
+        attachments = [{"filename": _clean_filename(f.filename), "data": f.read()} for f in files]
+        empty = [a["filename"] for a in attachments if not a["data"]]
+        total = sum(len(a["data"]) for a in attachments)
+        if empty:
+            errors["files"] = "中身が空のファイルがあります: " + "、".join(empty)
+        elif total > s.max_mb * 1024 * 1024:
+            errors["files"] = f"合計 {s.max_mb} MB までです（いま {file_size_label(total)}）"
+    if errors:
+        return _json_error(errors=errors)
+    name = r.name or ""
+    pattern = (r.work_pattern or "") + (f"（{r.shift_team}）" if r.shift_team else "")
+    lines = [
+        "「自動化したい業務の手順書を送る」から依頼が届きました。",
+        "添付の手順書から手順を抜き出して、「自動化したい業務を登録」で登録してください。",
+        "",
+        "■ 依頼した人",
+        f"ユーザーID: {r.emp_id}",
+        f"氏名: {name or '（不明）'}",
+        f"Gr・役割: {r.workplace.name if r.workplace else '（未選択）'}",
+        f"勤務形態: {pattern or '（未選択）'}",
+        "",
+        "■ 業務",
+        f"業務名: {v['title']}",
+        f"作業対象者: {v['workers']}",
+        f"頻度: {C.FREQUENCY_HINTS.get(v['frequency'], v['frequency'])}",
+        f"1回の時間: {v['duration']}",
+    ]
+    if shift_worker:
+        lines.append(f"この業務はいつやりますか: {v['shift']}")
+    lines += [f"この業務をどうしたいですか: {v['wish']}", "補足: " + (v["note"] or "（なし）"), "",
+              f"■ 手順書（{len(attachments)} 個・合計 {file_size_label(total)}）"]
+    lines += [f"・{a['filename']}（{file_size_label(len(a['data']))}）" for a in attachments]
+    lines += ["", "登録する画面（依頼した人のユーザーIDと業務名を入れた状態で開きます）:", url_for("survey.index", emp=r.emp_id, task=v["title"], _external=True),
+              "", "受け付けた日時: " + datetime.now().strftime("%Y/%m/%d %H:%M")]
+    sender_line = f"送信者: {name}（ユーザーID: {r.emp_id}）" if name else f"送信者: ユーザーID {r.emp_id}"
+    try:
+        rec = send_mail("手順書の依頼", f"【手順書の依頼】{v['title']}（{name or r.emp_id}）", "\n".join(lines), attachments, sender_line=sender_line, user=r.emp_id)
+    except MailError as e:
+        return _json_error("送れませんでした。少し時間をおいてもう一度送るか、推進メンバーに知らせてください（" + str(e) + "）", 502)
+    return jsonify({"success": True, "dry_run": rec["dry_run"]})
 
 
 # ===== 画面: 改善案件 =====
@@ -7328,12 +7333,7 @@ def _flow_row(kind, scope):
     return FlowMap.query.filter_by(kind=kind, scope=scope).first()
 
 def _graph_data(row):
-    if not row:
-        return None
-    try:
-        return json.loads(row.data or "{}")
-    except ValueError:
-        return None
+    return _json_column(row.data or "{}", None) if row else None
 
 def _merged_graph(kind, workplace_id, scoped=None):
     tasks, truncated = scoped or _drawn_tasks(_filtered_tasks(workplace_id))
@@ -7386,15 +7386,12 @@ def index():
     all_tasks = _filtered_tasks(workplace_id)
     tasks, truncated = scoped = _drawn_tasks(all_tasks)
     merged = _merged_graph("info", workplace_id, scoped)
-    if public:
+    page = dict(public=public, pending_count=len([n for n in merged["nodes"] if n.get("cls") == "pending"]), task_count=len(tasks),
+                truncated=truncated, max_tasks=MAX_TASKS, workplaces=_workplaces(), args=request.args)
+    if public:  # 図だけ（表と「同じものかもしれない箱」の欄は出さない）。箱は推進メンバーの図と同じなので、未登録の業務の数も同じ
         shown = public_graph(merged, tasks, workplace_id)
         flow, legend = flow_view(graph_to_diagram(shown) if shown["nodes"] else None)
-        return render_template(
-            "bizmap/index.html", public=True, flows={"info": flow}, kind_legends={"info": legend},
-            pending_count=len([n for n in shown["nodes"] if n.get("cls") == "pending"]), saved_at={"info": None}, task_count=len(tasks),
-            truncated=truncated, max_tasks=MAX_TASKS, workplaces=_workplaces(), args=request.args, focus_label="",
-            same=[], same_done=[], same_ai_at=None, source_rows=[], handoff_rows=[], dup_outputs=[], dup_inputs=[], flow_rows=[],
-        )
+        return render_template("bizmap/index.html", **page, flows={"info": flow}, kind_legends={"info": legend}, saved_at={"info": None}, focus_label="")
     shown, focus_label = merged, ""
     if request.args.get("focus") == "same" and merged["same"]:
         pair = (request.args.get("pair") or "").strip()
@@ -7405,18 +7402,12 @@ def index():
     flow, legend = _graph_view(shown)
     return render_template(
         "bizmap/index.html",
-        public=False,
+        **page,
         flows={"info": flow},
         kind_legends={"info": legend},
-        pending_count=len([n for n in merged["nodes"] if n.get("cls") == "pending"]),
         saved_at={"info": merged["meta"]["saved_at"] if merged["meta"]["edited"] else None},
-        task_count=len(tasks),
         source_rows=source_rows(all_tasks),  # 表は図と違って全件で数える
         handoff_rows=handoff_rows(all_tasks),
-        truncated=truncated,
-        max_tasks=MAX_TASKS,
-        workplaces=_workplaces(),
-        args=request.args,
         dup_outputs=duplicate_output_groups(),
         dup_inputs=duplicate_input_tasks(),
         flow_rows=flow_rows(),
@@ -7428,8 +7419,8 @@ def index():
 
 def _back_to_same(f):
     """「同じものかもしれない箱」の欄へ戻る（絞り込みと、！の箱の流れだけの表示を引き継ぐ）"""
-    args = {k: v for k, v in (("workplace_id", f.get("workplace_id", type=int)), ("focus", f.get("focus") == "same" and "same")) if v}
-    return redirect(url_for("bizmap.index", **args) + "#same")
+    focus = "same" if f.get("focus") == "same" else None
+    return redirect(url_for("bizmap.index", workplace_id=f.get("workplace_id", type=int) or None, focus=focus) + "#same")
 
 @bp_bizmap.post("/same")
 def same():
@@ -7472,13 +7463,14 @@ def same_ai():
     return _back_to_same(request.form)
 
 def _kind_and_scope(payload=None):
-    src = request.args if payload is None else payload
-    kind = src.get("kind") or "info"
+    """図の種類と絞り込んだ Gr・役割（GET は URL の引数、POST は送られた JSON から）"""
+    if payload is None:
+        kind, workplace_id = request.args.get("kind") or "info", request.args.get("workplace_id", type=int)
+    else:
+        kind, workplace_id = payload.get("kind") or "info", payload.get("workplace_id") or None
     if kind not in KINDS:
         abort(404)
-    if payload is None:
-        return kind, request.args.get("workplace_id", type=int)
-    return kind, payload.get("workplace_id") or None
+    return kind, workplace_id
 
 @bp_bizmap.route("/edit")
 def edit():
@@ -7561,13 +7553,6 @@ def api_writeback_apply():
     db.session.commit()
     return jsonify({"ok": True, "applied": applied, "selected": len(selected), "ai_stale": ai_stale})
 
-# ===== ダッシュボード: 意欲の集計 =====
-def people_summary(everyone):
-    latest_stances = Counter(p["stance_latest"] for p in everyone if p["stance_latest"] and not p["stance_old"])
-    wish_counts = [("登録: " + opt, len([p for p in everyone if p["wish"] == opt])) for opt in C.DX_WISH_OPTIONS]
-    wish_counts += [("月次の進め方: " + opt, latest_stances.get(opt, 0)) for opt in C.STANCE_OPTIONS]
-    return wish_counts
-
 # ===== 画面: 管理 =====
 bp_admin = Blueprint("admin", __name__, url_prefix="/admin")
 
@@ -7598,6 +7583,7 @@ def save_settings():
     return redirect(url_for("admin.index"))
 
 
+# ----- AI連携 -----
 def _save_ai_form():
     for key, _label in AI_SETTING_LABELS:
         Setting.set(key, (request.form.get(key) or "").strip())
@@ -7695,7 +7681,7 @@ def mail_test_send():
         flash(rec["message"] + "。", "success")
     return redirect(url_for("admin.mail_page"))
 
-# ----- 職場 -----
+# ----- Gr・役割（職場マスタ） -----
 def _next_sort(model):
     return (db.session.query(db.func.max(model.sort)).scalar() or 0) + 1
 
@@ -7819,8 +7805,8 @@ def employees():
 @bp_admin.post("/employees/<int:employee_id>/toggle")
 def toggle_employee(employee_id):
     e = _get_or_404(Employee, employee_id)
-    data = _json_body() if request.is_json else None
-    set_member_excluded(e, bool(data["excluded"]) if isinstance(data, dict) and "excluded" in data else e.active is not False)
+    data = _json_body()  # JSON でない送信（フォーム）は空で、いまの逆にする
+    set_member_excluded(e, bool(data["excluded"]) if "excluded" in data else e.active is not False)
     db.session.commit()
     if _wants_json():
         rows, periods, stats, active = _member_payload()
@@ -7898,9 +7884,9 @@ def intake_save():
     custom = [x for x in (cfg.get("items") if isinstance(cfg.get("items"), list) else []) if isinstance(x, dict) and str(x.get("key") or "") not in fixed]
     if not data.get("reset"):
         if any(not str(x.get("label") or "").strip() for x in custom):
-            return jsonify({"success": False, "message": "項目名が空の質問があります。項目名を入れるか、その行を削除してください"}), 400
+            return _json_error("項目名が空の質問があります。項目名を入れるか、その行を削除してください")
         if len(custom) > INTAKE_CUSTOM_MAX:
-            return jsonify({"success": False, "message": f"追加できる質問は {INTAKE_CUSTOM_MAX} 個までです"}), 400
+            return _json_error(f"追加できる質問は {INTAKE_CUSTOM_MAX} 個までです")
     Setting.set(INTAKE_CONFIG_KEY, "" if data.get("reset") else json.dumps(_clean_intake_config(data.get("config")), ensure_ascii=False))
     db.session.commit()
     return jsonify({"success": True, "config": _intake_config()})
@@ -7953,6 +7939,14 @@ def answerable_periods():
 def public_period(value):
     period = parse_period(value)
     return period if period in answerable_periods() else current_period()
+
+CLOSED_PERIOD_MSG = "この月度の回答は受け付けていません。ページを開き直してください"
+
+def _requested_period(value):
+    """回答を受け付ける月度と、受け付けていない月度を指定されたか"""
+    requested = str(value or "").strip()
+    period = public_period(requested)
+    return period, bool(requested) and requested != period
 
 def shift_period(period, months):
     y, m = (int(x) for x in period.split("-"))
@@ -8032,14 +8026,11 @@ def form():
 @bp_monthly.post("/submit")
 def submit():
     data = _json_body() if request.is_json else request.form
-    data = data or {}
-    requested = str(data.get("period") or "").strip()
-    period = public_period(requested)
-    if requested and requested != period:
-        message = "この月度の回答は受け付けていません。ページを開き直してください"
+    period, closed = _requested_period(data.get("period"))
+    if closed:
         if request.is_json:
-            return jsonify({"success": False, "message": message, "errors": {"period": message}}), 400
-        flash(message, "danger")
+            return _json_error(CLOSED_PERIOD_MSG, errors={"period": CLOSED_PERIOD_MSG})
+        flash(CLOSED_PERIOD_MSG, "danger")
         return redirect(url_for("monthly.form"))
     survey = get_or_create_survey(period)
     workplace_id = _int_or(data.get("workplace_id") or 0, 0) or None
@@ -8093,7 +8084,7 @@ def submit():
     if errors:
         message = next(iter(errors.values()))
         if _wants_json():
-            return jsonify({"success": False, "message": message, "errors": errors}), 400
+            return _json_error(message, errors=errors)
         flash(message, "danger")
         return redirect(url_for("monthly.form", period=period, emp=emp_id or None))
 
@@ -8140,11 +8131,10 @@ def done():
 
 @bp_monthly.route("/api/employee/<emp_id>")
 def api_employee(emp_id):
-    requested = (request.args.get("period") or "").strip()
-    period = public_period(requested)
+    period, closed = _requested_period(request.args.get("period"))
     emp_id = norm_emp_id(emp_id)
-    if requested and requested != period:
-        return jsonify({"found": False, "closed": True, "emp_id": emp_id, "answered": False, "message": "この月度の回答は受け付けていません。ページを開き直してください"})
+    if closed:
+        return jsonify({"found": False, "closed": True, "emp_id": emp_id, "answered": False, "message": CLOSED_PERIOD_MSG})
     info = lookup(emp_id)
     if not info:
         return jsonify({"found": False, "emp_id": emp_id, "answered": False})
@@ -8292,18 +8282,17 @@ def _clean_questions(items):
     missing = [q["text"] for q in C.MONTHLY_CORE_QUESTIONS if q["key"] not in seen]
     if missing:
         return None, "基本設問は外せません: " + "、".join(missing)
-    cleaned = _core_in_order(cleaned)
-    return cleaned, None
+    return _core_in_order(cleaned), None
 
 @bp_monthly.post("/admin/save")
 def survey_admin_save():
     data = _json_body()
     period = parse_period(data.get("period"))
     if survey_locked(period):
-        return jsonify({"success": False, "message": SURVEY_LOCKED_MSG}), 400
+        return _json_error(SURVEY_LOCKED_MSG)
     questions, error = _clean_questions(data.get("questions"))
     if error:
-        return jsonify({"success": False, "message": error}), 400
+        return _json_error(error)
     survey = get_or_create_survey(period)
     survey.set_questions(questions)
     if "is_active" in data:
@@ -8316,7 +8305,7 @@ def survey_admin_active():
     data = _json_body()
     period = parse_period(data.get("period"))
     if period < current_period() and period not in answerable_periods():
-        return jsonify({"success": False, "message": "この月度はもう回答を受け付けられません（回答できるのは今月と前月だけです）"}), 400
+        return _json_error("この月度はもう回答を受け付けられません（回答できるのは今月と前月だけです）")
     survey = get_or_create_survey(period)
     survey.is_active = bool(data.get("is_active"))
     db.session.commit()
@@ -8446,7 +8435,7 @@ def export_respondents():
 
 def export_monthly():
     keys, texts = [], {}
-    for s in sorted(MonthlySurvey.query.all(), key=lambda s: s.period):
+    for s in MonthlySurvey.query.order_by(MonthlySurvey.period).all():
         for q in s.questions:
             if q["key"] not in texts:
                 keys.append(q["key"])
@@ -8466,7 +8455,7 @@ QUESTION_TYPE_TEXT = {"choice": "選択（1つ）", "text": "記述", "list": "�
 def export_questions():
     header = ["月度", "受付", "番号", "設問", "種類", "選択肢", "選択肢（集計に使う値）", "必須", "出す条件"]
     rows = []
-    for s in sorted(MonthlySurvey.query.all(), key=lambda s: s.period):
+    for s in MonthlySurvey.query.order_by(MonthlySurvey.period).all():
         qs = s.questions
         by_key = {q["key"]: q for q in qs}
         nos = question_numbers(qs)
@@ -8550,25 +8539,17 @@ def index():
 @bp_board.route("/<int:task_id>")
 def task_detail(task_id):
     task = _get_or_404(Task, task_id)
-    task_flow, task_legend = flow_view(build_task_flow(task, names=board_shows_names()))
-    return render_template("board/detail.html", task=task, task_flow=task_flow, task_legend=task_legend, show_names=board_shows_names(), plan=start_plan().get(task.id))
+    names = board_shows_names()
+    task_flow, task_legend = flow_view(build_task_flow(task, names=names))
+    return render_template("board/detail.html", task=task, task_flow=task_flow, task_legend=task_legend, show_names=names, plan=start_plan().get(task.id))
 
 def board_shows_names():
     return Setting.get("board_show_names", "1") != "0"
 
 def highlights(tasks):
-    total_minutes = sum(t.monthly_minutes or 0 for t in tasks)
-    saved_minutes = sum(t.saved_minutes for t in tasks)
     completed = [t for t in tasks if t.status == "完了"]
     recent = sorted(completed, key=lambda t: (t.completed_at or datetime.min, t.id), reverse=True)[:2]
-    return {
-        "tasks": len(tasks),
-        "saved_hours": saved_minutes / 60.0,
-        "saved_annual_hours": saved_minutes * 12 / 60.0,
-        "reduction_rate": (saved_minutes / total_minutes * 100.0) if total_minutes else 0.0,
-        "total_hours": total_minutes / 60.0,
-        "recent": recent,
-    }
+    return {"tasks": len(tasks), **time_totals(tasks), "recent": recent}
 
 # ===== テンプレート =====
 TEMPLATES = {
@@ -8874,6 +8855,7 @@ TEMPLATES = {
 ''',
     'admin/intake.html': r'''{% extends "base.html" %}
 {% block title %}AI の聞き取りの設定{% endblock %}
+{% macro rule_input(key, label, col='col-6 col-md-3 col-xl-2', type='number', max=none) %}<div class="{{ col }}"><label class="form-label small mb-0" for="iq-{{ key }}">{{ label }}</label><input type="{{ type }}" class="form-control form-control-sm" id="iq-{{ key }}"{% if max %} maxlength="{{ max }}"{% endif %}></div>{% endmacro %}
 {% block content %}
 <nav aria-label="breadcrumb"><ol class="breadcrumb small mb-2">
   <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">管理</a></li>
@@ -8884,15 +8866,15 @@ TEMPLATES = {
   <div class="card mb-3"><div class="card-body">
     <h5 class="card-title">聞き方のルール{{ C.tip("返事の長さは1回の返事の字数の上限。選択肢の数は、答えが選択で済むときに AI が出すボタンの数。「必ず入れる選択肢」は、どの質問の選択肢にも足す語（空なら足さない）。「手順の終わりの選択肢」は、手順を聞いている間に毎回出すボタンの文言。「回数に数える質問の上限」は、手順を聞く質問と必須要素の確認を除いた質問の数。「完了に必要な手順の数」に届き、任意でない項目がそろうと、AI は「この流れで合っていますか？」と確認に入ります。") }}</h5>
     <div class="row g-2 align-items-end">
-      <div class="col-6 col-md-3 col-xl-2"><label class="form-label small mb-0" for="iq-reply_chars">返事の長さ（字以内）</label><input type="number" class="form-control form-control-sm" id="iq-reply_chars"></div>
-      <div class="col-6 col-md-3 col-xl-2"><label class="form-label small mb-0" for="iq-chips_min">選択肢の数（最少）</label><input type="number" class="form-control form-control-sm" id="iq-chips_min"></div>
-      <div class="col-6 col-md-3 col-xl-2"><label class="form-label small mb-0" for="iq-chips_max">選択肢の数（最多）</label><input type="number" class="form-control form-control-sm" id="iq-chips_max"></div>
-      <div class="col-6 col-md-3 col-xl-2"><label class="form-label small mb-0" for="iq-max_questions">回数に数える質問の上限</label><input type="number" class="form-control form-control-sm" id="iq-max_questions"></div>
-      <div class="col-6 col-md-3 col-xl-2"><label class="form-label small mb-0" for="iq-step_limit">手順の上限（個）</label><input type="number" class="form-control form-control-sm" id="iq-step_limit"></div>
-      <div class="col-6 col-md-3 col-xl-2"><label class="form-label small mb-0" for="iq-min_steps">完了に必要な手順の数</label><input type="number" class="form-control form-control-sm" id="iq-min_steps"></div>
-      <div class="col-md-6"><label class="form-label small mb-0" for="iq-unknown_chips">必ず入れる選択肢（「、」区切り）</label><input type="text" class="form-control form-control-sm" id="iq-unknown_chips" maxlength="100"></div>
-      <div class="col-md-6"><label class="form-label small mb-0" for="iq-chip_done">手順の終わりの選択肢</label><input type="text" class="form-control form-control-sm" id="iq-chip_done" maxlength="40"></div>
-      <div class="col-12"><label class="form-label small mb-0" for="iq-tone">話し方</label><input type="text" class="form-control form-control-sm" id="iq-tone" maxlength="300"></div>
+      {{ rule_input('reply_chars', '返事の長さ（字以内）') }}
+      {{ rule_input('chips_min', '選択肢の数（最少）') }}
+      {{ rule_input('chips_max', '選択肢の数（最多）') }}
+      {{ rule_input('max_questions', '回数に数える質問の上限') }}
+      {{ rule_input('step_limit', '手順の上限（個）') }}
+      {{ rule_input('min_steps', '完了に必要な手順の数') }}
+      {{ rule_input('unknown_chips', '必ず入れる選択肢（「、」区切り）', 'col-md-6', 'text', 100) }}
+      {{ rule_input('chip_done', '手順の終わりの選択肢', 'col-md-6', 'text', 40) }}
+      {{ rule_input('tone', '話し方', 'col-12', 'text', 300) }}
     </div>
   </div></div>
   <div class="card mb-3"><div class="card-body">
@@ -9133,6 +9115,13 @@ TEMPLATES = {
 ''',
     'admin/map_vocab.html': r'''{% extends "base.html" %}
 {% block title %}業務マップの区分{% endblock %}
+{% macro vocab_card(group, title, tip, columns, add_label) -%}
+<div class="card mb-3 mv-card"><div class="card-body">
+    <h5 class="card-title">{{ title }}{{ C.tip(tip) }}</h5>
+    <div class="table-responsive"><table class="table table-sm align-middle mv-table" data-group="{{ group }}"><thead><tr><th></th><th>名前</th><th>判定に使う語</th><th>除く語</th><th>アイコン</th>{% for c in columns %}<th>{{ c }}</th>{% endfor %}<th></th></tr></thead><tbody></tbody></table></div>
+    <button type="button" class="btn btn-sm btn-outline-primary mv-add" data-group="{{ group }}"><i class="bi bi-plus-lg"></i> {{ add_label }}</button>
+  </div></div>
+{%- endmacro %}
 {% block content %}
 <nav aria-label="breadcrumb"><ol class="breadcrumb small mb-2">
   <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">管理</a></li>
@@ -9140,21 +9129,9 @@ TEMPLATES = {
 </ol></nav>
 <h2 class="mb-3">業務マップの区分{{ C.tip("業務マップは「作業」「情報」の箱と、「仕事の流れ」「情報の流れ」の線だけで描きます。ここでは、作業のだれ・情報の媒体・情報の流れの方法・仕事の流れの引き継ぎ方の区分と、名前から見分けるための語を決めます。業務マップ・案件の流れ図・聞き取り中の図・編集画面の判定がそろって変わります（編集画面で手で選んだものは残ります）。\n判定に使う語は「、」で区切ります。英字の語は単語として見分け、全角の英数字は半角とみなします。「～課」のように「～」で始めると語尾だけで見分けます（後ろが文末・かっこ・ひらがなのとき）。「除く語」の部分は判定に使いません（例: Word の除く語に「パスワード」）。上から順に見て、最初に当てはまった区分になります（▲▼で順番を変えられます）。「組み込み」の行は判定と書き戻しに使うため消せませんが、名前や語は変えられます。") }}</h2>
 <div id="mv-app">
-  <div class="card mb-3 mv-card"><div class="card-body">
-    <h5 class="card-title">作業のだれ（担い手）{{ C.tip("作業の箱に付く「だれがやるか」。渡す相手・前後の作業の担い手を名前から見分けます。氏名は出さず、Gr・役割・役職・部署で表します。先にGr・役割マスタの名前で判定し、当たらなければここの語で判定します。「利用者の区分」は、業務データへ反映するときの利用者（職場内・上司・他部署・顧客・社外）です。") }}</h5>
-    <div class="table-responsive"><table class="table table-sm align-middle mv-table" data-group="actors"><thead><tr><th></th><th>名前</th><th>判定に使う語</th><th>除く語</th><th>アイコン</th><th>利用者の区分</th><th></th></tr></thead><tbody></tbody></table></div>
-    <button type="button" class="btn btn-sm btn-outline-primary mv-add" data-group="actors"><i class="bi bi-plus-lg"></i> 区分を追加</button>
-  </div></div>
-  <div class="card mb-3 mv-card"><div class="card-body">
-    <h5 class="card-title">情報の媒体{{ C.tip("情報の箱の形とアイコンになる「どんな形の情報か」。どれにも当たらないものは「不明」になります。線の既定の方法は、方法の分からない線に推定として灰色で出す方法です（「なし」なら出しません）。") }}</h5>
-    <div class="table-responsive"><table class="table table-sm align-middle mv-table" data-group="media"><thead><tr><th></th><th>名前</th><th>判定に使う語</th><th>除く語</th><th>アイコン</th><th>形</th><th>線の既定の方法</th><th></th></tr></thead><tbody></tbody></table></div>
-    <button type="button" class="btn btn-sm btn-outline-primary mv-add" data-group="media"><i class="bi bi-plus-lg"></i> 媒体を追加</button>
-  </div></div>
-  <div class="card mb-3 mv-card"><div class="card-body">
-    <h5 class="card-title">情報の流れの方法{{ C.tip("情報の線のラベルになる「どうやって渡すか」。「渡し方」は線だけ、「置き場」（システム・共有フォルダ）は情報の箱を置いたうえで線の方法にもなります。アイコンを選ぶと、線のラベルの方法の名前の前に出ます（「なし」なら名前だけ）。既定の向きは仕事の流れの引き継ぎ方を決めるのに、箱がないときの媒体は口頭のやりとりなどで置く情報の箱に使います。") }}</h5>
-    <div class="table-responsive"><table class="table table-sm align-middle mv-table" data-group="methods"><thead><tr><th></th><th>名前</th><th>判定に使う語</th><th>除く語</th><th>アイコン</th><th>種類</th><th>既定の向き</th><th>箱がないときの媒体</th><th></th></tr></thead><tbody></tbody></table></div>
-    <button type="button" class="btn btn-sm btn-outline-primary mv-add" data-group="methods"><i class="bi bi-plus-lg"></i> 方法を追加</button>
-  </div></div>
+  {{ vocab_card('actors', '作業のだれ（担い手）', "作業の箱に付く「だれがやるか」。渡す相手・前後の作業の担い手を名前から見分けます。氏名は出さず、Gr・役割・役職・部署で表します。先にGr・役割マスタの名前で判定し、当たらなければここの語で判定します。「利用者の区分」は、業務データへ反映するときの利用者（職場内・上司・他部署・顧客・社外）です。", ['利用者の区分'], '区分を追加') }}
+  {{ vocab_card('media', '情報の媒体', "情報の箱の形とアイコンになる「どんな形の情報か」。どれにも当たらないものは「不明」になります。線の既定の方法は、方法の分からない線に推定として灰色で出す方法です（「なし」なら出しません）。", ['形', '線の既定の方法'], '媒体を追加') }}
+  {{ vocab_card('methods', '情報の流れの方法', "情報の線のラベルになる「どうやって渡すか」。「渡し方」は線だけ、「置き場」（システム・共有フォルダ）は情報の箱を置いたうえで線の方法にもなります。アイコンを選ぶと、線のラベルの方法の名前の前に出ます（「なし」なら名前だけ）。既定の向きは仕事の流れの引き継ぎ方を決めるのに、箱がないときの媒体は口頭のやりとりなどで置く情報の箱に使います。", ['種類', '既定の向き', '箱がないときの媒体'], '方法を追加') }}
   <div class="card mb-3 mv-card"><div class="card-body">
     <h5 class="card-title">仕事の流れの引き継ぎ方{{ C.tip("作業から次の作業へ仕事が移るときの2つのパターン。手順の文や渡し方にここの語（動詞）があれば、その引き継ぎ方になります。同じ人が続けて行う作業の間は「引き継ぎなし」です。") }}</h5>
     <div class="row g-2">
@@ -9637,41 +9614,8 @@ TEMPLATES = {
 {% endblock %}
 ''',
     'bizmap/index.html': r'''{% extends "base.html" %}
-{% from "flow/_macros.html" import zoom_toolbar %}
+{% from "flow/_macros.html" import zoom_toolbar, flow_canvas %}
 {% block title %}業務マップ{% endblock %}
-{% macro flow_panel(key, title, desc, definition, empty_msg) -%}
-<div class="card" id="map-{{ key }}"><div class="card-body">
-  <div class="d-flex justify-content-between align-items-start flex-wrap gap-2">
-    <div>
-      <h5 class="mb-1">{{ title }}{{ C.tip(desc ~ ("\n業務の箱をクリックすると" ~ ("活動状況の案件のページ" if public else "案件詳細") ~ "を開きます。" if definition else "")) }}
-        {% if saved_at[key] %}<span class="badge text-bg-warning align-middle" title="編集画面で直した名前・だれ・媒体・色・線・追加・削除を反映しています（配置は編集画面だけで使います）">手修正あり（{{ saved_at[key] }}）</span>{% endif %}
-        {% if key == 'info' and focus_label %}<span class="badge text-bg-warning align-middle"><i class="bi bi-exclamation-circle-fill"></i> {{ focus_label }}だけ</span>{% endif %}
-      </h5>
-      <div>{{ kind_legends.get(key, '')|safe }}</div>
-    </div>
-    <div class="d-flex flex-column align-items-end gap-1">
-      <div class="d-flex flex-wrap justify-content-end gap-1">
-        {% if public %}{% if current_user %}<a class="btn btn-sm btn-outline-secondary" href="{{ url_for('bizmap.index', workplace_id=args.get('workplace_id') or None) }}">推進メンバーの図に戻る</a>{% endif %}
-        {% else %}
-        {% if key == 'info' and focus_label %}<a class="btn btn-sm btn-warning" href="{{ url_for('bizmap.index', workplace_id=args.get('workplace_id') or None) }}#map-info">全体を表示</a>
-        {% elif key == 'info' and same %}<a class="btn btn-sm btn-outline-warning" href="{{ url_for('bizmap.index', focus='same', workplace_id=args.get('workplace_id') or None) }}#map-info"><i class="bi bi-exclamation-circle-fill same-mark"></i> 同じかもしれない箱の流れだけ</a>{% endif %}
-        <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('bizmap.index', public=1, workplace_id=args.get('workplace_id') or None) }}" data-tip="ログインしていない人に見える図（人の名前を除いた図）を確かめます。">利用者に見える図</a>
-        <a class="btn btn-sm btn-primary" href="{{ url_for('bizmap.edit', kind=key, workplace_id=args.get('workplace_id') or None) }}">✎ この図を編集する</a>
-        {% endif %}
-      </div>
-      {% if definition %}
-      {{ zoom_toolbar(key) }}
-      {% endif %}
-    </div>
-  </div>
-  {% if definition %}
-  <div class="flow-canvas"><div class="flow-inner" id="flow-{{ key }}" data-def="def-{{ key }}"><span class="text-muted small">描画中…</span></div></div>
-  <script type="text/plain" id="def-{{ key }}">{{ definition|safe }}</script>
-  {% else %}
-  <div class="alert alert-light border mt-3 mb-0">{{ empty_msg }}</div>
-  {% endif %}
-</div></div>
-{%- endmacro %}
 {% macro same_form(action, kind, a='', b='', task_id='', label='', cls='btn-outline-primary') -%}
 <form method="post" action="{{ url_for('bizmap.same') }}" class="d-inline">
   <input type="hidden" name="action" value="{{ action }}"><input type="hidden" name="kind" value="{{ kind }}">
@@ -9682,6 +9626,7 @@ TEMPLATES = {
 </form>
 {%- endmacro %}
 {% block content %}
+{% set wp = args.get('workplace_id') or None %}
 <h2 class="mb-3">業務マップ{% if public %}{{ C.tip("登録された業務から、仕事の流れ（作業 → 作業）と情報の流れ（情報 → 作業 → 情報）を1枚の図にしています。案件が増えるほど製造部の業務全体像が描かれていきます。人の名前は出しません（Gr・役割・役職・部署で表します）。") }}{% if current_user %} <span class="badge text-bg-secondary align-middle">利用者に見える図</span>{% endif %}{% else %}{{ C.tip("登録された業務から、仕事の流れ（作業 → 作業）と情報の流れ（情報 → 作業 → 情報）を1枚の図に自動生成します。案件が増えるほど製造部の業務全体像が描かれていきます。間違いは「この図を編集する」で手で直せ、直した内容は保存され、新しい業務を取り込んで再生成しても残ります。ログインしていない人には、人の名前を除いた同じ図だけが見えます。") }}{% endif %}</h2>
 
 <form method="get" class="card mb-3"><div class="card-body py-2">
@@ -9705,9 +9650,36 @@ TEMPLATES = {
 
 <div class="bizmap-sections">
   <div>
-    {{ flow_panel('info', '業務マップ',
-       '取り出し元の情報 → 業務 → できるもの → 渡す相手の作業。箱は作業（四角・だれつき）と情報（媒体の形とアイコン）の2種類、線は仕事の流れ（濃い太い線）と情報の流れ（青い細い線）の2種類で、名前から推定したつながりはそれぞれ点線です。聞き取りで答えた名前で描き、同じ名前は1つの箱にまとめます。Gr・役割ごとの枠に業務を置き、点線は名前から推定したつながり（ある業務のできるものを別の業務が使っている、前後の業務）です。灰色の点線の箱は、月次アンケートで挙がったものの、まだ流れを登録していない業務です。保留中の業務は点線の枠に「（保留）」、廃止した業務は薄い色に「（廃止済み）」を付けます。',
-       flows.info, '業務が登録されると図が描かれます。') }}
+    <div class="card" id="map-info"><div class="card-body">
+      <div class="d-flex justify-content-between align-items-start flex-wrap gap-2">
+        <div>
+          <h5 class="mb-1">業務マップ{{ C.tip("取り出し元の情報 → 業務 → できるもの → 渡す相手の作業。箱は作業（四角・だれつき）と情報（媒体の形とアイコン）の2種類、線は仕事の流れ（濃い太い線）と情報の流れ（青い細い線）の2種類で、名前から推定したつながりはそれぞれ点線です。聞き取りで答えた名前で描き、同じ名前は1つの箱にまとめます。Gr・役割ごとの枠に業務を置き、点線は名前から推定したつながり（ある業務のできるものを別の業務が使っている、前後の業務）です。灰色の点線の箱は、月次アンケートで挙がったものの、まだ流れを登録していない業務です。保留中の業務は点線の枠に「（保留）」、廃止した業務は薄い色に「（廃止済み）」を付けます。" ~ ("\n業務の箱をクリックすると" ~ ("活動状況の案件のページ" if public else "案件詳細") ~ "を開きます。" if flows.info else "")) }}
+            {% if saved_at.info %}<span class="badge text-bg-warning align-middle" title="編集画面で直した名前・だれ・媒体・色・線・追加・削除を反映しています（配置は編集画面だけで使います）">手修正あり（{{ saved_at.info }}）</span>{% endif %}
+            {% if focus_label %}<span class="badge text-bg-warning align-middle"><i class="bi bi-exclamation-circle-fill"></i> {{ focus_label }}だけ</span>{% endif %}
+          </h5>
+          <div>{{ kind_legends.info|safe }}</div>
+        </div>
+        <div class="d-flex flex-column align-items-end gap-1">
+          <div class="d-flex flex-wrap justify-content-end gap-1">
+            {% if public %}{% if current_user %}<a class="btn btn-sm btn-outline-secondary" href="{{ url_for('bizmap.index', workplace_id=wp) }}">推進メンバーの図に戻る</a>{% endif %}
+            {% else %}
+            {% if focus_label %}<a class="btn btn-sm btn-warning" href="{{ url_for('bizmap.index', workplace_id=wp) }}#map-info">全体を表示</a>
+            {% elif same %}<a class="btn btn-sm btn-outline-warning" href="{{ url_for('bizmap.index', focus='same', workplace_id=wp) }}#map-info"><i class="bi bi-exclamation-circle-fill same-mark"></i> 同じかもしれない箱の流れだけ</a>{% endif %}
+            <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('bizmap.index', public=1, workplace_id=wp) }}" data-tip="ログインしていない人に見える図（人の名前を除いた図）を確かめます。">利用者に見える図</a>
+            <a class="btn btn-sm btn-primary" href="{{ url_for('bizmap.edit', kind='info', workplace_id=wp) }}">✎ この図を編集する</a>
+            {% endif %}
+          </div>
+          {% if flows.info %}
+          {{ zoom_toolbar('info') }}
+          {% endif %}
+        </div>
+      </div>
+      {% if flows.info %}
+      {{ flow_canvas('info', flows.info) }}
+      {% else %}
+      <div class="alert alert-light border mt-3 mb-0">業務が登録されると図が描かれます。</div>
+      {% endif %}
+    </div></div>
 
     {% if not public and (same or same_done or ai_enabled) %}
     <div class="card mt-3" id="same"><div class="card-body">
@@ -9727,7 +9699,7 @@ TEMPLATES = {
           <td class="small text-nowrap text-muted">{% if c.ai %}<span class="badge badge-flag me-1">AI</span>{% endif %}{{ {'info': '情報', 'pending': '業務（月次）', 'link': '前後の業務', 'task': '業務'}[c.kind] }}{% if c.kind == 'link' %}{{ C.tip("「" ~ c.owner ~ "」の" ~ ('前' if c.field == 'prev_task' else '後') ~ "の業務に書かれた名前と、登録済みの業務です。まとめると、仕事の流れの線でつながります。") }}{% elif c.kind == 'pending' %}{{ C.tip("月次アンケートで挙がった名前と、登録済みの業務です。まとめると、未登録の業務の箱は出なくなります。") }}{% elif c.kind == 'task' %}{{ C.tip("別々に登録された業務です。同じ業務なら、どちらかの登録を案件詳細で取り消してください。") }}{% endif %}</td>
           <td>「{{ c.a }}」<span class="text-muted">と</span>「{{ c.b }}」{% if c.ai %}{{ C.tip("AI の判断（確からしさ：" ~ c.ai.confidence ~ "）\n" ~ c.ai.reason) }}{% endif %}</td>
           <td class="text-end text-nowrap">
-            <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('bizmap.index', focus='same', pair=c.key, workplace_id=args.get('workplace_id') or None) }}#map-info">図で見る</a>
+            <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('bizmap.index', focus='same', pair=c.key, workplace_id=wp) }}#map-info">図で見る</a>
             {% if c.kind == 'info' %}{{ same_form('merge', 'info', c.a, c.b, label='「' ~ (c.a|truncate(14, True, '…', 0)) ~ '」にまとめる') }} {{ same_form('merge', 'info', c.b, c.a, label='「' ~ (c.b|truncate(14, True, '…', 0)) ~ '」にまとめる') }}
             {% elif c.kind in ('pending', 'link') %}{{ same_form('merge', 'task', c.a, c.b, c.task_id, label='同じ業務としてまとめる') }}
             {% else %}{% for tid in c.task_ids %}<a class="btn btn-sm btn-link" href="{{ url_for('cases.detail', task_id=tid) }}">案件{{ loop.index }}を開く</a>{% endfor %}{% endif %}
@@ -9910,16 +9882,14 @@ TEMPLATES = {
   </div>
 </header>
 
-{% if hl and (hl.tasks or hl.recent) %}
+{% if hl.tasks %}
 <section class="pb-wins" aria-label="これまでの成果">
   <div class="pb-strip">
-    {% if hl.tasks %}
     <div class="card pb-stat"><div class="card-body">
       <div class="stat-head"><span class="stat-tile tile-green"><i class="bi bi-hourglass-split"></i></span><span class="stat-label">年間削減工数</span></div>
       <div class="stat-value">{{ C.fmt_num(hl.saved_annual_hours) }}<span class="stat-unit">時間</span></div>
       <div class="stat-sub">月 {{ C.fmt_num(hl.saved_hours) }} 時間 ・ 削減率 {{ C.fmt_num(hl.reduction_rate, 1) }}%（棚卸し月間 {{ C.fmt_num(hl.total_hours, 1) }} 時間に対して）</div>
     </div></div>
-    {% endif %}
     {% for t in hl.recent %}
     <div class="card pb-case"><div class="card-body">
       <div class="stat-head"><span class="stat-tile tile-teal"><i class="bi bi-trophy"></i></span><span class="stat-label">改善事例</span></div>
@@ -9992,7 +9962,7 @@ TEMPLATES = {
   </div>
   <div class="pb-what">
     <div class="pb-title"><a href="{{ url_for('cases.detail' if current_user else 'board.task_detail', task_id=t.id) }}">{{ t.name }}</a>{% if t.is_on_hold %}<span class="pb-pill">保留</span>{% endif %}</div>
-    {% set note = t.progress_note or (t.result_note if t.status == '完了' else '') %}
+    {% set note = t.board_note %}
     {% if note %}<div class="pb-note">{{ note }}</div>{% endif %}
   </div>
   <div class="pb-progress">{{ stepper(t) }}</div>
@@ -10000,7 +9970,7 @@ TEMPLATES = {
 {% endmacro %}
 ''',
     'board/detail.html': r'''{% extends "base.html" %}
-{% from "flow/_macros.html" import zoom_toolbar %}
+{% from "flow/_macros.html" import zoom_toolbar, flow_canvas %}
 {% from "board/_macros.html" import stepper with context %}
 {% block title %}{{ task.name }}{% endblock %}
 {% block content %}
@@ -10028,7 +9998,7 @@ TEMPLATES = {
   <h5 class="card-title">進み具合</h5>
   {{ stepper(task) }}
   {% if plan %}<p class="mb-0 mt-2">着手順番 <b>{{ plan.rank }} 番目</b>（順番待ち {{ plan.total }} 件中）・着手の予定時期 <b>{{ plan.month }}</b>{{ C.tip(C.start_plan_tip()) }}</p>{% endif %}
-  {% set note = task.progress_note or (task.result_note if task.status == '完了' else '') %}
+  {% set note = task.board_note %}
   {% if note %}<p class="mb-0 mt-2">{{ note }}</p>{% endif %}
 </div></div>
 
@@ -10064,8 +10034,7 @@ TEMPLATES = {
         {{ zoom_toolbar('task') }}
       </div>
       {% if task_flow %}
-      <div class="flow-canvas"><div class="flow-inner" id="flow-task" data-def="def-task"><span class="text-muted small">描画中…</span></div></div>
-      <script type="text/plain" id="def-task">{{ task_flow|safe }}</script>
+      {{ flow_canvas('task', task_flow) }}
       {% else %}<p class="text-muted small mb-0">まだ流れがありません</p>{% endif %}
     </div></div>
   </div>
@@ -10083,7 +10052,7 @@ TEMPLATES = {
 {% endblock %}
 ''',
     'cases/detail.html': r'''{% extends "base.html" %}
-{% from "flow/_macros.html" import zoom_toolbar %}
+{% from "flow/_macros.html" import zoom_toolbar, flow_canvas %}
 {% from "board/_macros.html" import stepper with context %}
 {% block title %}{{ task.name }}{% endblock %}
 {% block content %}
@@ -10113,8 +10082,9 @@ TEMPLATES = {
     <div class="card mb-3"><div class="card-body">
       <h5 class="card-title">検討内容（登録された業務情報）</h5>
       <table class="table table-sm mb-0">
+        {% set extra = task.ai_extra_dict %}
         {% set aif = [] if task.verified else task.ai_fields_list %}
-        {% set rulef = task.ai_extra_dict.get('rule_fields') or [] %}
+        {% set rulef = extra.get('rule_fields') or [] %}
         {% set fixat = {'output_users_note': 'output_users', 'inputs_note': 'inputs'} %}
         {% macro mark(key) %}{% if key in aif %}<a href="#f-{{ fixat.get(key, key) }}" class="badge badge-flag me-1 text-decoration-none" title="案件管理の「業務情報」で直せます（直すと印が外れます）">{{ '推定' if key in rulef else 'AI推定' }}</a>{% endif %}{% endmacro %}
         {% if task.steps %}<tr><th class="w-25">手順（聞き取り）</th><td><ol class="mb-0 ps-3 rq-steps-table">{% for x in task.steps %}<li>{{ x.action }}{% set rec = x.receive or [] %}{% if rec %} <span class="text-muted small">［{% for r in rec %}{{ r['from'] }}{% if r['from'] and r.what %}：{% endif %}{{ r.what }}{% if not loop.last %}、{% endif %}{% endfor %}］</span>{% endif %}{% set rest = (x.system or '').split('、')|reject('in', rec|map(attribute='from')|list)|select|join('、') %}{% if rest %} <span class="text-muted small">［{{ rest }}］</span>{% endif %}{% if x.output %} <span class="small">→ {{ x.output }}</span>{% endif %}{% if x.to %} <span class="small text-muted">（{{ x.to }} へ{% if x.how %}・{{ x.how }}{% endif %}）</span>{% endif %}</li>{% endfor %}</ol></td></tr>{% endif %}
@@ -10125,7 +10095,7 @@ TEMPLATES = {
         <tr><th>前後の業務</th><td>{{ mark('prev_task') or mark('next_task') }}{{ task.prev_task or '－' }} → <strong>{{ task.name }}</strong> → {{ task.next_task or '－' }}</td></tr>
         <tr><th>関わる人・部署</th><td>{{ mark('actors') }}{{ task.actors_list|join('・') or '－' }}</td></tr>
         <tr><th>情報の受け取り元</th><td>{{ mark('info_from') }}{{ task.info_from or '－' }}</td></tr>
-        <tr><th>担当人数</th><td>{{ task.headcount or 1 }}人{% if task.ai_extra_dict.get('headcount_guess') %} <span class="small text-muted">（参考: AI の推定では {{ task.ai_extra_dict.headcount_guess }}人）</span>{{ C.tip("月間時間には入れていません。") }}{% endif %}</td></tr>
+        <tr><th>担当人数</th><td>{{ task.headcount or 1 }}人{% if extra.get('headcount_guess') %} <span class="small text-muted">（参考: AI の推定では {{ extra.headcount_guess }}人）</span>{{ C.tip("月間時間には入れていません。") }}{% endif %}</td></tr>
         <tr><th>使用ツール</th><td>{{ mark('tools') }}{{ task.tools_list|join('・') }}</td></tr>
         <tr><th>作業の性質</th><td>{{ mark('nature') }}{{ task.nature_list|join('・') }}</td></tr>
         <tr><th>困りごと</th><td>{{ mark('pains') }}{{ task.pains_list|join('・') }}{% if task.pains_note %}<div class="small text-muted">{{ task.pains_note }}</div>{% endif %}</td></tr>
@@ -10148,8 +10118,7 @@ TEMPLATES = {
         </div>
         {{ zoom_toolbar('task') }}
       </div>
-      <div class="flow-canvas"><div class="flow-inner" id="flow-task" data-def="def-task"><span class="text-muted small">描画中…</span></div></div>
-      <script type="text/plain" id="def-task">{{ task_flow|safe }}</script>
+      {{ flow_canvas('task', task_flow) }}
     </div></div>
 
     <div class="card mb-3"><div class="card-body">
@@ -10187,7 +10156,6 @@ TEMPLATES = {
       </div>
       {% endif %}
       {% endif %}
-      {% set extra = task.ai_extra_dict %}
       {% if extra.get('unknowns') %}
       <div class="small mt-2"><strong>聞き取りで分からなかったこと（担当者に確認）</strong>
         <ul class="mb-0">{% for q in extra.unknowns %}<li>{{ q }}</li>{% endfor %}</ul>
@@ -10315,7 +10283,7 @@ TEMPLATES = {
           <label class="form-label small mb-0">担当人数</label>
           <input type="number" name="headcount" class="form-control form-control-sm" min="1" max="999" step="1" value="{{ task.headcount or 1 }}">
         </div>
-        {% if task.ai_extra_dict.get('headcount_guess') %}<div class="col-12 small text-muted mt-0">AI の推定は {{ task.ai_extra_dict.headcount_guess }}人（参考）。{{ C.tip("同じ作業をしている人数が分かったら担当人数に入れてください（月間時間に掛けます）。") }}</div>{% endif %}
+        {% if extra.get('headcount_guess') %}<div class="col-12 small text-muted mt-0">AI の推定は {{ extra.headcount_guess }}人（参考）。{{ C.tip("同じ作業をしている人数が分かったら担当人数に入れてください（月間時間に掛けます）。") }}</div>{% endif %}
         <div class="col-6">
           <label class="form-label small mb-0" for="f-prev_task">前の業務</label>
           <input type="text" name="prev_task" id="f-prev_task" class="form-control form-control-sm" value="{{ task.prev_task or '' }}" maxlength="500">
@@ -10421,7 +10389,7 @@ TEMPLATES = {
     'cases/index.html': r'''{% extends "base.html" %}
 {% from "board/_macros.html" import stepper with context %}
 {% block title %}改善案件一覧{% endblock %}
-{% macro opt(name, value, text) -%}<option value="{{ value }}" {% if args.get(name) == value|string %}selected{% endif %}>{{ text }}</option>{%- endmacro %}
+{% macro opt(name, value, text, default=none) -%}<option value="{{ value }}" {% if args.get(name, default) == value|string %}selected{% endif %}>{{ text }}</option>{%- endmacro %}
 {% macro pick(label, name) -%}
 <div class="col-6 col-md-4 col-xl">
       <label class="form-label small mb-0">{{ label }}</label>
@@ -10452,9 +10420,9 @@ TEMPLATES = {
     </div>
     <div class="col-6 col-md-4 col-xl d-flex gap-1">
       <select name="sort" class="form-select form-select-sm">
-        <option value="minutes" {% if args.get('sort', 'minutes') == 'minutes' %}selected{% endif %}>月間時間順</option>
-        <option value="new" {% if args.get('sort') == 'new' %}selected{% endif %}>新しい順</option>
-        <option value="name" {% if args.get('sort') == 'name' %}selected{% endif %}>名前順</option>
+        {{ opt('sort', 'minutes', '月間時間順', 'minutes') }}
+        {{ opt('sort', 'new', '新しい順') }}
+        {{ opt('sort', 'name', '名前順') }}
       </select>
       <button class="btn btn-sm btn-primary text-nowrap">表示</button>
     </div>
@@ -10511,26 +10479,16 @@ TEMPLATES = {
   <button type="button" class="btn btn-outline-secondary" data-zoom="in" title="拡大">＋</button>
 </div>
 {%- endmacro %}
+{% macro flow_canvas(key, definition) -%}
+<div class="flow-canvas"><div class="flow-inner" id="flow-{{ key }}" data-def="def-{{ key }}"><span class="text-muted small">描画中…</span></div></div>
+<script type="text/plain" id="def-{{ key }}">{{ definition|safe }}</script>
+{%- endmacro %}
 ''',
     'index.html': r'''{% extends "base.html" %}
 {% block title %}ダッシュボード{% endblock %}
 {% from "stats/_macros.html" import num, pct, delta, card, chart_card with context %}
-{% macro bar_list(title, rows, label_width='9rem', bar_cls='', empty='データなし', cols='col-lg-4') -%}
-  <div class="{{ cols }}">
-    <div class="card h-100"><div class="card-body">
-      <h5 class="card-title">{{ title }}</h5>
-      {% set top = (rows|map(attribute=1)|max) if rows else 1 %}
-      {% for label, n in rows %}
-      <div class="d-flex align-items-center small mb-1">
-        <div style="width: {{ label_width }}">{{ label }}</div>
-        <div class="progress flex-grow-1" style="height: 14px"><div class="progress-bar{% if bar_cls %} {{ bar_cls }}{% endif %}" style="width: {{ (n / (top or 1) * 100)|round }}%"></div></div>
-        <div style="width: 3rem" class="text-end">{{ n }} 人</div>
-      </div>
-      {% else %}{% if empty %}
-      <p class="text-muted small mb-0">{{ empty }}</p>
-      {% endif %}{% endfor %}
-    </div></div>
-  </div>
+{% macro vs_prev(key, unit, better='up') -%}
+{% set sl, sp = pr.survey_last, pr.survey_prev %}{% if sl %}{{ sl.label }}{% if sp %} {{ delta(sl[key], sp[key], unit, better) }}<span class="text-muted"> 前の月度と比べて</span>{% endif %}{% else %}月次アンケートの回答はまだありません{% endif %}
 {%- endmacro %}
 {% block content %}
 {% if k.task_count == 0 %}
@@ -10546,7 +10504,7 @@ TEMPLATES = {
 <div class="row g-3 mb-2">
   {% call card('bi-hourglass-split', 'tile-green', '年間削減工数', C.fmt_num(k.saved_annual_hours), '時間', '完了した案件の、改善前後の月間時間の差 × 12') %}削減率 {{ C.fmt_num(k.reduction_rate, 1) }}%（棚卸し月間 {{ C.fmt_num(k.total_hours, 1) }} 時間に対して）{% endcall %}
   {% call card('bi-trophy', 'tile-teal', '完了した改善', k.completed_count, '件', '活動状況で「完了」になった案件') %}案件完了率 {{ pct(pr.completion_rate) }}（全 {{ k.task_count }} 件）{% endcall %}
-  {% call card('bi-list-check', 'tile-orange', 'PCの定型・定期業務', num(sl.hours_month) if sl else '－', '時間/月', '月次アンケートの推計 月間時間（いちばん新しい月度）。減っていけば効果あり') %}{% if sl %}{{ sl.label }}{% if sp %} {{ delta(sl.hours_month, sp.hours_month, ' 時間', 'down') }}<span class="text-muted"> 前の月度と比べて</span>{% endif %}{% else %}月次アンケートの回答はまだありません{% endif %}{% endcall %}
+  {% call card('bi-list-check', 'tile-orange', 'PCの定型・定期業務', num(sl.hours_month) if sl else '－', '時間/月', '月次アンケートの推計 月間時間（いちばん新しい月度）。減っていけば効果あり') %}{{ vs_prev('hours_month', ' 時間', 'down') }}{% endcall %}
   {% call card('bi-people', 'tile-indigo', '自主改善者', k.self_improver_count, '人', '自ら改善に取り組みたい人') %}回答した人 {{ k.respondent_count }} 人中{% endcall %}
 </div>
 <div class="card mb-2"><div class="card-body">
@@ -10577,11 +10535,23 @@ TEMPLATES = {
 <div class="row g-3 mb-2">
   {% call card('bi-person-workspace', 'tile-indigo', '伴走中の案件', pr.accompanied, '件', '担当区分が「自主改善」で、改善チームが伴走している案件（完了を除く）', 'col-6 col-lg-4') %}自主改善を希望した人と一緒に進めています{% endcall %}
   {% call card('bi-award', 'tile-green', '自主改善で完了', pr.self_done, '件', '担当区分が「自主改善」で完了した案件', 'col-6 col-lg-4') %}完了した改善のうち {{ pct(pr.independent_rate) }}（改善チームの直接開発によらない割合）{% endcall %}
-  {% call card('bi-hand-thumbs-up', 'tile-blue', '自分で・一緒に取り組みたい率', num(sl.self_rate) if sl else '－', '%', '月次アンケートで「自分で取り組みたい」か「学びながら改善チームと一緒に取り組みたい」と答えた人の割合（いちばん新しい月度）', 'col-6 col-lg-4') %}{% if sl %}{{ sl.label }}{% if sp %} {{ delta(sl.self_rate, sp.self_rate, 'pt') }}<span class="text-muted"> 前の月度と比べて</span>{% endif %}{% else %}月次アンケートの回答はまだありません{% endif %}{% endcall %}
+  {% call card('bi-hand-thumbs-up', 'tile-blue', '自分で・一緒に取り組みたい率', num(sl.self_rate) if sl else '－', '%', '月次アンケートで「自分で取り組みたい」か「学びながら改善チームと一緒に取り組みたい」と答えた人の割合（いちばん新しい月度）', 'col-6 col-lg-4') %}{{ vs_prev('self_rate', 'pt') }}{% endcall %}
 </div>
 <h5 class="sub-title mt-3 mb-2"><span>意欲{{ C.tip("回答した人（対象外を除く）で数えます。月次アンケートの改善の進め方は、直近" ~ C.STANCE_MONTHS ~ "か月の答えで数えます。") }}</span></h5>
 <div class="row g-3 mb-4">
-  {{ bar_list('意欲（「自動化したい業務を登録」と直近の月次）', wish_counts, '15rem', empty='', cols='col-lg-8') }}
+  <div class="col-lg-8">
+    <div class="card h-100"><div class="card-body">
+      <h5 class="card-title">意欲（「自動化したい業務を登録」と直近の月次）</h5>
+      {% set top = wish_counts|map(attribute=1)|max %}
+      {% for label, n in wish_counts %}
+      <div class="d-flex align-items-center small mb-1">
+        <div style="width: 15rem">{{ label }}</div>
+        <div class="progress flex-grow-1" style="height: 14px"><div class="progress-bar" style="width: {{ (n / (top or 1) * 100)|round }}%"></div></div>
+        <div style="width: 3rem" class="text-end">{{ n }} 人</div>
+      </div>
+      {% endfor %}
+    </div></div>
+  </div>
 </div>
 
 <h2 class="section-title">活動定着{{ C.tip("アンケートへの参加と、Gr・役割ごとの活動の広がり") }}</h2>
@@ -11364,13 +11334,14 @@ TEMPLATES = {
 ''',
     'monthly/results.html': r'''{% extends "base.html" %}
 {% block title %}アンケート結果分析{% endblock %}
-{% from "stats/_macros.html" import num, pct, delta, card, chart_card with context %}
+{% from "stats/_macros.html" import num, delta, card, chart_card with context %}
 {% macro val(v, m) -%}{{ num(v, m.digits) }}{% if v is not none and m.unit != '人' %}{{ m.unit }}{% endif %}{%- endmacro %}
 {% macro kpi(m, cur, prev, note) -%}
 {% call card('', '', m.label, num(cur, m.digits), m.unit, m.tip, 'col-6 col-md-4 col-xl-2') %}{{ delta(cur, prev, 'pt' if m.unit == '%' else m.unit, m.better, m.digits) }}{% if cur is not none and prev is not none %} <span class="text-muted">{{ note }}</span>{% endif %}{% endcall %}
 {%- endmacro %}
-{% macro task_table(t) -%}
-<div class="table-responsive">
+{% macro task_section(t, tip) -%}
+<h2 class="section-title">挙げられた業務{{ C.tip(tip) }}<span class="section-sub">{{ t.total }} 件{% if t.total > t.rows|length %}（上位 {{ t.rows|length }} 件）{% endif %}・自動化したい業務として登録済み {{ t.registered }} 件</span></h2>
+<div class="card mb-2"><div class="card-body"><div class="table-responsive">
 <table class="table table-sm align-middle mb-0">
   <thead><tr><th>業務名</th><th class="text-end">挙げた人{{ C.tip("行っている業務・なくしたい業務のどちらかに書いた人の数") }}</th><th class="text-end">なくしたい人</th><th class="text-end">挙げた月数</th><th>主な Gr・役割</th><th>登録の有無{{ C.tip("同じ名前（業務マップでまとめた別名を含む）の業務が、「自動化したい業務を登録」で登録されているか") }}</th></tr></thead>
   <tbody>
@@ -11381,7 +11352,7 @@ TEMPLATES = {
   {% endfor %}
   </tbody>
 </table>
-</div>
+</div></div></div>
 {%- endmacro %}
 {% macro moves(t) -%}
 <div class="table-responsive">
@@ -11475,8 +11446,7 @@ TEMPLATES = {
   <div class="table-responsive"><table class="table table-sm align-middle mb-0 sa-matrix" id="sa-matrix"></table></div>
 </div></div>
 
-<h2 class="section-title">挙げられた業務{{ C.tip("期間中の回答で、行っている業務・なくしたい業務として挙げられた名前。挙げた人の多い順") }}<span class="section-sub">{{ data.tasks.total }} 件{% if data.tasks.total > data.tasks.rows|length %}（上位 {{ data.tasks.rows|length }} 件）{% endif %}・自動化したい業務として登録済み {{ data.tasks.registered }} 件</span></h2>
-<div class="card mb-2"><div class="card-body">{{ task_table(data.tasks) }}</div></div>
+{{ task_section(data.tasks, "期間中の回答で、行っている業務・なくしたい業務として挙げられた名前。挙げた人の多い順") }}
 
 <h2 class="section-title">設問ごとの推移{{ C.tip("選択式の設問ごとに、選択肢の割合（%）が月度ごとにどう動いたか。追加した設問も出します") }}</h2>
 <div class="row g-3 mb-2">
@@ -11575,8 +11545,7 @@ TEMPLATES = {
 </div></div>
 {% endif %}
 
-<h2 class="section-title">挙げられた業務{{ C.tip("この月度の回答で、行っている業務・なくしたい業務として挙げられた名前。挙げた人の多い順") }}<span class="section-sub">{{ month.tasks.total }} 件{% if month.tasks.total > month.tasks.rows|length %}（上位 {{ month.tasks.rows|length }} 件）{% endif %}・自動化したい業務として登録済み {{ month.tasks.registered }} 件</span></h2>
-<div class="card mb-2"><div class="card-body">{{ task_table(month.tasks) }}</div></div>
+{{ task_section(month.tasks, "この月度の回答で、行っている業務・なくしたい業務として挙げられた名前。挙げた人の多い順") }}
 {% endif %}
 
 {% if survey %}
@@ -11784,6 +11753,12 @@ TEMPLATES = {
 ''',
     'survey/index.html': r'''{% extends "base.html" %}
 {% block title %}自動化したい業務を登録{% endblock %}
+{% macro pill_fields(prefix) -%}
+<div class="rq-field" data-key="frequency"><div class="rq-label"><span>頻度</span><span class="rq-req">必須</span></div><div class="rq-pills" id="{{ prefix }}frequency"></div><div class="rq-err"></div></div>
+        <div class="rq-field" data-key="duration"><div class="rq-label"><span>1回の時間</span><span class="rq-req">必須</span></div><div class="rq-pills" id="{{ prefix }}duration"></div><div class="rq-err"></div></div>
+        <div class="rq-field d-none" data-key="shift" id="{{ prefix }}shift-field"><div class="rq-label"><span>この業務はいつやりますか</span><span class="rq-req">必須</span></div><div class="rq-pills" id="{{ prefix }}shift"></div><div class="rq-err"></div></div>
+        <div class="rq-field" data-key="wish"><div class="rq-label"><span>この業務をどうしたいですか</span><span class="rq-req">必須</span></div><div class="rq-pills" id="{{ prefix }}wish"></div><div class="rq-err"></div></div>
+{%- endmacro %}
 {% block content %}
 <div class="rq" id="rq">
   <div class="rq-top">
@@ -11857,10 +11832,7 @@ TEMPLATES = {
       <div id="rq-final" class="rq-final d-none">
         <div class="rq-final-title">あと少しです。下の項目を選んで登録してください。</div>
         <div class="rq-field d-none" data-key="name" id="rq-name-field"><div class="rq-label"><span>業務名</span><span class="rq-req">必須</span></div><input type="text" class="form-control" id="rq-name" maxlength="200" placeholder="例：日報の実績を集計表に転記する" aria-label="業務名"><div class="rq-err"></div></div>
-        <div class="rq-field" data-key="frequency"><div class="rq-label"><span>頻度</span><span class="rq-req">必須</span></div><div class="rq-pills" id="rq-frequency"></div><div class="rq-err"></div></div>
-        <div class="rq-field" data-key="duration"><div class="rq-label"><span>1回の時間</span><span class="rq-req">必須</span></div><div class="rq-pills" id="rq-duration"></div><div class="rq-err"></div></div>
-        <div class="rq-field d-none" data-key="shift" id="rq-shift-field"><div class="rq-label"><span>この業務はいつやりますか</span><span class="rq-req">必須</span></div><div class="rq-pills" id="rq-shift"></div><div class="rq-err"></div></div>
-        <div class="rq-field" data-key="wish"><div class="rq-label"><span>この業務をどうしたいですか</span><span class="rq-req">必須</span></div><div class="rq-pills" id="rq-wish"></div><div class="rq-err"></div></div>
+        {{ pill_fields('rq-') }}
         <div class="form-check rq-self">
           <input class="form-check-input" type="checkbox" id="rq-self">
           <label class="form-check-label" for="rq-self" id="rq-self-label"></label>
@@ -11877,10 +11849,7 @@ TEMPLATES = {
         <div class="rq-doc-head"><i class="bi bi-paperclip" aria-hidden="true"></i><span>自動化したい業務の手順書を送る</span>{{ C.tip("推進メンバーが手順書から手順を抜き出して、この業務を登録します。") }}</div>
         <div class="rq-field" data-key="title"><div class="rq-label"><span>業務名</span><span class="rq-req">必須</span></div><input type="text" class="form-control" id="rq-doc-title" maxlength="200" placeholder="例：日報の実績を集計表に転記する"><div class="rq-err"></div></div>
         <div class="rq-field" data-key="workers"><div class="rq-label"><span>作業対象者</span><span class="rq-req">必須</span>{{ C.tip("この業務をやっている人（役割と人数）。") }}</div><input type="text" class="form-control" id="rq-doc-workers" maxlength="200" placeholder="例：自分だけ／各班の班長（4人）"><div class="rq-err"></div></div>
-        <div class="rq-field" data-key="frequency"><div class="rq-label"><span>頻度</span><span class="rq-req">必須</span></div><div class="rq-pills" id="rq-doc-frequency"></div><div class="rq-err"></div></div>
-        <div class="rq-field" data-key="duration"><div class="rq-label"><span>1回の時間</span><span class="rq-req">必須</span></div><div class="rq-pills" id="rq-doc-duration"></div><div class="rq-err"></div></div>
-        <div class="rq-field d-none" data-key="shift" id="rq-doc-shift-field"><div class="rq-label"><span>この業務はいつやりますか</span><span class="rq-req">必須</span></div><div class="rq-pills" id="rq-doc-shift"></div><div class="rq-err"></div></div>
-        <div class="rq-field" data-key="wish"><div class="rq-label"><span>この業務をどうしたいですか</span><span class="rq-req">必須</span></div><div class="rq-pills" id="rq-doc-wish"></div><div class="rq-err"></div></div>
+        {{ pill_fields('rq-doc-') }}
         <div class="rq-field" data-key="files"><div class="rq-label"><span>手順書</span><span class="rq-req">必須</span>{{ C.tip("Word・Excel・PowerPoint・PDF・写真など、形式は問いません。" ~ doc.max_files ~ " 個まで、合計 " ~ doc.max_mb ~ " MB まで。") }}</div>
           <label class="rq-drop" id="rq-doc-drop"><input type="file" id="rq-doc-files" multiple class="d-none"><i class="bi bi-cloud-arrow-up" aria-hidden="true"></i><span>ここにファイルをドロップするか、クリックして選ぶ</span></label>
           <ul class="rq-doc-files" id="rq-doc-list"></ul><div class="rq-err"></div></div>
@@ -12326,7 +12295,7 @@ document.addEventListener("DOMContentLoaded", function () {
   function edgeLabel(e) {
     if (e.label) return e.label;
     if (e.type === "work") return (e.handoff === "push" || e.handoff === "pull") && KC.vocab.handoff[e.handoff] ? KC.vocab.handoff[e.handoff].label : "";
-    var r = e.show_method && e.method ? vrow("methods", e.method) : null, m = r ? r.label : "";
+    var r = edgeMethodRow(e), m = r ? r.label : "";
     if (e.note) return m ? e.note + "／" + m : e.note;
     return m;
   }
@@ -12698,7 +12667,7 @@ document.addEventListener("DOMContentLoaded", function () {
       text.contentEditable = "false";
       text.classList.remove("fe-editing");
       editingId = null;
-      var value = text.textContent.replace(/\s+$/, "").trim();
+      var value = text.textContent.trim();
       if (!cancel && value && value !== n.text) {
         n.text = value;
         n.text_edited = true;
@@ -12730,9 +12699,15 @@ document.addEventListener("DOMContentLoaded", function () {
     return n;
   }
 
-  function pushManualEdge(from, to, type) {
-    G.edges.push({ id: from + "->" + to, from: from, to: to, label: "", type: type, method: "", handoff: "", show_method: false, inferred: false, source: "manual", reversed: false, label_edited: false });
+  // 手で引いた線（ラベル・方法・引き継ぎ方はまだない）。線の端をつなぎ替えるときも、この形から作る
+  function manualEdge(from, to, type) {
+    return { id: from + "->" + to, from: from, to: to, label: "", type: type, method: "", handoff: "", show_method: false, inferred: false, source: "manual", reversed: false, label_edited: false };
   }
+  function pushManualEdge(from, to, type) { G.edges.push(manualEdge(from, to, type)); }
+  // 図から外した自動生成の線は、非表示の一覧に入れる（再生成しても出てこないように。手で引いた線は入れない）
+  function suppressEdge(e) { if (e.source !== "manual" && G.suppressed_edges.indexOf(e.id) === -1) G.suppressed_edges.push(e.id); }
+  // 非表示にした線と同じ線（同じ箱から同じ箱へ）を手で引いたら、非表示の一覧から外す
+  function unsuppressEdge(id) { var i = G.suppressed_edges.indexOf(id); if (i !== -1) G.suppressed_edges.splice(i, 1); }
 
   // 新しい箱を置く。fromId があれば、その箱から線でつなぐ（箱と線を1回の「元に戻す」で消せるよう、履歴は線を足してから積む）
   function addAt(pt, type, fromId) {
@@ -12774,7 +12749,7 @@ document.addEventListener("DOMContentLoaded", function () {
   function deleteEdge(id) {
     var e = edgeById(id);
     if (!e) return;
-    if (e.source !== "manual" && G.suppressed_edges.indexOf(id) === -1) G.suppressed_edges.push(id);
+    suppressEdge(e);
     G.edges = G.edges.filter(function (x) { return x.id !== id; });
     if (selectedEdge === id) selectedEdge = null;
     closePopovers();
@@ -12827,18 +12802,14 @@ document.addEventListener("DOMContentLoaded", function () {
     if (el) el.classList.add(bad ? "fe-link-bad" : "fe-link-ok");
   }
 
-  function startLink(id) {
-    if (linkSource === id) { cancelLink(); return; }
-    linkSource = id;
-    els.canvas.classList.add("fe-linking");
-    els.nodes.querySelectorAll(".fe-node").forEach(function (el) { el.classList.toggle("fe-link-source", el.dataset.id === id); });
-  }
   // ● を押したところから線を引きはじめる
   function beginLink(id, ev) {
     closePopovers();
     if (linkSource) cancelLink();
     selectOnly(null);
-    startLink(id);
+    linkSource = id;
+    els.canvas.classList.add("fe-linking");
+    els.nodes.querySelectorAll(".fe-node").forEach(function (el) { el.classList.toggle("fe-link-source", el.dataset.id === id); });
     gesture = { kind: "link", x0: ev.clientX, y0: ev.clientY, moved: false };
     setMode("相手の箱の上で離すと線を引きます。何もない所で離すと、新しい箱ができます（Esc で中止）");
   }
@@ -12855,7 +12826,7 @@ document.addEventListener("DOMContentLoaded", function () {
     els.grips.innerHTML = "";
     setMode("つなぎ替える先の箱の上で離してください（Esc で中止）");
   }
-  // 続いている操作をやめる（線を引く・つなぎ替えるの途中なら、仮の線も消す）
+  // 続いている操作をやめる（つなぎ替えの途中なら、仮の線と案内も消す。線を引いている途中なら、それらは cancelLink が消す）
   function endGesture() {
     var g = gesture;
     gesture = null;
@@ -12892,13 +12863,9 @@ document.addEventListener("DOMContentLoaded", function () {
     cancelLink();
     if (why) { flash(why, 2600); return; }
     var id = from + "->" + to;
-    var sup = G.suppressed_edges.indexOf(id);
-    if (sup !== -1) G.suppressed_edges.splice(sup, 1);
+    unsuppressEdge(id);
     pushManualEdge(from, to, typeOf(na) === "work" && typeOf(nb) === "work" ? "work" : "info");
-    selected = [];
-    paintSelection();
-    selectedEdge = id;  // 引いた線を選んだままにする（端の ● ですぐつなぎ替えられ、Delete で消せる）
-    drawEdges();
+    selectEdge(id);  // 引いた線を選んだままにする（端の ● ですぐつなぎ替えられ、Delete で消せる）
     pushHistory();
   }
 
@@ -12912,16 +12879,15 @@ document.addEventListener("DOMContentLoaded", function () {
     var why = linkError(from, to, id);
     if (why) { flash(why, 2600); return false; }
     var work = typeOf(nodeById(from)) === "work" && typeOf(nodeById(to)) === "work";
-    var moved = { id: from + "->" + to, from: from, to: to, label: e.label || "", type: work ? "work" : "info", method: "", handoff: "", show_method: false,
-      inferred: false, source: "manual", reversed: false, label_edited: !!e.label_edited };
+    var moved = manualEdge(from, to, work ? "work" : "info");
+    moved.label = e.label || ""; moved.label_edited = !!e.label_edited;
     if ((e.type === "work") === work) {  // 線の種類が変わらなければ、方法・引き継ぎ方もそのまま持っていく
       moved.method = e.method || ""; moved.show_method = !!e.show_method; moved.method_edited = !!e.method_edited;
       moved.handoff = e.handoff || ""; moved.handoff_edited = !!e.handoff_edited;
     }
-    if (e.source !== "manual" && G.suppressed_edges.indexOf(e.id) === -1) G.suppressed_edges.push(e.id);
+    suppressEdge(e);
     G.edges = G.edges.filter(function (x) { return x !== e; });
-    var sup = G.suppressed_edges.indexOf(moved.id);
-    if (sup !== -1) G.suppressed_edges.splice(sup, 1);
+    unsuppressEdge(moved.id);
     G.edges.push(moved);
     selectedEdge = moved.id;
     return true;
@@ -13013,7 +12979,7 @@ document.addEventListener("DOMContentLoaded", function () {
         var x = nodeById(e.from), y = nodeById(e.to);
         if (!x || !y) return true;
         if (typeOf(x) === "info" && typeOf(y) === "info") {
-          if (e.source !== "manual" && G.suppressed_edges.indexOf(e.id) < 0) G.suppressed_edges.push(e.id);
+          suppressEdge(e);
           return false;
         }
         e.type = typeOf(x) === "work" && typeOf(y) === "work" ? "work" : "info";
@@ -13312,10 +13278,11 @@ document.addEventListener("DOMContentLoaded", function () {
     if (dirty) { e.preventDefault(); e.returnValue = ""; }
   });
 
-  function apiUrl() {
+  // 図の API（base を渡せばその API）に、図の種類と Gr・役割を付けた URL
+  function apiUrl(base) {
     var q = new URLSearchParams({ kind: cfg.kind });
     if (cfg.workplace) q.set("workplace_id", cfg.workplace);
-    return cfg.api + "?" + q.toString();
+    return (base || cfg.api) + "?" + q.toString();
   }
   async function getJson(url) {
     var res = await fetch(url, { headers: { Accept: "application/json" } });
@@ -13409,7 +13376,6 @@ document.addEventListener("DOMContentLoaded", function () {
   var wbList = document.getElementById("fe-wb-list");
   var wbApply = document.getElementById("fe-wb-apply");
   var wbApi = cfg.api.replace(/\/graph$/, "/writeback");
-  function writebackUrl() { return wbApi + apiUrl().slice(cfg.api.length); }
 
   async function openWriteback() {
     if (dirty) {
@@ -13421,7 +13387,7 @@ document.addEventListener("DOMContentLoaded", function () {
     wbPop.classList.add("fe-show");
     wbPop.style.left = "16px"; wbPop.style.top = "16px";
     try {
-      var data = await getJson(writebackUrl());
+      var data = await getJson(apiUrl(wbApi));
       var items = data.candidates || [];
       if (!items.length) {
         wbList.innerHTML = '<div class="text-muted small">反映できる変更はありません。業務同士の矢印、情報源や部署から業務への矢印、業務名の修正、消した前後の矢印が対象です。</div>';
@@ -13686,7 +13652,7 @@ document.addEventListener("DOMContentLoaded", function () {
   // ---------- ホイールで拡大縮小（全画面ではそのまま、ふつうの表示では Ctrl を押しながら。ページのスクロールを止めないため） ----------
   document.addEventListener("wheel", function (e) {
     var canvas = e.target.closest ? e.target.closest(".flow-canvas") : null;
-    if (!canvas || (e.target.closest(".flow-fullbar"))) return;
+    if (!canvas || e.target.closest(".flow-fullbar")) return;
     if (!canvas.classList.contains("flow-max") && !e.ctrlKey) return;
     var el = canvas.querySelector(".flow-inner");
     if (!el || !el.querySelector("svg")) return;
@@ -13941,7 +13907,7 @@ body.flow-max-open { overflow: hidden; }
 .fe-color[data-color="blue"] { background: #dbeafe; }
 .fe-color[data-color="purple"] { background: #e9d5ff; }
 .fe-color[data-color="pink"] { background: #fce7f3; }
-/* ---- 管理: 業務マップの区分・人財一覧 ---- */
+/* ---- 管理: 業務マップの区分・AI の聞き取りの設定・メール設定・人財一覧 ---- */
 .mv-move { display: flex; gap: 2px; }
 .mv-move .btn { padding: 0 0.4rem; line-height: 1.3; font-size: 0.7rem; }
 .mv-words { min-width: 16rem; }
@@ -13953,6 +13919,7 @@ body.flow-max-open { overflow: hidden; }
 .iq-table .iq-chips { min-width: 13rem; display: inline-block; }
 .iq-pre { white-space: pre-wrap; font-size: 0.8rem; max-height: 30rem; overflow: auto; background: #f7f7f9; padding: 0.75rem; border-radius: 8px; }
 .mv-savebar { position: sticky; bottom: 0; z-index: 5; display: flex; gap: 0.5rem; align-items: center; padding: 0.75rem 0; background: linear-gradient(to top, #f5f6f8 70%, rgba(245, 246, 248, 0)); }
+.mail-sample { white-space: pre-wrap; background: var(--ui-fill); padding: 0.6rem 0.75rem; border-radius: var(--ui-radius-sm); font-size: 0.82rem; margin: 0.25rem 0 0; }
 .member-wrap { overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
 .member-wrap::-webkit-scrollbar { display: none; }
 .member-hscroll { position: sticky; bottom: 0; z-index: 3; overflow-x: auto; overflow-y: hidden; background: #fff; }
@@ -13989,7 +13956,7 @@ body.flow-max-open { overflow: hidden; }
 .member-filter-menu { max-height: 50vh; overflow-y: auto; min-width: 11rem; padding: 0.4rem 0.6rem; font-size: 0.8rem; }
 .member-filter-menu .form-check { margin-bottom: 0.15rem; white-space: nowrap; }
 .member-table tfoot th, .member-table tfoot td { background: #f8f9fa; font-size: 0.8rem; line-height: 1.2; }
-/* ---- 進捗掲示板 ---- */
+/* ---- 活動状況 ---- */
 .pb-head { margin: 0.25rem 0 0.75rem; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 0.75rem 1.5rem; }
 .pb-head-main { flex: 1 1 420px; min-width: 0; }
 .pb-link { color: var(--ui-accent); text-decoration: none; font-size: 0.9rem; white-space: nowrap; }
@@ -14205,7 +14172,7 @@ hr { border-color: var(--ui-line); opacity: 1; }
 .alert-secondary { background: #ececf0; color: #4b4b50; }
 .btn-close:focus { box-shadow: none; }
 
-/* 進捗掲示板（見出しの強弱） */
+/* 活動状況（見出しの強弱） */
 .pb-section .pb-n { color: var(--ui-text-3); font-weight: 600; font-size: 1rem; }
 @media (max-width: 575.98px) {
   .pb-h1 { font-size: 1.6rem; }
@@ -14332,7 +14299,7 @@ summary { transition: color 0.15s ease; }
 @keyframes ui-pick { 0% { transform: scale(1); } 40% { transform: scale(1.07); } 100% { transform: scale(1); } }
 .mq-option input:checked + span { animation: ui-pick 0.32s cubic-bezier(0.3, 1.4, 0.4, 1); }
 
-/* 月次アンケート: 進み具合（あと何問か） */
+/* 月次アンケート: 必須の設問に全部答えたら、送信ボタンを光らせる */
 @keyframes ui-glow { 0%, 100% { box-shadow: 0 0 0 0 rgba(0, 113, 227, 0); } 50% { box-shadow: 0 0 0 6px rgba(0, 113, 227, 0.16); } }
 .mq-ready #mq-submit { animation: ui-glow 1.8s ease-in-out 2; }
 
@@ -14341,7 +14308,7 @@ summary { transition: color 0.15s ease; }
   .ui-reveal { opacity: 1 !important; transform: none !important; }
 }
 
-/* 進捗掲示板: 割合の帯と凡例 */
+/* 活動状況: 割合の帯と凡例 */
 .pb-summary { max-width: 580px; margin-top: 0.7rem; }
 .pb-bar { display: flex; gap: 3px; height: 10px; border-radius: 999px; overflow: hidden; background: var(--ui-fill); }
 .pb-seg { display: block; flex: 0 1 0%; min-width: 8px; border-radius: 999px; transform-origin: left center; animation: ui-draw 0.8s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
@@ -14380,7 +14347,7 @@ summary { transition: color 0.15s ease; }
 .pb-steps-sm .pb-track { height: 5px; }
 .pb-steps-sm .pb-label, .pb-steps-sm .pb-date { display: none; }
 .pb-steps-sm .pb-step.is-current .pb-track { box-shadow: none; }
-/* 掲示板の行では帯を少し太く */
+/* 活動状況の行では帯を少し太く */
 .pb-row .pb-track { height: 8px; }
 /* 動き: 済んだ区間が左から順に伸び、いまの区間がゆっくり呼吸する */
 @keyframes ui-breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
@@ -14430,7 +14397,7 @@ summary { transition: color 0.15s ease; }
 .mq-emp-ng { color: #dc3545; }
 .mq-q { padding: 1.1rem 0; border-bottom: 1px solid var(--ui-line); }
 .mq-q-head { display: flex; align-items: baseline; gap: 0.6rem; margin-bottom: 0.7rem; }
-.mq-no { display: inline-flex; align-items: center; justify-content: center; min-width: 1.7rem; height: 1.7rem; background: var(--ui-text); color: #fff; font-size: 0.8rem; font-weight: 700; flex: 0 0 auto; align-self: center; }
+.mq-no { display: inline-flex; align-items: center; justify-content: center; min-width: 1.7rem; height: 1.7rem; background: var(--ui-text); color: #fff; font-size: 0.8rem; font-weight: 700; flex: 0 0 auto; align-self: center; border-radius: 999px; padding: 0 0.5rem; }
 .mq-text { font-weight: 600; font-size: 1.02rem; line-height: 1.4; }
 .mq-optional { font-size: 0.72rem; color: var(--ui-text-3); border: 1px solid var(--ui-line); border-radius: 4px; padding: 0 0.35rem; align-self: center; white-space: nowrap; }
 .mq-required { font-size: 0.72rem; color: var(--ui-red-text); background: var(--ui-red-soft); border-radius: 4px; padding: 0 0.35rem; align-self: center; white-space: nowrap; font-weight: 700; }
@@ -14456,7 +14423,7 @@ summary { transition: color 0.15s ease; }
   .mq-title { font-size: 1.5rem; }
   .mq-option span { padding: 0.5rem 0.85rem; font-size: 0.9rem; }
 }
-/* ---- 月次アンケート（集計） ---- */
+/* ---- アンケート結果分析: 設問ごとの割合の帯・自由記述の一覧 ---- */
 .mq-stat-head { display: flex; align-items: center; gap: 0.6rem; margin-bottom: 0.9rem; }
 .mq-bars { display: flex; flex-direction: column; gap: 0.5rem; }
 .mq-bar-row { display: grid; grid-template-columns: minmax(90px, 32%) 1fr minmax(80px, auto); gap: 0.75rem; align-items: center; font-size: 0.9rem; }
@@ -14562,7 +14529,7 @@ summary { transition: color 0.15s ease; }
 .sa-move td.is-same { background: #f2f2f7; }
 .trend-table th, .trend-table td { white-space: nowrap; font-variant-numeric: tabular-nums; font-size: 0.85rem; }
 
-/* ---- 進捗掲示板: 成果と自動化したい業務を登録への導線 ---- */
+/* ---- 活動状況: 成果と自動化したい業務を登録への導線 ---- */
 .pb-wins { margin: 0.25rem 0 1rem; display: grid; gap: 0.75rem; animation: ui-fade-up 0.55s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
 .pb-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 0.75rem; align-items: stretch; }
 .pb-stat { min-width: 0; }
@@ -14585,7 +14552,6 @@ summary { transition: color 0.15s ease; }
 .pb-cta-link:hover { opacity: 1; text-decoration: underline; color: #fff; }
 
 /* ---- 月次アンケート: 枝番つきの条件つき設問 ---- */
-.mq-no { border-radius: 999px; padding: 0 0.5rem; }
 .mq-q.mq-sub { margin-left: 1.1rem; padding-left: 1rem; border-left: 3px solid var(--ui-line); }
 .mq-q.mq-sub .mq-no { background: var(--ui-text-2); }
 
@@ -14594,7 +14560,7 @@ summary { transition: color 0.15s ease; }
 .fe-cls-dupout { --fe-fill: #ffe5d0; --fe-stroke: #fd7e14; background: #fff3cd; border-color: #fd7e14; border-style: dashed; color: #664d03; transform: skewX(-6deg); }
 .fe-cls-dupout .fe-text { transform: skewX(6deg); }
 
-/* ---- 自動化したい業務を登録: 業務の選択・月次アンケートからの続き・AI との聞き取り ---- */
+/* ---- 自動化したい業務を登録: 業務の選択・月次アンケートからの続き・手順書を送る・AI との聞き取り・流れ図の手直し ---- */
 .rq-intro { flex: 1 1 100%; }
 .rq-lead { margin: 0.25rem 0 0; font-size: 1.05rem; font-weight: 600; }
 .rq-sub { margin: 0.2rem 0 0; font-size: 0.9rem; color: var(--ui-text-2); }
@@ -14630,7 +14596,6 @@ summary { transition: color 0.15s ease; }
 .mq-next-tasks { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.15rem 0.9rem; margin-bottom: 0.6rem; font-size: 0.92rem; }
 .mq-next-tasks span::before { content: "・"; color: var(--ui-text-2); }
 .rq-pick-row { display: flex; gap: 0.5rem; }
-.rq-pick-row .btn { white-space: nowrap; }
 .rq-doc-entry { display: flex; align-items: center; gap: 0.35rem; margin-top: 0.75rem; }
 .rq-doc-head { display: flex; align-items: center; gap: 0.45rem; font-weight: 700; font-size: 1.05rem; margin-bottom: 1rem; }
 .rq-drop { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.3rem; padding: 1.1rem; margin: 0; border: 2px dashed var(--ui-line); border-radius: var(--ui-radius-sm); background: var(--ui-fill); color: var(--ui-text-2); cursor: pointer; text-align: center; transition: border-color 0.15s, background 0.15s; }
@@ -14649,7 +14614,6 @@ summary { transition: color 0.15s ease; }
 .rq-doc-fdel { padding: 0 0.25rem; color: var(--ui-text-2); }
 .rq-doc-total { color: var(--ui-text-2); font-size: 0.85rem; text-align: right; }
 .rq-doc-total.is-over { color: var(--ui-red-text); font-weight: 600; }
-.mail-sample { white-space: pre-wrap; background: var(--ui-fill); padding: 0.6rem 0.75rem; border-radius: var(--ui-radius-sm); font-size: 0.82rem; margin: 0.25rem 0 0; }
 .rq-intake { display: grid; grid-template-columns: 1.1fr 1fr; gap: 1rem; align-items: start; }
 @media (min-width: 1600px) { .rq-intake { grid-template-columns: 1fr 1.35fr; gap: 1.5rem; } }
 .rq-flowpane { position: sticky; top: 72px; background: var(--ui-fill); border-radius: var(--ui-radius); padding: 0.75rem; min-height: 16rem; transition: box-shadow 0.4s; }
@@ -14784,12 +14748,13 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { t.classList.remove("is-show"); }, 2600);
   }
-  function debounce(key, fn, ms) { clearTimeout(timers[key]); timers[key] = setTimeout(fn, ms || 700); }
-  function pills(container, options, single) {
+  function debounce(key, fn, ms) { clearTimeout(timers[key]); timers[key] = setTimeout(fn, ms); }
+  // 1つだけ選べる選択肢（もう一度押すと外れる）
+  function pills(container, options) {
     container.innerHTML = "";
     options.forEach(function (o) {
       var b = button("rq-pill", optionLabel(o), function () {
-        if (single) container.querySelectorAll(".rq-pill").forEach(function (p) { if (p !== b) p.classList.remove("is-on"); });
+        container.querySelectorAll(".rq-pill").forEach(function (p) { if (p !== b) p.classList.remove("is-on"); });
         b.classList.toggle("is-on");
         var f = container.closest(".rq-field");
         if (f) clearError(f);
@@ -14993,7 +14958,6 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     [pickBox, intakeBox, finalBox, resultBox, docBox, docDoneBox].filter(Boolean).forEach(function (b) { b.classList.toggle("d-none", b !== box); });
   }
   function updateActions() {
-    if (!pickBox) return;
     var picking = !pickBox.classList.contains("d-none"), done = !resultBox.classList.contains("d-none"), finishBtn = $("rq-finish");
     $("rq-start").classList.toggle("d-none", !picking);
     finishBtn.classList.toggle("d-none", !addedIds.length || !(picking || done));
@@ -15051,8 +15015,8 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     return (CFG.monthly.wants_tasks || []).filter(function (n) { return done.indexOf(normName(n)) < 0; })[0] || "";
   }
   function renderMonthlyBanner() {
+    if (!CFG.monthly) return;
     var box = $("rq-from-monthly");
-    if (!CFG.monthly || !box) return;
     box.innerHTML = "";
     box.appendChild(el("div", "rq-from-title", CFG.monthly.period_label + "の月次アンケートの続きです")).appendChild(tipIcon("「なくしたい・自動化したい」と答えた業務を、1つずつ AI と整理します。基本情報と業務名はアンケートの答えから入力済みです。"));
     var list = el("div", "rq-from-list");
@@ -15186,6 +15150,8 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   }
   // ---------- 流れを手で直す（図の箱か手順をクリックして直す・⋮⋮ をつまんで順番を入れ替える・足す・消す。AI は呼ばない） ----------
   var editing = -1, stepDrag = null;
+  // いまの手順を描き直す（開いている手直しの欄は閉じる）
+  function redrawSteps() { var s = conv.view.steps || []; renderSteps(s, s.length); }
   // 直した手順をサーバーで整えてもらい、図を描き直す。会話の記録にも「手で直した」と残す（このあとの AI にも伝わる）
   async function applySteps(steps, note) {
     if (busy || !conv) return;
@@ -15196,7 +15162,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     if (conv !== c) return;
     setBusy(false);
     if (!j._ok) {
-      renderSteps(c.view.steps || [], (c.view.steps || []).length);
+      redrawSteps();
       if (!respondentLost(j)) toast(j.message || "直した内容を反映できませんでした。もう一度お試しください");
       return;
     }
@@ -15221,7 +15187,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     var steps = conv.state.steps || [];
     var x = fresh || steps[i];
     if (!x) return;
-    if (editing >= 0 || stepsBox.querySelector(".is-editing")) renderSteps(conv.view.steps || [], (conv.view.steps || []).length);
+    if (editing >= 0 || stepsBox.querySelector(".is-editing")) redrawSteps();
     editing = i;
     var li = fresh ? stepsBox.appendChild(el("li", "rq-step")) : stepsBox.children[i];
     if (!li) return;
@@ -15286,7 +15252,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     }
     var actions = form.appendChild(el("div", "rq-sf-actions"));
     actions.appendChild(button("btn btn-primary btn-sm", "決定", save));
-    actions.appendChild(button("btn btn-outline-secondary btn-sm", "やめる", function () { renderSteps(conv.view.steps || [], (conv.view.steps || []).length); }));
+    actions.appendChild(button("btn btn-outline-secondary btn-sm", "やめる", redrawSteps));
     if (!fresh) {
       actions.appendChild(button("btn btn-outline-danger btn-sm rq-sf-remove", "この手順を消す", function () {
         if (steps.length <= 1) { toast("手順は1つ以上必要です"); return; }
@@ -15295,7 +15261,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     }
     form.addEventListener("keydown", function (e) {
       if (e.key === "Enter" && !e.isComposing && e.target.tagName === "INPUT") { e.preventDefault(); save(); }
-      if (e.key === "Escape") { e.preventDefault(); renderSteps(conv.view.steps || [], (conv.view.steps || []).length); }
+      if (e.key === "Escape") { e.preventDefault(); redrawSteps(); }
     });
     li.appendChild(form);
     $("rq-step-add").classList.add("d-none");
@@ -15334,7 +15300,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     d.li.classList.remove("is-dragging");
     document.body.classList.remove("rq-step-dragging");
     if (!conv) return;
-    if (cancel || d.to === d.from) { renderSteps(conv.view.steps || [], (conv.view.steps || []).length); return; }
+    if (cancel || d.to === d.from) { redrawSteps(); return; }
     var next = conv.state.steps.slice(), moved = next.splice(d.from, 1)[0];
     next.splice(d.to, 0, moved);
     applySteps(next, "手順" + circled(d.from + 1) + "「" + moved.action + "」を " + (d.to + 1) + " 番目に動かしました");
@@ -15397,8 +15363,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     if (conv.shownSteps > before) addNote("＋ 手順" + circled(before + 1) + (conv.shownSteps > before + 1 ? "〜" + circled(conv.shownSteps) : "") + " を流れ図に追加しました");
     if (j.done) addNote("✓ 流れができました。右上の「最初から見る」で育つ様子を再生できます");
     $("rq-progress").textContent = j.done ? "流れができました！" : (j.remaining > 0 ? "あと " + j.remaining + " 問くらい" : "もう少しです");
-    conv.done = !!j.done;
-    setFlowDone(conv.done);
+    setFlowDone(!!j.done);
     if (!j.done) input.focus();
     else $("rq-confirm").scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
@@ -15450,7 +15415,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       if (dupTask) { showDupNote(dupTask, origin, monthlyName); return; }
     }
     $("rq-dup-note").classList.add("d-none");
-    conv = { title: title, messages: [], state: { title: title, steps: [], sources: [], outputs: [], recipients: [], purpose: "", frequency: null, duration: null, shift: null, pains: [], unknowns: [] }, view: { title: title, steps: [] }, done: false, lastNodes: [], shownSteps: 0, frames: [], finalDef: "", allowDup: skipDup ? normName(title) : "", origin: origin || "", monthlyName: monthlyName || "" };
+    conv = { title: title, messages: [], state: { title: title, steps: [], sources: [], outputs: [], recipients: [], purpose: "", frequency: null, duration: null, shift: null, pains: [], unknowns: [] }, view: { title: title, steps: [] }, lastNodes: [], shownSteps: 0, frames: [], finalDef: "", allowDup: skipDup ? normName(title) : "", origin: origin || "", monthlyName: monthlyName || "" };
     renderMonthlyBanner();
     $("rq-replay").classList.add("d-none");
     msgBox.innerHTML = "";
@@ -15507,7 +15472,6 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   });
   $("rq-confirm-no").addEventListener("click", function () {
     if (!conv) return;
-    conv.done = false;
     finalBox.classList.add("d-none");
     $("rq-confirm-yes").disabled = false;
     setFlowDone(false);
@@ -15515,7 +15479,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     input.placeholder = "例：2番は違う。先に課長に確認する";
     input.focus();
   });
-  function shiftWork() { return !!(S.respondent && S.respondent.work_pattern === "交代勤務"); }
+  function shiftWork() { return !!(S.respondent && S.respondent.work_pattern === O.shift_pattern); }
   $("rq-confirm-yes").addEventListener("click", function () {
     if (!conv) return;
     this.disabled = true;
@@ -15540,10 +15504,10 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     finalBox.classList.remove("d-none");
     finalBox.scrollIntoView({ behavior: "smooth", block: "start" });
   });
-  pills($("rq-frequency"), O.frequencies, true);
-  pills($("rq-duration"), O.durations, true);
-  pills($("rq-wish"), O.wishes, true);
-  pills($("rq-shift"), O.shift_options, true);
+  pills($("rq-frequency"), O.frequencies);
+  pills($("rq-duration"), O.durations);
+  pills($("rq-wish"), O.wishes);
+  pills($("rq-shift"), O.shift_options);
   $("rq-self-label").textContent = O.self_improve_yes;
 
   // ---------- 自動化したい業務の手順書を送る（メールで推進メンバーへ。AI は使わない） ----------
@@ -15586,15 +15550,6 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     });
     renderDocFiles();
   }
-  function showDocErrors(errs) {
-    var first = null;
-    Object.keys(errs || {}).forEach(function (k) {
-      var f = docField(k);
-      if (f) { markError(f, errs[k]); first = first || f; }
-    });
-    if (first) first.scrollIntoView({ behavior: "smooth", block: "center" });
-    return !!first;
-  }
   function openDoc() {
     docFiles = [];
     renderDocFiles();
@@ -15610,10 +15565,10 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     ($("rq-doc-title").value ? $("rq-doc-workers") : $("rq-doc-title")).focus({ preventScroll: true });
   }
   if (CFG.doc && docBox) {
-    pills($("rq-doc-frequency"), O.frequencies, true);
-    pills($("rq-doc-duration"), O.durations, true);
-    pills($("rq-doc-shift"), O.shift_options, true);
-    pills($("rq-doc-wish"), O.wishes, true);
+    pills($("rq-doc-frequency"), O.frequencies);
+    pills($("rq-doc-duration"), O.durations);
+    pills($("rq-doc-shift"), O.shift_options);
+    pills($("rq-doc-wish"), O.wishes);
     $("rq-doc-open").addEventListener("click", async function () {
       if (!S.respondent) {
         var ok = await savePerson(true);
@@ -15650,7 +15605,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       if (!docFiles.length) errs.files = "手順書のファイルを選んでください";
       else if (docFiles.length > CFG.doc.max_files) errs.files = "ファイルは " + CFG.doc.max_files + " 個までです";
       else if (docTotal() > CFG.doc.max_mb * 1048576) errs.files = "合計 " + CFG.doc.max_mb + " MB までです（いま " + sizeLabel(docTotal()) + "）";
-      if (showDocErrors(errs)) return;
+      if (showErrors(docBox, errs)) return;
       var fd = new FormData();
       fd.append("emp_id", empNow());
       Object.keys(v).forEach(function (k) { fd.append(k, v[k]); });
@@ -15666,7 +15621,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       btn.disabled = false;
       btn.innerHTML = '<i class="bi bi-send"></i> 手順書を送る';
       if (!ok) {
-        var shown = showDocErrors(j.errors);
+        var shown = showErrors(docBox, j.errors);
         if (j.message || !shown) {
           box.textContent = j.message || "送れませんでした。通信を確かめて、もう一度送ってください";
           box.classList.remove("d-none");
@@ -15798,7 +15753,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     prefillNote.textContent = "";
     personBox.querySelectorAll(".rq-field").forEach(clearError);
     setIdentity("");
-    CFG.monthly = null; CFG.emp = ""; CFG.prefill = "";
+    CFG.monthly = null;
     var from = $("rq-from-monthly");
     from.innerHTML = "";
     from.classList.add("d-none");
@@ -15895,7 +15850,7 @@ def create_app(test_config=None):
         else:
             message = f"送った内容が大きすぎます（{app.config['MAX_CONTENT_LENGTH'] // (1024 * 1024)}MB まで）"
         if _wants_json():
-            return jsonify({"success": False, "message": message}), 413
+            return _json_error(message, 413)
         return message, 413
 
     @app.errorhandler(500)
