@@ -7063,12 +7063,45 @@ def _graph_view(merged):
     with show_names():
         return flow_view(graph_to_diagram(merged) if merged["nodes"] else None)
 
+def _mask_lines(text):
+    return "\n".join(mask_person_names(line) for line in str(text or "").split("\n"))
+
+def public_graph(merged, tasks, workplace_id=None):
+    """利用者に見せる業務マップ。推進メンバーの図（手修正を含む）と同じ箱・線のまま、人の名前だけを取り除く。
+    氏名を出さない形で自動生成した図に同じ箱があれば、その名前・だれを使う。なければ（手で足した箱・直した名前・氏名から作られた箱）名前を置き換える"""
+    plain = {n["id"]: n for n in _build(tasks, workplace_id).to_graph()["nodes"]}
+    for t in tasks:  # 業務の箱の「だれ」は、いつも登録者の氏名つきで作られるので、氏名なしの形に入れ替える
+        if f"t{t.id}" in plain:
+            plain[f"t{t.id}"]["who"] = task_doer(t, with_name=False)
+    nodes = []
+    for n in merged["nodes"]:
+        base = plain.get(n["id"])
+        m = dict(n, same=False)
+        m["text"] = base["text"] if base and not n.get("text_edited") else mask_person_names(n.get("text") or "")
+        if m.get("type") == "work":
+            m["who"] = base["who"] if base and not n.get("who_edited") else _mask_lines(n.get("who"))
+        tid = _task_id_of(n["id"]) if n.get("url") else None
+        m["url"] = url_for("board.task_detail", task_id=tid) if tid else None  # 案件詳細はログインが要るので、活動状況の案件のページへ
+        nodes.append(m)
+    edges = [dict(e, label=mask_person_names(e.get("label") or ""), note=mask_person_names(e.get("note") or "")) for e in merged["edges"]]
+    return dict(merged, nodes=nodes, edges=edges, same=[])
+
 @bp_bizmap.route("/")
 def index():
     workplace_id = request.args.get("workplace_id", type=int)
+    public = not session.get("user") or request.args.get("public") == "1"  # ログインしていない人には、人の名前を除いた図だけを見せる（推進メンバーは public=1 で同じ図を確かめられる）
     all_tasks = _filtered_tasks(workplace_id)
     tasks, truncated = scoped = _drawn_tasks(all_tasks)
     merged = _merged_graph("info", workplace_id, scoped)
+    if public:
+        shown = public_graph(merged, tasks, workplace_id)
+        flow, legend = flow_view(graph_to_diagram(shown) if shown["nodes"] else None)
+        return render_template(
+            "bizmap/index.html", public=True, flows={"info": flow}, kind_legends={"info": legend},
+            pending_count=len([n for n in shown["nodes"] if n.get("cls") == "pending"]), saved_at={"info": None}, task_count=len(tasks),
+            truncated=truncated, max_tasks=MAX_TASKS, workplaces=_workplaces(), args=request.args, focus_label="",
+            same=[], same_done=[], same_ai_at=None, source_rows=[], handoff_rows=[], dup_outputs=[], dup_inputs=[], flow_rows=[],
+        )
     shown, focus_label = merged, ""
     if request.args.get("focus") == "same" and merged["same"]:
         pair = (request.args.get("pair") or "").strip()
@@ -7079,6 +7112,7 @@ def index():
     flow, legend = _graph_view(shown)
     return render_template(
         "bizmap/index.html",
+        public=False,
         flows={"info": flow},
         kind_legends={"info": legend},
         pending_count=len([n for n in merged["nodes"] if n.get("cls") == "pending"]),
@@ -9048,7 +9082,7 @@ TEMPLATES = {
   <div class="card login-card"><div class="card-body">
     <div class="login-mark"><i class="bi bi-person-lock"></i></div>
     <h1 class="login-title">ログイン</h1>
-    <p class="login-sub">推進メンバー用です。「月次アンケート」「自動化したい業務を登録」「活動状況」はログインなしで使えます。</p>
+    <p class="login-sub">推進メンバー用です。「活動状況」「自動化したい業務を登録」「月次アンケート」「業務マップ（人の名前なし）」はログインなしで使えます。</p>
     {% if error %}<div class="alert alert-danger py-2 small">{{ error }}</div>{% endif %}
     <form method="post" action="{{ url_for('auth.login') }}">
       <input type="hidden" name="next" value="{{ next }}">
@@ -9095,6 +9129,7 @@ TEMPLATES = {
         <li class="nav-item"><a class="nav-link {% if bp == 'board' %}active{% endif %}" href="{{ url_for('board.index') }}">活動状況</a></li>
         <li class="nav-item"><a class="nav-link {% if bp == 'survey' %}active{% endif %}" href="{{ url_for('survey.index') }}">自動化したい業務を登録</a></li>
         <li class="nav-item"><a class="nav-link {% if request.endpoint in ('monthly.form', 'monthly.done') %}active{% endif %}" href="{{ url_for('monthly.form') }}">月次アンケート</a></li>
+        {% if not current_user %}<li class="nav-item"><a class="nav-link {% if bp == 'bizmap' %}active{% endif %}" href="{{ url_for('bizmap.index') }}">業務マップ</a></li>{% endif %}
         {% if current_user %}
         <li class="nav-sep" aria-hidden="true"></li>
         <li class="nav-lock" title="管理者メニュー"><i class="bi bi-lock-fill"></i></li>
@@ -9261,7 +9296,7 @@ TEMPLATES = {
 <div class="card" id="map-{{ key }}"><div class="card-body">
   <div class="d-flex justify-content-between align-items-start flex-wrap gap-2">
     <div>
-      <h5 class="mb-1">{{ title }}{{ C.tip(desc ~ ("\n業務の箱をクリックすると案件詳細を開きます。" if definition else "")) }}
+      <h5 class="mb-1">{{ title }}{{ C.tip(desc ~ ("\n業務の箱をクリックすると" ~ ("活動状況の案件のページ" if public else "案件詳細") ~ "を開きます。" if definition else "")) }}
         {% if saved_at[key] %}<span class="badge text-bg-warning align-middle" title="編集画面で直した名前・だれ・媒体・色・線・追加・削除を反映しています（配置は編集画面だけで使います）">手修正あり（{{ saved_at[key] }}）</span>{% endif %}
         {% if key == 'info' and focus_label %}<span class="badge text-bg-warning align-middle"><i class="bi bi-exclamation-circle-fill"></i> {{ focus_label }}だけ</span>{% endif %}
       </h5>
@@ -9269,9 +9304,13 @@ TEMPLATES = {
     </div>
     <div class="d-flex flex-column align-items-end gap-1">
       <div class="d-flex flex-wrap justify-content-end gap-1">
+        {% if public %}{% if current_user %}<a class="btn btn-sm btn-outline-secondary" href="{{ url_for('bizmap.index', workplace_id=args.get('workplace_id') or None) }}">推進メンバーの図に戻る</a>{% endif %}
+        {% else %}
         {% if key == 'info' and focus_label %}<a class="btn btn-sm btn-warning" href="{{ url_for('bizmap.index', workplace_id=args.get('workplace_id') or None) }}#map-info">全体を表示</a>
         {% elif key == 'info' and same %}<a class="btn btn-sm btn-outline-warning" href="{{ url_for('bizmap.index', focus='same', workplace_id=args.get('workplace_id') or None) }}#map-info"><i class="bi bi-exclamation-circle-fill same-mark"></i> 同じかもしれない箱の流れだけ</a>{% endif %}
+        <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('bizmap.index', public=1, workplace_id=args.get('workplace_id') or None) }}" data-tip="ログインしていない人に見える図（人の名前を除いた図）を確かめます。">利用者に見える図</a>
         <a class="btn btn-sm btn-primary" href="{{ url_for('bizmap.edit', kind=key, workplace_id=args.get('workplace_id') or None) }}">✎ この図を編集する</a>
+        {% endif %}
       </div>
       {% if definition %}
       {{ zoom_toolbar(key) }}
@@ -9296,9 +9335,10 @@ TEMPLATES = {
 </form>
 {%- endmacro %}
 {% block content %}
-<h2 class="mb-3">業務マップ{{ C.tip("登録された業務から、仕事の流れ（作業 → 作業）と情報の流れ（情報 → 作業 → 情報）を1枚の図に自動生成します。案件が増えるほど製造部の業務全体像が描かれていきます。間違いは「この図を編集する」で手で直せ、直した内容は保存され、新しい業務を取り込んで再生成しても残ります。") }}</h2>
+<h2 class="mb-3">業務マップ{% if public %}{{ C.tip("登録された業務から、仕事の流れ（作業 → 作業）と情報の流れ（情報 → 作業 → 情報）を1枚の図にしています。案件が増えるほど製造部の業務全体像が描かれていきます。人の名前は出しません（Gr・役割・役職・部署で表します）。") }}{% if current_user %} <span class="badge text-bg-secondary align-middle">利用者に見える図</span>{% endif %}{% else %}{{ C.tip("登録された業務から、仕事の流れ（作業 → 作業）と情報の流れ（情報 → 作業 → 情報）を1枚の図に自動生成します。案件が増えるほど製造部の業務全体像が描かれていきます。間違いは「この図を編集する」で手で直せ、直した内容は保存され、新しい業務を取り込んで再生成しても残ります。ログインしていない人には、人の名前を除いた同じ図だけが見えます。") }}{% endif %}</h2>
 
 <form method="get" class="card mb-3"><div class="card-body py-2">
+  {% if public and current_user %}<input type="hidden" name="public" value="1">{% endif %}
   <div class="row g-2 align-items-end">
     <div class="col-6 col-md-3">
       <label class="form-label small mb-0" for="map-wp">Gr・役割</label>
@@ -9322,7 +9362,7 @@ TEMPLATES = {
        '取り出し元の情報 → 業務 → できるもの → 渡す相手の作業。箱は作業（四角・だれつき）と情報（媒体の形とアイコン）の2種類、線は仕事の流れ（濃い太い線）と情報の流れ（青い細い線）の2種類で、名前から推定したつながりはそれぞれ点線です。聞き取りで答えた名前で描き、同じ名前は1つの箱にまとめます。Gr・役割ごとの枠に業務を置き、点線は名前から推定したつながり（ある業務のできるものを別の業務が使っている、前後の業務）です。灰色の点線の箱は、月次アンケートで挙がったものの、まだ流れを登録していない業務です。保留中の業務は点線の枠に「（保留）」、廃止した業務は薄い色に「（廃止済み）」を付けます。',
        flows.info, '業務が登録されると図が描かれます。') }}
 
-    {% if same or same_done or ai_enabled %}
+    {% if not public and (same or same_done or ai_enabled) %}
     <div class="card mt-3" id="same"><div class="card-body">
       <div class="d-flex flex-wrap justify-content-between align-items-start gap-2">
         <h5 class="card-title"><i class="bi bi-exclamation-circle-fill same-mark"></i> 同じものかもしれない箱{% if same %} <span class="badge text-bg-warning align-middle">{{ same|length }}</span>{% endif %}{{ C.tip(C.SAME_CARD_TIP if ai_enabled else C.SAME_RULE_TIP) }}</h5>
@@ -9359,6 +9399,7 @@ TEMPLATES = {
     </div></div>
     {% endif %}
 
+    {% if not public %}
     <div class="row g-3 mt-1">
       <div class="col-lg-7">
         <div class="card h-100"><div class="card-body">
@@ -9400,8 +9441,10 @@ TEMPLATES = {
         </div></div>
       </div>
     </div>
+    {% endif %}
   </div>
 
+  {% if not public %}
   <div id="tab-dup" class="mt-4">
     <h2 class="section-title"><span>重複・つながり{{ C.tip("同じアウトプット・重複入力・前後の業務") }}</span></h2>
     <div class="row g-3 mb-3">
@@ -9473,6 +9516,7 @@ TEMPLATES = {
       </div>
     </div>
   </div>
+  {% endif %}
 </div>
 {% endblock %}
 {% block scripts %}
@@ -14886,7 +14930,7 @@ def create_app(test_config=None):
         return response
 
     public_blueprints = {"board", "survey", "auth"}
-    public_endpoints = {"static", "main.index", "monthly.form", "monthly.submit", "monthly.done", "monthly.api_employee"}
+    public_endpoints = {"static", "main.index", "monthly.form", "monthly.submit", "monthly.done", "monthly.api_employee", "bizmap.index"}
 
     @app.before_request
     def require_login():
