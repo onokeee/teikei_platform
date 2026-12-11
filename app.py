@@ -111,7 +111,7 @@ MERMAID_JS = "https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"
 CHART_JS = "https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"
 DECISIONS = ["未定", "廃止", "統合", "簡素化", "自動化", "高度化", "現状維持"]
 ASSIGNMENTS = ["未定", "改善チーム主導", "自主改善"]
-REQUIRED_FIELDS = [("domain_id", "業務領域"), ("purpose", "目的"), ("output", "アウトプット"), ("output_users", "利用者"), ("inputs", "入力元"), ("frequency", "頻度"), ("duration", "時間")]
+REQUIRED_FIELDS = [("purpose", "目的"), ("output", "アウトプット"), ("output_users", "利用者"), ("inputs", "入力元"), ("frequency", "頻度"), ("duration", "時間")]
 STEPS = [
     (1, "アウトプットの確認", "その仕事が何を生み出し、誰がどう使っているかを確認する"),
     (2, "目的の明確化", "なぜやるのかを明確にする。目的不明・未利用なら廃止する"),
@@ -147,14 +147,6 @@ CANDIDATE_WISHES = {"なくしたい", "減らしたい"}
 UNKNOWN_ANSWERS = {"不明", "分からない", "わからない", "未確認", "未定"}
 SELF_IMPROVE_POSITIVE = {SELF_IMPROVE_YES, "取り組みたい", "教えてもらえれば取り組みたい"}
 STANCE_MONTHS = 6
-
-# ---- 分析不足領域の判定しきい値 ----
-ANALYSIS_LEVELS = [
-    (3, "分析済み", "十分", 8, 0.8),
-    (2, "追加調査", "一部", 3, 0.5),
-    (1, "情報不足", "不十分", 1, 0.0),
-    (0, "未分析", "不明", 0, 0.0),
-]
 
 # ---- AI分析のフラグ ----
 AI_FLAGS = ["目的不明", "廃止候補", "統合候補", "重複入力候補", "自動化候補", "判断業務", "要ヒアリング"]
@@ -270,17 +262,6 @@ class Workplace(db.Model):
 
     respondents = db.relationship("Respondent", back_populates="workplace")
 
-class Domain(db.Model):
-    __tablename__ = "domains"
-    id = db.Column(db.Integer, primary_key=True)
-    name = db.Column(db.String(100), nullable=False)
-    description = db.Column(db.String(300), default="")
-    sort = db.Column(db.Integer, default=0)
-    parent_id = db.Column(db.Integer, db.ForeignKey("domains.id"), nullable=True)
-
-    parent = db.relationship("Domain", remote_side=[id], backref="children")
-    tasks = db.relationship("Task", back_populates="domain")
-
 class Respondent(db.Model):
     __tablename__ = "respondents"
     id = db.Column(db.Integer, primary_key=True)
@@ -334,7 +315,6 @@ class Task(db.Model):
     is_demo = db.Column(db.Boolean, default=False)
 
     name = db.Column(db.String(200), nullable=False)
-    domain_id = db.Column(db.Integer, db.ForeignKey("domains.id"))
     purpose = db.Column(db.Text, default="")
     output = db.Column(db.Text, default="")
     output_users = db.Column(db.Text, default="")
@@ -371,7 +351,6 @@ class Task(db.Model):
 
     monthly_minutes = db.Column(db.Float, default=0.0)
 
-    ai_domain = db.Column(db.String(100))
     ai_related = db.Column(db.Text)
     ai_summary = db.Column(db.Text)
     ai_ecrs = db.Column(db.Text)
@@ -403,7 +382,6 @@ class Task(db.Model):
     updated_at = db.Column(db.DateTime, default=datetime.now, onupdate=datetime.now)
 
     respondent = db.relationship("Respondent", back_populates="tasks")
-    domain = db.relationship("Domain", back_populates="tasks")
     workplace = db.relationship("Workplace")
     stage_logs = db.relationship("StageLog", back_populates="task", cascade="all, delete-orphan", order_by="StageLog.at")
 
@@ -612,15 +590,8 @@ class Task(db.Model):
         at = self.ai_extra_dict.get("ai_before_edit")
         return "業務情報を直す前の AI 分析（" + at + "）" if at and self.ai_source == "openai" else ""
 
-    @property
-    def domain_guess(self):
-        if not self.ai_domain or (self.domain is not None and self.ai_domain == self.domain.name):
-            return ""
-        return self.ai_domain if self.domain is None or ("domain" in self.ai_fields_list and not self.verified) else ""
-
     def apply_ai_result(self, result):
         mask = lambda v: [mask_person_names(x) for x in v] if isinstance(v, list) else (mask_person_names(v) if isinstance(v, str) else v)
-        self.ai_domain = result.get("domain")
         self.ai_related = json.dumps(result.get("related") or [], ensure_ascii=False)
         self.ai_summary = mask_person_names(result.get("summary") or "")
         self.ai_ecrs = json.dumps({k: mask(v) for k, v in (result.get("ecrs") or {}).items()}, ensure_ascii=False)
@@ -771,8 +742,8 @@ def ensure_schema():
     if changed:
         db.session.commit()
 
-# ----- 番号の払い出し（業務・職場・領域の番号は使い回さない。消した行の手修正が新しい行に付かないように） -----
-ID_SEQ_TABLES = (("tasks", Task), ("workplaces", Workplace), ("domains", Domain))
+# ----- 番号の払い出し（業務・職場の番号は使い回さない。消した行の手修正が新しい行に付かないように） -----
+ID_SEQ_TABLES = (("tasks", Task), ("workplaces", Workplace))
 
 
 def _id_seq_key(table):
@@ -794,9 +765,9 @@ for _seq_table, _seq_model in ID_SEQ_TABLES:
 def _referenced_ids():
     top = {table: 0 for table, _ in ID_SEQ_TABLES}
     for scope, data in db.session.query(FlowMap.scope, FlowMap.data).all():
-        m = re.match(r"wp:(\d+)\|dom:(\d+)", scope or "")
+        m = re.match(r"wp:(\d+)", scope or "")
         if m:
-            top["workplaces"], top["domains"] = max(top["workplaces"], int(m.group(1))), max(top["domains"], int(m.group(2)))
+            top["workplaces"] = max(top["workplaces"], int(m.group(1)))
         graph = _json_typed(data, {})
         refs = [str(x) for x in (graph.get("suppressed_nodes") or [])]
         refs += [part for x in (graph.get("suppressed_edges") or []) for part in str(x).split("->")]
@@ -917,7 +888,7 @@ def previous_choice(emp_id):
         return None
     return {"workplace_id": workplace_id, "work_pattern": pattern, "shift_team": clean_team(pattern, team)}
 
-# ===== 集計・KPI・分析不足領域の判定・次アクション提案 =====
+# ===== 集計・KPI・次アクション提案 =====
 # ----- KPI・ダッシュボードのグラフ -----
 def kpis():
     tasks = Task.query.all()
@@ -936,7 +907,6 @@ def kpis():
     verified = [t for t in tasks if t.verified]
     self_improvers = [p for p in people if p["positive"]]
     candidates = [t for t in tasks if t.is_candidate]
-    domain_rows = domain_analysis()
 
     return {
         "task_count": len(tasks),
@@ -956,8 +926,6 @@ def kpis():
         "filled_rate": (len(filled) / len(tasks) * 100.0) if tasks else 0.0,
         "verified_rate": (len(verified) / len(tasks) * 100.0) if tasks else 0.0,
         "sufficient_rate": (len(sufficient) / len(tasks) * 100.0) if tasks else 0.0,
-        "domain_rows": domain_rows,
-        "insufficient_domains": [d for d in domain_rows if d["level"] <= 1],
     }
 
 
@@ -1008,7 +976,7 @@ def dashboard_progress():
         "workplaces": wp_rows, "active_workplaces": len([w for w in wp_rows if w["respondents"] or w["tasks"]]),
     }
 
-# ----- 職場別・領域別 -----
+# ----- 職場別 -----
 def workplace_stats():
     rows = []
     people = dx_people()
@@ -1023,41 +991,6 @@ def workplace_stats():
                 "tasks": len(tasks),
                 "minutes": sum(t.monthly_minutes or 0 for t in tasks),
                 "self_improvers": len([p for p in here if p["positive"]]),
-            }
-        )
-    return rows
-
-def judge_level(count, fill_rate):
-    for level, state, grasp, min_count, min_fill in C.ANALYSIS_LEVELS:
-        if count >= min_count and fill_rate >= min_fill:
-            return level, state, grasp
-    return 0, "未分析", "不明"
-
-def domain_analysis():
-    rows = []
-    for d in _domains():
-        tasks = Task.query.filter(Task.domain_id.in_(_domain_ids(d.id))).all()
-        count = len(tasks)
-        filled = len([t for t in tasks if t.required_filled])
-        verified = len([t for t in tasks if t.verified])
-        fill_rate = (filled / count) if count else 0.0
-        verified_rate = (verified / count) if count else 0.0
-        level, state, grasp = judge_level(count, fill_rate)
-        if count and verified_rate < 0.5 and level == 3:
-            # 確認済みの業務が半分未満なら、分析状態も業務把握も1段下げる（「追加調査」「一部」）
-            level, state, grasp = next((lv, st, gr) for lv, st, gr, _c, _f in C.ANALYSIS_LEVELS if lv == 2)
-        rows.append(
-            {
-                "domain": d,
-                "count": count,
-                "candidates": len([t for t in tasks if t.is_candidate]),
-                "minutes": sum(t.monthly_minutes or 0 for t in tasks),
-                "fill_rate": fill_rate * 100.0,
-                "verified_rate": verified_rate * 100.0,
-                "level": level,
-                "state": state,
-                "grasp": grasp,
-                "completed": len([t for t in tasks if t.status == "完了"]),
             }
         )
     return rows
@@ -1102,7 +1035,7 @@ def duplicate_input_tasks():
     return sorted(rows.items(), key=lambda kv: -len(kv[1]))
 
 def flow_rows():
-    tasks = Task.query.order_by(Task.domain_id, Task.name).all()
+    tasks = Task.query.order_by(Task.name).all()
     return [t for t in tasks if (t.prev_task or "").strip() or (t.next_task or "").strip()]
 
 RELATED_MIN_OVERLAP = 3
@@ -1134,8 +1067,6 @@ def related_tasks_for(task, limit=8):
         if not link and (sum(shared) < C.RELATED_MIN_OVERLAP or max(shared, default=0) < 2):
             continue
         score = sum(shared) + link
-        if other.domain_id and other.domain_id == task.domain_id:
-            score += 1
         if set(task.inputs_list) & set(other.inputs_list):
             score += 1
         scored.append((score, other))
@@ -1311,21 +1242,6 @@ def suggest_actions(limit=10):
         suggestions.append({"kind": kind, "title": title, "detail": detail, "url": (endpoint, params)})
 
     tasks = Task.query.all()
-    domain_rows = domain_analysis()
-
-    few = next(min_count for level, _s, _g, min_count, _f in C.ANALYSIS_LEVELS if level == 2)
-    for row in domain_rows:
-        if row["level"] > 1:
-            continue
-        if not row["count"]:
-            title, detail = f"「{row['domain'].name}」領域の業務がまだ登録されていません", "その領域の担当者に、自動化アイテム登録をお願いしてください。"
-        elif row["count"] < few:
-            title = f"「{row['domain'].name}」領域の登録が {row['count']} 件だけで、業務の実態がつかめていません"
-            detail = f"{few} 件以上集まると判定が進みます。その領域の担当者に自動化アイテム登録をお願いするか、ヒアリングしてください。"
-        else:
-            title = f"「{row['domain'].name}」領域の業務情報が不足しています（必須項目の充足率 {fmt_num(row['fill_rate'])}%）"
-            detail = "担当者へのヒアリングで、目的・アウトプット・利用者などの空欄や「不明」を埋めてください。"
-        add("調査", title, detail, "bizmap.domain", domain_id=row["domain"].id)
 
     for t in candidate_tasks(limit=3):
         add("案件", f"月間 {fmt_num(t.monthly_minutes / 60, 1)} 時間の「{t.name}」を優先案件に",
@@ -1347,11 +1263,6 @@ def suggest_actions(limit=10):
     for group in duplicate_output_groups()[:2]:
         add("ECRS 結合", f"同じアウトプット「{group['output']}」を {len(group['tasks'])} 人が作成しています",
             f"合計 月間 {fmt_num(group['minutes'] / 60, 1)} 時間。1つにまとめる、または上流で自動生成する統合候補です。", "bizmap.index", _anchor="tab-dup")
-
-    for row in domain_rows:
-        if row["candidates"] >= 5:
-            add("業務設計", f"「{row['domain'].name}」領域に改善案件候補が {row['candidates']} 件集中しています",
-                "個別の自動化ではなく、業務プロセス全体（To-Be）の再設計を検討してください。", "bizmap.domain", domain_id=row["domain"].id)
 
     _, learn = skills_summary()
     if learn:
@@ -2255,8 +2166,8 @@ def wrap(text, width=14, max_lines=3):
 def nid(prefix, text):
     return prefix + "_" + hashlib.md5(normalize_text(text).encode("utf-8")).hexdigest()[:8]
 
-def scope_key(workplace_id=None, domain_id=None):
-    return f"wp:{workplace_id or 0}|dom:{domain_id or 0}"
+def scope_key(workplace_id=None):
+    return f"wp:{workplace_id or 0}|dom:0"  # 「|dom:0」は、保存済みの図のキーと同じ形にするための決まった文字
 
 def shape_glyph(shape):
     return f'<svg class="ks" viewBox="0 0 18 14" aria-hidden="true">{_SHAPE_GLYPHS.get(shape, _SHAPE_GLYPHS["rect"])}</svg>'
@@ -3096,7 +3007,7 @@ def _same_ai_payload(graph, targets, rule, distinct):
             elif group == "task":
                 t = x["task"]
                 row.update({"Gr・役割": t.workplace.name if t.workplace else "", "班": (t.respondent.shift_team if t.respondent else "") or "",
-                            "業務領域": t.domain.name if t.domain else "", "できるもの": mk(t.output), "情報のもと": mk(t.inputs_note or "・".join(t.inputs_list)),
+                            "できるもの": mk(t.output), "情報のもと": mk(t.inputs_note or "・".join(t.inputs_list)),
                             "手順": [mk(st.get("action")) for st in t.steps[:5]], "頻度": t.frequency or ""})
             elif group == "pending":
                 row["Gr・役割"] = gr(x["node"])
@@ -3154,10 +3065,10 @@ def _same_ai_pairs(data, index):
         out[same_pair_key(x["name"], y["name"])] = rec
     return out
 
-def review_same_with_ai(workplace_id, domain_id):
+def review_same_with_ai(workplace_id):
     """いま見ている範囲の業務マップを AI に見せ、同じものかもしれない組を控え直す。戻り値は (お知らせの種類, 文)"""
-    scoped = _drawn_tasks(_filtered_tasks(domain_id, workplace_id))
-    tasks, graph = scoped[0], _merged_graph("info", workplace_id, domain_id, scoped)
+    scoped = _drawn_tasks(_filtered_tasks(workplace_id))
+    tasks, graph = scoped[0], _merged_graph("info", workplace_id, scoped)
     distinct = set(_map_same()["distinct"])
     with show_names():
         targets = _same_targets(graph, tasks)
@@ -5080,7 +4991,6 @@ FINALIZE_PROMPT = """あなたは製造部「PC定型業務ゼロ化プロジェ
   "pains": ["<次の中から: {pains}>"],
   "pains_note": "<困りごとの具体。なければ空>",
   "headcount": <同じ作業をしている人数。分からなければ 1>,
-  "domain": "<与えられた業務領域リストの中から最も近い1つ>",
   "related": ["<候補リストにある関連業務名>"],
   "summary": "<この業務の要点と位置づけを2文以内で>",
   "ecrs": {"eliminate": "<排除の観点。該当なしなら null>", "combine": "<結合。該当なしなら null>", "rearrange": "<入替。該当なしなら null>", "simplify": "<簡素化。該当なしなら null>"},
@@ -5227,9 +5137,8 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
     }
 
 
-def ai_finalize(state, messages, wish, domains, candidates, shift="", handlers=None, current=None):
-    domain_names = [d.name for d in domains]
-    cand = [{"業務名": t.name, "領域": t.domain.name if t.domain else "", "アウトプット": t.output or ""} for t in candidates[:40]]
+def ai_finalize(state, messages, wish, candidates, shift="", handlers=None, current=None):
+    cand = [{"業務名": t.name, "アウトプット": t.output or ""} for t in candidates[:40]]
     log_text = "\n".join(("AI: " if m.get("role") == "ai" else "本人: ") + str(m.get("text") or "") for m in messages[-40:])
     user_text = (
         "## 聞き取りの結果（state）\n" + json.dumps(state, ensure_ascii=False, indent=1)
@@ -5237,7 +5146,6 @@ def ai_finalize(state, messages, wish, domains, candidates, shift="", handlers=N
         + "\n\n## 本人の希望\n" + (wish or "")
         + "\n\n## 勤務\n" + (shift or "不明")
         + ("\n\n## 登録済みの内容（再分析）\n" + json.dumps(current, ensure_ascii=False, indent=1) if current else "")
-        + "\n\n## 業務領域リスト（domain はこの中から選ぶ）\n" + json.dumps(domain_names, ensure_ascii=False)
         + "\n\n## 関連候補の業務（related はこの中か、search_similar_tasks で見つかった業務から選ぶ）\n" + json.dumps(cand, ensure_ascii=False, indent=1)
     )
     data = _extract_json(_call_ai(_finalize_prompt(), user_text, tools=FINALIZE_TOOLS, handlers=handlers))
@@ -5408,7 +5316,6 @@ def finalize_handlers(task):
 def task_payload(task):
     return {
         "業務名": task.name,
-        "業務領域（推定）": task.domain.name if task.domain else "未選択",
         "目的": task.purpose or "",
         "アウトプット": task.output or "",
         "アウトプットの利用者": task.output_users_list + ([task.output_users_note] if task.output_users_note else []),
@@ -5438,42 +5345,7 @@ def task_state(task):
     })
 
 # ----- ルールベース（APIキーなしでも同じ形式で動く） -----
-DOMAIN_KEYWORDS = {
-    "生産計画・管理": ["生産計画", "計画", "日程", "納期", "手配", "受注", "出荷", "在庫", "所要量", "指示"],
-    "製造実行・管理": ["日報", "実績", "製造", "進捗", "稼働", "出来高", "ライン", "工程", "段取り"],
-    "品質管理": ["品質", "検査", "不良", "不適合", "クレーム", "是正", "測定", "規格", "合否"],
-    "設備管理": ["設備", "保全", "点検", "故障", "修理", "部品", "メンテ", "予防"],
-    "人員・労務管理": ["人員", "勤怠", "シフト", "配置", "残業", "有給", "教育", "資格", "出勤"],
-    "原価・生産性管理": ["原価", "コスト", "生産性", "工数", "能率", "予算", "経費", "歩留"],
-    "安全・環境管理": ["安全", "ヒヤリ", "災害", "環境", "廃棄", "KY", "5S", "パトロール"],
-    "改善・技術開発": ["改善", "提案", "技術", "開発", "試作", "標準", "手順書"],
-}
-_DOMAIN_GENERIC_WORDS = {"管理", "業務", "関する", "その他", "全般"}
-
-
-def _domain_keywords(d):
-    words = DOMAIN_KEYWORDS.get(d.name)
-    if words is None:
-        original = next((name for name, desc in DEFAULT_DOMAINS if desc and desc == (d.description or "").strip()), None)
-        words = DOMAIN_KEYWORDS.get(original, [])
-    own = re.split(r"[、,，・／/（）()\s]+", d.name + "、" + re.sub(r"(に関する|の)?業務$", "", (d.description or "").strip()))
-    return list(dict.fromkeys(list(words) + [w for w in own if len(w) >= 2 and w not in _DOMAIN_GENERIC_WORDS]))
-
-def rule_domain(task, domains):
-    texts = [task.name, "" if task.purpose_unknown else task.purpose, task.output, task.inputs_note]
-    texts += [x.get(k) or "" for x in task.steps for k in ("action", "system", "input", "output")]
-    text = " ".join(t or "" for t in texts)
-    best, best_score = None, 0
-    for d in domains:
-        score = sum(text.count(w) for w in _domain_keywords(d))
-        if score > best_score:
-            best, best_score = d, score
-    return best
-
-def rule_analyze(task, domains, candidate_tasks):
-    found = rule_domain(task, domains)
-    best = found.name if found else (task.domain.name if task.domain else None)
-
+def rule_analyze(task, candidate_tasks):
     flags = []
     ecrs = {"eliminate": None, "combine": None, "rearrange": None, "simplify": None, "automation": None, "questions": []}
     pains = task.pains_list
@@ -5522,11 +5394,10 @@ def rule_analyze(task, domains, candidate_tasks):
     else:
         priority = "低"
 
-    summary = f"「{task.name}」は{best or '領域未定'}に属する{task.frequency or '頻度不明'}の業務で、月間約 {fmt_num(minutes / 60, 1)} 時間。"
+    summary = f"「{task.name}」は{task.frequency or '頻度不明'}の業務で、月間約 {fmt_num(minutes / 60, 1)} 時間。"
     if flags:
         summary += "検討ポイント: " + "・".join(flags) + "。"
     return {
-        "domain": best,
         "related": related,
         "summary": summary,
         "ecrs": ecrs,
@@ -5534,8 +5405,8 @@ def rule_analyze(task, domains, candidate_tasks):
         "priority": priority,
     }
 
-def _apply_rule_analysis(task, domains):
-    result = rule_analyze(task, domains, related_tasks_for(task, limit=40))
+def _apply_rule_analysis(task):
+    result = rule_analyze(task, related_tasks_for(task, limit=40))
     result["source"] = "rules"
     task.apply_ai_result(result)
 
@@ -5544,14 +5415,12 @@ ACTION_SYSTEM_PROMPT = """あなたは製造部の「PC定型業務ゼロ化プ�
 蓄積された業務登録データの集計を読み、次に取るべきアクションを提案してください。
 
 観点:
-1. 業務情報が不足している領域（登録が少ない・充足率が低い）への追加調査・ヒアリング
-2. 同じ情報の重複入力や同じアウトプットの重複作成 → 共通化・統合（ECRSの結合）
-3. 目的不明・利用者不明の業務 → 廃止候補の確認（ECRSの排除）
-4. 案件が集中している業務領域 → 個別改善ではなく業務プロセス全体の再設計
-5. 自主改善希望者とスキルの状況 → 教育テーマの提案
+1. 同じ情報の重複入力や同じアウトプットの重複作成 → 共通化・統合（ECRSの結合）
+2. 目的不明・利用者不明の業務 → 廃止候補の確認（ECRSの排除）
+3. 自主改善希望者とスキルの状況 → 教育テーマの提案
 
 出力は次の形式のJSON配列のみ（最大6件、重要な順）:
-[{"kind": "調査|ECRS 排除|ECRS 結合|業務設計|案件|人材育成|回答促進", "title": "<30字以内>", "detail": "<80字以内。根拠の数字を含める>"}]
+[{"kind": "ECRS 排除|ECRS 結合|案件|人材育成|回答促進", "title": "<30字以内>", "detail": "<80字以内。根拠の数字を含める>"}]
 日本語で簡潔に。"""
 
 
@@ -5583,17 +5452,6 @@ def suggest_actions_ai(context):
 # ===== 初期データ・デモデータ =====
 DEFAULT_WORKPLACES = ["製造1課", "製造2課", "組立課", "検査・品質保証課", "生産管理課", "設備保全課"]
 
-DEFAULT_DOMAINS = [
-    ("生産計画・管理", "生産計画、手配、納期、在庫、出荷に関する業務"),
-    ("製造実行・管理", "日報、実績、進捗、稼働、工程管理に関する業務"),
-    ("品質管理", "検査、不良、クレーム、是正、測定に関する業務"),
-    ("設備管理", "設備の点検、保全、故障対応、部品に関する業務"),
-    ("人員・労務管理", "勤怠、シフト、人員配置、教育、資格に関する業務"),
-    ("原価・生産性管理", "原価、工数、生産性指標、予算に関する業務"),
-    ("安全・環境管理", "安全パトロール、ヒヤリハット、環境、5Sに関する業務"),
-    ("改善・技術開発", "改善提案、標準化、手順書、技術開発に関する業務"),
-]
-
 DEFAULT_SETTINGS = {
     "project_name": "PC定型業務ゼロ化プロジェクト",
     "ai_suggestions": "[]",
@@ -5609,10 +5467,6 @@ def seed_masters():
     if Workplace.query.count() == 0:
         for i, name in enumerate(DEFAULT_WORKPLACES):
             db.session.add(Workplace(name=name, sort=i))
-        changed = True
-    if Domain.query.count() == 0:
-        for i, (name, desc) in enumerate(DEFAULT_DOMAINS):
-            db.session.add(Domain(name=name, description=desc, sort=i))
         changed = True
     for key, value in DEFAULT_SETTINGS.items():
         if db.session.get(Setting, key) is None:
@@ -5659,7 +5513,7 @@ def _demo_shift(i):
     return ("交代勤務", C.SHIFT_TEAMS[(i // 2) % len(C.SHIFT_TEAMS)]) if i % 2 else ("普通勤務", "")
 
 DEMO_TASKS = [
-    dict(name="日報の実績をExcelの集計表に転記する", who="田中 一郎", domain="製造実行・管理", purpose="日次の生産実績を職場の朝会で確認するため", output="日次実績集計表（Excel）",
+    dict(name="日報の実績をExcelの集計表に転記する", who="田中 一郎", purpose="日次の生産実績を職場の朝会で確認するため", output="日次実績集計表（Excel）",
          sources=["紙の日報"], freq="毎日", dur="15〜30分", head=2, wish="減らしたい", self=True, prev="各ラインの日報記入", next="週報の作成",
          pains=["時間がかかる", "日報の数字を日次表・週報・月報に3回入れている"],
          steps=[_ds("各ラインから手書きの日報を集める", recv=[("各ラインのリーダー", "手書きの日報（前日の生産実績）", "手渡し")]),
@@ -5685,13 +5539,13 @@ DEMO_TASKS = [
                 _ds("週報4週分の数字と合わせて稼働率を集計する", "Excel（月報集計表）", "月報集計表", recv=[("週報（Excel）", "4週分の生産数", "共有フォルダ")]),
                 _ds("グラフを付けて月報にまとめる", "Excel（月報）", "月報（Excel）"),
                 _ds("部長と生産管理課にメールで送る", to="部長、生産管理課", how="メール", use="部長会議で月次の生産実績を報告するため")]),
-    dict(name="不良品発生報告のメール配信", who="佐藤 花子", domain="品質管理", purpose="不良発生を関係部署に共有するため", output="不良報告メール",
+    dict(name="不良品発生報告のメール配信", who="佐藤 花子", purpose="不良発生を関係部署に共有するため", output="不良報告メール",
          sources=["検査員の不良報告書（紙）"], freq="週に数回", dur="15〜30分", head=1, wish="なくしたい", self=True, prev="品質システムへの不良登録", next="",
          pains=["品質システムに入力した内容と同じことをメールにも書いている"],
          steps=[_ds("検査員から紙の不良報告書を受け取る", recv=[("検査員の森さん", "不良報告書（紙）", "手渡し")]),
                 _ds("不良の内容を不良報告メールに書き写す", output="不良報告メール"),
                 _ds("生産管理課と課長にメールで送る", to="生産管理課、課長", how="メール", use="不良の発生を共有して手配を調整するため")]),
-    dict(name="出勤簿の集計", who="佐藤 花子", domain="人員・労務管理", purpose="月次の勤怠を総務に提出するため", output="勤怠集計表",
+    dict(name="出勤簿の集計", who="佐藤 花子", purpose="月次の勤怠を総務に提出するため", output="勤怠集計表",
          sources=["紙の出勤簿"], freq="毎月", dur="1〜2時間", head=1, wish="減らしたい", self=True, prev="", next="総務での給与計算",
          pains=["人数が多く時間がかかる", "写し間違いが起きやすい"],
          steps=[_ds("紙の出勤簿を全員分回収する", recv=[("課内の作業者", "紙の出勤簿", "手渡し")]),
@@ -5719,7 +5573,7 @@ DEMO_TASKS = [
                 _ds("点検漏れがないか見比べて確認する"),
                 _ds("点検実施チェック表に済の印を付ける", "Excel（点検実施チェック表）", "点検実施チェック表"),
                 _ds("点検漏れがあれば班長の石井さんに伝える", to="班長の石井さん", how="口頭", use="点検漏れをその日のうちに直すため")]),
-    dict(name="原材料の払出し依頼票の作成", who="鈴木 健", domain="生産計画・管理", purpose="翌日分の材料を倉庫に依頼するため", output="払出し依頼票",
+    dict(name="原材料の払出し依頼票の作成", who="鈴木 健", purpose="翌日分の材料を倉庫に依頼するため", output="払出し依頼票",
          sources=["週次生産計画表（Excel）", "生産管理システム"], freq="毎日", dur="15〜30分", head=2, wish="なくしたい", self=True, prev="週次生産計画の受領", next="倉庫での払出し",
          pains=["生産計画の数字を手で入れ直している"],
          steps=[_ds("週次生産計画表から翌日分の品番と数量を確認する", recv=[("週次生産計画表", "翌日分の品番と数量", "メールで届く")]),
@@ -5739,7 +5593,7 @@ DEMO_TASKS = [
          steps=[_ds("月報から課の数字を拾う", recv=[("月報（Excel）", "課の生産数・稼働率", "メールで届く")]),
                 _ds("部の生産性指標シートに入れ直す", "Excel（生産性指標シート）", "生産性指標シート"),
                 _ds("部長にメールで提出する", to="部長", how="メール", use="部の生産性会議で課の指標を比べるため")]),
-    dict(name="組立実績の日次入力（生産管理システム）", who="高橋 美咲", domain="製造実行・管理", purpose="進捗管理と在庫引き落としのため", output="システム上の実績データ",
+    dict(name="組立実績の日次入力（生産管理システム）", who="高橋 美咲", purpose="進捗管理と在庫引き落としのため", output="システム上の実績データ",
          sources=["紙の実績票"], freq="毎日", dur="30分〜1時間", head=1, wish="減らしたい", self=True, prev="組立作業の日報記入", next="生産管理課の進捗確認",
          pains=["手書きの数字が読みにくく時間がかかる", "入力ミスが起きやすい"],
          steps=[_ds("組立作業者の手書き実績票を回収する", recv=[("組立作業者", "実績票（組立数・不良数）", "手渡し")]),
@@ -5764,7 +5618,7 @@ DEMO_TASKS = [
          steps=[_ds("日次実績表から前日の出来高を写す", recv=[("日次実績表", "前日の出来高", "共有フォルダ")]),
                 _ds("掲示用の実績グラフをExcelで更新して印刷する", output="掲示板の実績グラフ"),
                 _ds("掲示板に貼り出す", how="掲示")]),
-    dict(name="検査成績書の作成", who="伊藤 大輔", domain="品質管理", purpose="出荷時に顧客へ品質を証明するため", output="検査成績書（PDF）",
+    dict(name="検査成績書の作成", who="伊藤 大輔", purpose="出荷時に顧客へ品質を証明するため", output="検査成績書（PDF）",
          sources=["品質システム"], recipients=["顧客"], freq="毎日", dur="30分〜1時間", head=2, wish="減らしたい", self=True, prev="出荷検査", next="出荷",
          pains=["測定値が多くて時間がかかる", "写し間違いが起きやすい"],
          steps=[_ds("品質システムから出荷ロットの検査データを出力する", output="検査データ（CSV）", recv=[("品質システム", "出荷ロットの検査データ", "システムで見る")]),
@@ -5791,7 +5645,7 @@ DEMO_TASKS = [
                 _ds("担当の小川さんから対応の状況を聞く", recv=[("担当の小川さん", "対応の状況", "口頭")]),
                 _ds("クレーム管理表を更新する", "Excel（クレーム管理表）", "クレーム管理表"),
                 _ds("進捗報告メールを書いて課長と営業に送る", output="進捗報告メール", to="課長、営業", how="メール", use="顧客への回答を準備するため")]),
-    dict(name="週次生産計画の作成と配布", who="渡辺 由美", domain="生産計画・管理", purpose="各課に翌週の生産順序を指示するため", output="週次生産計画表",
+    dict(name="週次生産計画の作成と配布", who="渡辺 由美", purpose="各課に翌週の生産順序を指示するため", output="週次生産計画表",
          sources=["受注一覧（Excel）", "生産管理システム"], freq="毎週", dur="2時間以上", head=1, wish="減らしたい", self=False, prev="受注一覧の更新", next="各課の段取り・材料手配",
          pains=["計画の作成に時間がかかる", "急な変更で割り込まれる"],
          steps=[_ds("受注一覧から翌週分の受注を抜き出す", recv=[("受注一覧（Excel）", "翌週分の受注", "共有フォルダ")]),
@@ -5799,7 +5653,7 @@ DEMO_TASKS = [
                 _ds("生産順序を決めて週次生産計画表を作る", "Excel（週次生産計画表）", "週次生産計画表"),
                 _ds("課長が計画を確認する", who="課長"),
                 _ds("製造各課にメールで配布する", to="製造各課", how="メール", use="翌週の段取りと材料を手配するため")]),
-    dict(name="受注情報のExcel転記", who="渡辺 由美", domain="生産計画・管理", purpose="営業からの受注を計画表に反映するため", output="受注一覧（Excel）",
+    dict(name="受注情報のExcel転記", who="渡辺 由美", purpose="営業からの受注を計画表に反映するため", output="受注一覧（Excel）",
          sources=["営業からの受注メール"], recipients=["生産管理課の計画担当"], freq="毎日", dur="30分〜1時間", head=1, wish="減らしたい", self=False, prev="営業の受注入力", next="週次生産計画の作成",
          pains=["営業が販売システムに入れた情報を、メールで受けて転記している", "入力ミスが起きやすい"],
          steps=[_ds("営業から届いた受注メールを開く", recv=[("営業", "受注の内容（品番・数量・納期）", "メールで届く")]),
@@ -5949,8 +5803,7 @@ def demo_loaded():
 def seed_demo():
     clear_demo()
     wp_by_name = {w.name: w for w in Workplace.query.all()}
-    dom_by_name = {d.name: d for d in Domain.query.all()}
-    created = {"workplaces": [], "domains": [], "surveys": []}
+    created = {"workplaces": [], "surveys": []}
     base = datetime.now() - timedelta(days=20)
 
     resp_by_name = {}
@@ -5981,8 +5834,6 @@ def seed_demo():
             created_at=base + timedelta(days=i % 15, hours=i),
         )
         db.session.add(t)
-        if row.get("domain"):
-            t.domain = _demo_master(dom_by_name, Domain, row["domain"], 100 + i, created["domains"])
         for k, v in DEMO_FLOWS.get(row["name"], {}).items():
             setattr(t, k, mask_person_names(v) if k in NAME_FIELDS else v)
         for k, v in DEMO_PROGRESS.get(row["name"], {}).items():
@@ -6098,10 +5949,6 @@ def _clear_demo_masters():
         used = s is not None and MonthlyResponse.query.filter(db.or_(MonthlyResponse.survey_id == s.id, MonthlyResponse.period == s.period)).first() is not None
         if s is not None and not used and s.questions == default_questions():
             db.session.delete(s)
-    for did in made.get("domains") or []:
-        d = db.session.get(Domain, did)
-        if d is not None and Task.query.filter_by(domain_id=d.id).first() is None and Domain.query.filter_by(parent_id=d.id).first() is None:
-            db.session.delete(d)
     used = _workplace_usage()
     for wid in made.get("workplaces") or []:
         w = db.session.get(Workplace, wid)
@@ -6287,18 +6134,6 @@ def ai_suggest():
         "年間削減工数（時間）": round_half_up(k["saved_annual_hours"], 1),
         "自主改善希望者数": k["self_improver_count"],
         "業務情報の充足率（%）": round_half_up(k["sufficient_rate"], 1),
-        "領域別": [
-            {
-                "領域": d["domain"].name,
-                "件数": d["count"],
-                "案件候補": d["candidates"],
-                "月間時間（時間）": round_half_up(d["minutes"] / 60, 1),
-                "充足率（%）": round_half_up(d["fill_rate"]),
-                "確認済み率（%）": round_half_up(d["verified_rate"]),
-                "分析状態": d["state"],
-            }
-            for d in k["domain_rows"]
-        ],
         "Gr・役割別": [
             {"Gr・役割": w["workplace"].name, "回答した人": w["respondents"], "件数": w["tasks"], "月間時間（時間）": round_half_up(w["minutes"] / 60, 1)}
             for w in workplace_stats()
@@ -6329,9 +6164,6 @@ bp_survey = Blueprint("survey", __name__, url_prefix="/survey")
 def _session_respondent():
     rid = session.get("respondent_id")
     return db.session.get(Respondent, rid) if rid else None
-
-def _domains():
-    return Domain.query.filter_by(parent_id=None).order_by(Domain.sort, Domain.id).all()
 
 def _workplaces():
     return Workplace.query.order_by(Workplace.sort, Workplace.id).all()
@@ -6752,7 +6584,6 @@ def _set_raw_names(task, state, raw, **fields):
 
 def _finalize_task(task, state, messages, refresh=False, use_ai=True):
     task.compute_minutes()
-    domains = _domains()
     extra = task.ai_extra_dict if refresh else {}
     fields = task.ai_fields_list if refresh else []
     rules = list(extra.get("rule_fields") or [])
@@ -6768,23 +6599,17 @@ def _finalize_task(task, state, messages, refresh=False, use_ai=True):
         elif not by_rule and key in rules:
             rules.remove(key)
 
-    def set_domain(d, by_rule):
-        if d is not None and (not task.domain_id or ("domain" in fields and not task.verified)):
-            task.domain = d
-            mark("domain", by_rule)
-
     _fill_text_fields(task, state)
     data = None
     if use_ai and ai_enabled():
         cands = related_tasks_for(task, limit=40)
-        data = ai_finalize(state, messages, task.wish, domains, cands, task.shift or "", handlers=finalize_handlers(task), current=task_payload(task) if refresh else None)
+        data = ai_finalize(state, messages, task.wish, cands, task.shift or "", handlers=finalize_handlers(task), current=task_payload(task) if refresh else None)
     if data is None:
         if any(extra.get(k) for k in C.AI_PLAN_KEYS) and not extra.get("ai_plan_at") and task.ai_source == "openai" and task.ai_at:
             extra["ai_plan_at"] = _ai_stamp(task.ai_at)
         for key in _fill_from_state(task, state):
             mark(key, True)
-        set_domain(rule_domain(task, domains), True)
-        _apply_rule_analysis(task, domains)
+        _apply_rule_analysis(task)
         extra.update(first_impression=extra.get("first_impression") or "受け付けました。改善チームが内容を確認して連絡します", unknowns=state.get("unknowns") or [])
     else:
         for key in ("purpose", "output", "output_users_note", "inputs_note", "info_from", "actors", "prev_task", "next_task", "pains_note"):
@@ -6802,13 +6627,9 @@ def _finalize_task(task, state, messages, refresh=False, use_ai=True):
         _fill_text_fields(task, state)
         for key in _fill_categories(task, state):
             mark(key, True)
-        ai_domain = next((d for d in domains if d.name == data.get("domain")), None)
-        est = ai_domain or rule_domain(task, domains)
-        set_domain(est, ai_domain is None)
         real = {n for (n,) in db.session.query(Task.name).filter(Task.id != task.id).all()}
         ecrs = data.get("ecrs") if isinstance(data.get("ecrs"), dict) else {}
         task.apply_ai_result({
-            "domain": est.name if est else None,
             "related": list(dict.fromkeys(x for x in _as_list(data.get("related")) if isinstance(x, str) and x in real))[:5],
             "summary": _as_text(data.get("summary"), "\n"),
             "ecrs": {
@@ -6913,7 +6734,6 @@ def index():
     q = Task.query
     status = request.args.get("status") or ""
     workplace_id = request.args.get("workplace_id", type=int)
-    domain_id = request.args.get("domain_id", type=int)
     wish = request.args.get("wish") or ""
     flt = request.args.get("filter") or ""
     keyword = (request.args.get("q") or "").strip()
@@ -6926,8 +6746,6 @@ def index():
         q = q.filter(Task.stage == stage)
     if workplace_id:
         q = q.filter(Task.workplace_id == workplace_id)
-    if domain_id:
-        q = q.filter(Task.domain_id == domain_id)
     if wish:
         q = q.filter(Task.wish == wish)
     if keyword:
@@ -6954,7 +6772,6 @@ def index():
         "cases/index.html",
         tasks=tasks,
         workplaces=_workplaces(),
-        domains=_domains(),
         args=request.args,
         total_minutes=sum(t.monthly_minutes or 0 for t in tasks),
     )
@@ -6974,19 +6791,12 @@ def detail(task_id):
         task=task,
         related=related,
         related_by_ai=related_by_ai,
-        domains=_domains(),
         task_flow=task_flow,
         task_legend=task_legend,
     )
 
 def _update_task_info(task, f):
     changed = False
-    if "domain_id" in f:
-        d = db.session.get(Domain, f.get("domain_id", type=int) or 0)
-        if (d.id if d else None) != task.domain_id:
-            task.domain = d
-            unmark_estimate(task, "domain")
-            changed = True
     minutes = False
     if "headcount" in f:
         try:
@@ -7032,7 +6842,7 @@ def _after_info_edit(task):
         extra.setdefault("ai_before_edit", _ai_stamp(task.ai_at) if task.ai_at else "日付不明")
         kind = "ai"
     elif task.ai_source:
-        _apply_rule_analysis(task, _domains())
+        _apply_rule_analysis(task)
         kind = "rules"
     task.ai_extra = json.dumps(extra, ensure_ascii=False)
     return kind
@@ -7108,14 +6918,8 @@ def toggle_hold(task_id):
 @bp_cases.post("/<int:task_id>/verify")
 def verify(task_id):
     task = _get_or_404(Task, task_id)
-    guess = task.domain_guess
     task.verified = not task.verified
     task.verified_by = (request.form.get("verified_by") or "推進メンバー").strip() if task.verified else ""
-    if task.verified and guess and request.form.get("adopt_ai_domain"):
-        d = Domain.query.filter_by(name=guess).first()
-        if d:
-            task.domain = d
-            unmark_estimate(task, "domain")
     db.session.commit()
     flash("担当者確認を更新しました。" if task.verified else "担当者確認を解除しました。", "success")
     return redirect(url_for("cases.detail", task_id=task.id))
@@ -7149,15 +6953,9 @@ KINDS = ("info",)
 KIND_LABELS = {"info": "業務マップ"}
 
 
-def _domain_ids(domain_id):
-    d = db.session.get(Domain, domain_id)
-    return [domain_id] + ([c.id for c in d.children] if d else [])
-
-def _filtered_tasks(domain_id, workplace_id):
+def _filtered_tasks(workplace_id):
     """絞り込んだ業務（全件）"""
     q = Task.query
-    if domain_id:
-        q = q.filter(Task.domain_id.in_(_domain_ids(domain_id)))
     if workplace_id:
         q = q.filter(Task.workplace_id == workplace_id)
     return q.order_by(Task.workplace_id, Task.created_at).all()
@@ -7166,19 +6964,14 @@ def _drawn_tasks(tasks):
     """図に描く業務（先頭 MAX_TASKS 件）と、切り詰めたかどうか"""
     return tasks[:MAX_TASKS], len(tasks) > MAX_TASKS
 
-def _build(tasks, workplace_id=None, domain_id=None):
-    d = build_info_flow(tasks)
-    return d if domain_id else add_pending_tasks(d, workplace_id, tasks)
+def _build(tasks, workplace_id=None):
+    return add_pending_tasks(build_info_flow(tasks), workplace_id, tasks)
 
-def _scope_label(workplace_id, domain_id):
-    parts = []
-    if workplace_id:
-        w = db.session.get(Workplace, workplace_id)
-        parts.append(w.name if w else f"Gr・役割 {workplace_id}")
-    if domain_id:
-        d = db.session.get(Domain, domain_id)
-        parts.append(d.name if d else f"領域 {domain_id}")
-    return "／".join(parts) if parts else "製造部全体"
+def _scope_label(workplace_id):
+    if not workplace_id:
+        return "製造部全体"
+    w = db.session.get(Workplace, workplace_id)
+    return w.name if w else f"Gr・役割 {workplace_id}"
 
 def _flow_row(kind, scope):
     return FlowMap.query.filter_by(kind=kind, scope=scope).first()
@@ -7191,11 +6984,11 @@ def _graph_data(row):
     except ValueError:
         return None
 
-def _merged_graph(kind, workplace_id, domain_id, scoped=None):
-    tasks, truncated = scoped or _drawn_tasks(_filtered_tasks(domain_id, workplace_id))
+def _merged_graph(kind, workplace_id, scoped=None):
+    tasks, truncated = scoped or _drawn_tasks(_filtered_tasks(workplace_id))
     with show_names():
-        auto = _build(tasks, workplace_id, domain_id).to_graph()
-    scope = scope_key(workplace_id, domain_id)
+        auto = _build(tasks, workplace_id).to_graph()
+    scope = scope_key(workplace_id)
     row = _flow_row(kind, scope)
     merged = merge_graph(auto, _graph_data(row))
     with show_names():
@@ -7214,11 +7007,10 @@ def _graph_view(merged):
 
 @bp_bizmap.route("/")
 def index():
-    domain_id = request.args.get("domain_id", type=int)
     workplace_id = request.args.get("workplace_id", type=int)
-    all_tasks = _filtered_tasks(domain_id, workplace_id)
+    all_tasks = _filtered_tasks(workplace_id)
     tasks, truncated = scoped = _drawn_tasks(all_tasks)
-    merged = _merged_graph("info", workplace_id, domain_id, scoped)
+    merged = _merged_graph("info", workplace_id, scoped)
     shown, focus_label = merged, ""
     if request.args.get("focus") == "same" and merged["same"]:
         pair = (request.args.get("pair") or "").strip()
@@ -7227,7 +7019,6 @@ def index():
             shown = focus_graph(merged, same_focus_ids(picked))
             focus_label = f"「{picked[0]['a']}」と「{picked[0]['b']}」につながる流れ" if pair else "同じかもしれない箱につながる流れ"
     flow, legend = _graph_view(shown)
-    rows = domain_analysis()
     return render_template(
         "bizmap/index.html",
         flows={"info": flow},
@@ -7240,9 +7031,7 @@ def index():
         truncated=truncated,
         max_tasks=MAX_TASKS,
         workplaces=_workplaces(),
-        domains=_domains(),
         args=request.args,
-        rows=rows,
         dup_outputs=duplicate_output_groups(),
         dup_inputs=duplicate_input_tasks(),
         flow_rows=flow_rows(),
@@ -7254,7 +7043,7 @@ def index():
 
 def _back_to_same(f):
     """「同じものかもしれない箱」の欄へ戻る（絞り込みと、！の箱の流れだけの表示を引き継ぐ）"""
-    args = {k: v for k, v in (("workplace_id", f.get("workplace_id", type=int)), ("domain_id", f.get("domain_id", type=int)), ("focus", f.get("focus") == "same" and "same")) if v}
+    args = {k: v for k, v in (("workplace_id", f.get("workplace_id", type=int)), ("focus", f.get("focus") == "same" and "same")) if v}
     return redirect(url_for("bizmap.index", **args) + "#same")
 
 @bp_bizmap.post("/same")
@@ -7290,9 +7079,8 @@ def same():
 
 @bp_bizmap.post("/same/ai")
 def same_ai():
-    workplace_id, domain_id = request.form.get("workplace_id", type=int), request.form.get("domain_id", type=int)
     if ai_enabled():
-        level, message = review_same_with_ai(workplace_id, domain_id)
+        level, message = review_same_with_ai(request.form.get("workplace_id", type=int))
     else:
         level, message = "warning", AI_OFF_MSG
     flash(message, level)
@@ -7304,19 +7092,18 @@ def _kind_and_scope(payload=None):
     if kind not in KINDS:
         abort(404)
     if payload is None:
-        return kind, request.args.get("workplace_id", type=int), request.args.get("domain_id", type=int)
-    return kind, payload.get("workplace_id") or None, payload.get("domain_id") or None
+        return kind, request.args.get("workplace_id", type=int)
+    return kind, payload.get("workplace_id") or None
 
 @bp_bizmap.route("/edit")
 def edit():
-    kind, workplace_id, domain_id = _kind_and_scope()
+    kind, workplace_id = _kind_and_scope()
     return render_template(
         "bizmap/edit.html",
         kind=kind,
         kind_label=KIND_LABELS[kind],
         workplace_id=workplace_id,
-        domain_id=domain_id,
-        scope_label=_scope_label(workplace_id, domain_id),
+        scope_label=_scope_label(workplace_id),
         kinds_json=_script_json(editor_config()),
     )
 
@@ -7338,18 +7125,18 @@ def api_classify():
 
 @bp_bizmap.route("/api/graph", methods=["GET"])
 def api_graph_get():
-    kind, workplace_id, domain_id = _kind_and_scope()
-    return jsonify(_merged_graph(kind, workplace_id, domain_id))
+    kind, workplace_id = _kind_and_scope()
+    return jsonify(_merged_graph(kind, workplace_id))
 
 @bp_bizmap.route("/api/graph", methods=["POST"])
 def api_graph_save():
     payload = _json_body()
-    kind, workplace_id, domain_id = _kind_and_scope(payload)
+    kind, workplace_id = _kind_and_scope(payload)
     try:
         data = sanitize_graph(payload.get("data"))
     except ValueError as e:
         return jsonify({"ok": False, "error": str(e)}), 400
-    scope = scope_key(workplace_id, domain_id)
+    scope = scope_key(workplace_id)
     row = _flow_row(kind, scope)
     if row is None:
         row = FlowMap(kind=kind, scope=scope)
@@ -7361,16 +7148,16 @@ def api_graph_save():
 
 @bp_bizmap.route("/api/graph", methods=["DELETE"])
 def api_graph_reset():
-    kind, workplace_id, domain_id = _kind_and_scope()
-    row = _flow_row(kind, scope_key(workplace_id, domain_id))
+    kind, workplace_id = _kind_and_scope()
+    row = _flow_row(kind, scope_key(workplace_id))
     if row:
         db.session.delete(row)
         db.session.commit()
     return jsonify({"ok": True})
 
 # ----- 手修正の業務データへの書き戻し -----
-def _writeback_state(kind, workplace_id, domain_id):
-    saved = _graph_data(_flow_row(kind, scope_key(workplace_id, domain_id)))
+def _writeback_state(kind, workplace_id):
+    saved = _graph_data(_flow_row(kind, scope_key(workplace_id)))
     tasks_by_id = {t.id: t for t in Task.query.all()} if saved else {}
     return writeback_candidates(saved, tasks_by_id), tasks_by_id
 
@@ -7382,32 +7169,12 @@ def api_writeback_candidates():
 @bp_bizmap.route("/api/writeback", methods=["POST"])
 def api_writeback_apply():
     payload = _json_body()
-    kind, workplace_id, domain_id = _kind_and_scope(payload)
+    kind, workplace_id = _kind_and_scope(payload)
     selected = set(str(x) for x in (payload.get("ids") or []))
-    cands, tasks_by_id = _writeback_state(kind, workplace_id, domain_id)
+    cands, tasks_by_id = _writeback_state(kind, workplace_id)
     applied, ai_stale = apply_writeback(cands, selected, tasks_by_id)
     db.session.commit()
     return jsonify({"ok": True, "applied": applied, "selected": len(selected), "ai_stale": ai_stale})
-
-# ----- 業務領域ごとのページ -----
-@bp_bizmap.route("/domain/<int:domain_id>")
-def domain(domain_id):
-    d = _get_or_404(Domain, domain_id)
-    row = next((r for r in domain_analysis() if r["domain"].id == d.id), None)
-    tasks = Task.query.filter(Task.domain_id.in_(_domain_ids(d.id))).all()
-    tasks.sort(key=lambda t: t.monthly_minutes or 0, reverse=True)
-    info_flow, info_legend = _graph_view(_merged_graph("info", None, d.id))
-    return render_template(
-        "bizmap/domain.html",
-        d=d,
-        row=row,
-        tasks=tasks,
-        missing=[t for t in tasks if not t.required_filled],
-        unverified=[t for t in tasks if not t.verified],
-        flows=[t for t in tasks if (t.prev_task or "").strip() or (t.next_task or "").strip()],
-        info_flow=info_flow,
-        info_legend=info_legend,
-    )
 
 # ===== ダッシュボード: 意欲・技術の集計 =====
 def people_summary(everyone):
@@ -7427,7 +7194,6 @@ def index():
         "admin/index.html",
         workplaces=_workplaces(),
         workplace_usage=_workplace_usage(),
-        domains=_domains(),
         ai_status=ai_status_text(),
         demo_count=Task.query.filter_by(is_demo=True).count(),
         answered_count=len(answered_people()),
@@ -7526,7 +7292,7 @@ def test_ai_settings():
         flash(reply + "／道具の呼び出しは通りませんでした（" + (_LAST_ERROR["text"] or "tools が中継されていない可能性") + "）。聞き取りは道具なしで動きます", "warning")
     return redirect(url_for("admin.index"))
 
-# ----- 職場・業務領域 -----
+# ----- 職場 -----
 def _next_sort(model):
     return (db.session.query(db.func.max(model.sort)).scalar() or 0) + 1
 
@@ -7578,45 +7344,6 @@ def delete_workplace(workplace_id):
         db.session.delete(w)
         db.session.commit()
         flash("Gr・役割を削除しました。", "info")
-    return redirect(url_for("admin.index"))
-
-@bp_admin.post("/domain/add")
-def add_domain():
-    name = (request.form.get("name") or "").strip()
-    if not name:
-        flash("領域名を入力してください。", "danger")
-    elif Domain.query.filter_by(name=name, parent_id=None).first():
-        flash("同じ名前の領域があります。", "warning")
-    else:
-        db.session.add(Domain(name=name, description=(request.form.get("description") or "").strip(), sort=_next_sort(Domain)))
-        db.session.commit()
-        flash("業務領域を追加しました。", "success")
-    return redirect(url_for("admin.index"))
-
-@bp_admin.post("/domain/<int:domain_id>/update")
-def update_domain(domain_id):
-    d = _get_or_404(Domain, domain_id)
-    name = (request.form.get("name") or "").strip()
-    if name and name != d.name:
-        Task.query.filter_by(ai_domain=d.name).update({"ai_domain": name}, synchronize_session=False)
-        d.name = name
-    d.description = (request.form.get("description") or "").strip()
-    sort = request.form.get("sort", type=int)
-    if sort is not None:
-        d.sort = sort
-    db.session.commit()
-    flash("業務領域を更新しました。", "success")
-    return redirect(url_for("admin.index"))
-
-@bp_admin.post("/domain/<int:domain_id>/delete")
-def delete_domain(domain_id):
-    d = _get_or_404(Domain, domain_id)
-    if d.tasks or d.children:
-        flash("業務が紐づいている領域は削除できません。先に業務の領域を変更してください。", "warning")
-    else:
-        db.session.delete(d)
-        db.session.commit()
-        flash("業務領域を削除しました。", "info")
     return redirect(url_for("admin.index"))
 
 # ----- 人財一覧（employees テーブル） -----
@@ -8224,11 +7951,11 @@ def _csv_bytes(header, rows):
 
 def export_tasks():
     header = [
-        "ID", "業務名", "回答者", "Gr・役割", "業務領域", "目的", "アウトプット", "利用者", "利用者補足", "入力情報", "入力情報補足",
+        "ID", "業務名", "回答者", "Gr・役割", "目的", "アウトプット", "利用者", "利用者補足", "入力情報", "入力情報補足",
         "前の業務", "後の業務", "関わる人・部署", "情報の受取元",
         "頻度", "1回あたり時間", "担当人数", "月間時間(分)", "使用ツール", "作業の性質", "困りごと", "困りごと補足",
         "改善の希望", "自分で改善", "ステータス", "進捗段階", "段階更新日", "活動状況のひとこと", "改善方針", "担当区分", "担当者", "手順完了", "改善後月間時間(分)", "削減(分/月)",
-        "担当者確認", "AI領域", "AI優先度", "AIフラグ", "AI要約", "登録日", "勤務", "手順（聞き取り）", "AI推定の項目",
+        "担当者確認", "AI優先度", "AIフラグ", "AI要約", "登録日", "勤務", "手順（聞き取り）", "AI推定の項目",
         "分からなかったこと", "改善後の流れ（AI案）", *[f"ECRSメモ {label}" for _key, label, _q in C.ECRS], "改善内容・結果", "確認者",
     ]
     rows = []
@@ -8236,7 +7963,7 @@ def export_tasks():
         extra = t.ai_extra_dict
         rows.append([
             t.id, t.name, t.respondent.name if t.respondent else "", t.workplace.name if t.workplace else "",
-            t.domain.name if t.domain else "", t.purpose, t.output, "・".join(t.output_users_list), t.output_users_note,
+            t.purpose, t.output, "・".join(t.output_users_list), t.output_users_note,
             "・".join(t.inputs_list), t.inputs_note, t.prev_task, t.next_task,
             t.actors, t.info_from,
             t.frequency, t.duration, t.headcount,
@@ -8244,7 +7971,7 @@ def export_tasks():
             t.wish, t.self_improve or C.SELF_IMPROVE_UNCHECKED, t.status, t.stage_name, t.stage_since.strftime("%Y-%m-%d") if t.stage_since else "", t.progress_note,
             t.decision, t.assignment, t.assignee, "・".join(str(s) for s in t.steps_done_list),
             "" if t.after_minutes is None else t.after_minutes, t.saved_minutes, "済" if t.verified else "",
-            t.ai_domain or "", t.ai_priority or "", "・".join(t.ai_flags_list), (f"［{t.ai_stale_note}］" if t.ai_stale_note else "") + (t.ai_summary or ""),
+            t.ai_priority or "", "・".join(t.ai_flags_list), (f"［{t.ai_stale_note}］" if t.ai_stale_note else "") + (t.ai_summary or ""),
             t.created_at.strftime("%Y-%m-%d %H:%M") if t.created_at else "",
             t.shift or "", "\n".join(_step_line(x) for x in t.steps), "・".join(t.ai_fields_list),
             "・".join(extra.get("unknowns") or []), (f"［{t.ai_plan_note}］" if t.ai_plan_note and extra.get("tobe_steps") else "") + " → ".join(extra.get("tobe_steps") or []),
@@ -8360,11 +8087,6 @@ def export_workplaces():
     return ["ID", "Gr・役割", "並び順"], [[w.id, w.name, w.sort] for w in _workplaces()]
 
 
-def export_domains():
-    return (["ID", "業務領域", "説明", "並び順", "上位の領域"],
-            [[d.id, d.name, d.description or "", d.sort, d.parent.name if d.parent else ""] for d in Domain.query.order_by(Domain.sort, Domain.id).all()])
-
-
 EXPORTS = OrderedDict([
     ("tasks", ("業務一覧（改善案件）", "1業務1行。目的・アウトプット・利用者・頻度・時間・段階・改善方針・AI分析・ECRSメモ・手順など", export_tasks)),
     ("steps", ("業務の手順", "1手順1行。だれ・受け取り（どこから・何を・どのように）・システム・できるもの・渡す相手・使いみち", export_steps)),
@@ -8374,7 +8096,6 @@ EXPORTS = OrderedDict([
     ("monthly", ("月次アンケートの回答", "1回答1行。全月度・全設問とコメント", export_monthly)),
     ("questions", ("月次アンケートの設問", "月度ごとの設問（1設問1行）。回答画面と同じ番号・種類・選択肢（表現と集計に使う値）・必須・出す条件", export_questions)),
     ("workplaces", ("Gr・役割マスタ", "Gr・役割の一覧", export_workplaces)),
-    ("domains", ("業務領域マスタ", "業務領域（業務体系）の一覧", export_domains)),
 ])
 
 
@@ -9215,26 +8936,6 @@ TEMPLATES = {
       </form>
     </div></div>
 
-    <div class="card"><div class="card-body">
-      <h5 class="card-title">業務領域マスタ（業務体系の大分類）{{ C.tip("業務体系（大分類・中分類）の確定版に合わせて名称・説明を更新してください。業務が紐づいている領域は削除できません。") }}</h5>
-      {% for d in domains %}
-      <form method="post" action="{{ url_for('admin.update_domain', domain_id=d.id) }}" class="row g-1 align-items-center mb-1">
-        <div class="col-1"><input type="number" name="sort" class="form-control form-control-sm" value="{{ d.sort }}" title="並び順"></div>
-        <div class="col-4"><input type="text" name="name" class="form-control form-control-sm" value="{{ d.name }}"></div>
-        <div class="col-5"><input type="text" name="description" class="form-control form-control-sm" value="{{ d.description }}" placeholder="説明"></div>
-        <div class="col-2 d-flex gap-1">
-          <button class="btn btn-sm btn-outline-primary">保存</button>
-          <button class="btn btn-sm btn-outline-danger" formaction="{{ url_for('admin.delete_domain', domain_id=d.id) }}" {% if d.tasks or d.children %}disabled{% endif %} data-confirm="「{{ d.name }}」を削除しますか？">削除</button>
-        </div>
-      </form>
-      {% endfor %}
-      <form method="post" action="{{ url_for('admin.add_domain') }}" class="row g-1 align-items-center mt-2">
-        <div class="col-5"><input type="text" name="name" class="form-control form-control-sm" placeholder="新しい領域名" required></div>
-        <div class="col-5"><input type="text" name="description" class="form-control form-control-sm" placeholder="説明"></div>
-        <div class="col-2"><button class="btn btn-sm btn-primary w-100">追加</button></div>
-      </form>
-    </div></div>
-
     <form method="post" action="{{ url_for('admin.save_skills') }}" class="card mt-3" id="skills"><div class="card-body">
       <h5 class="card-title">技術の選択肢（自動化アイテム登録）{{ C.tip("「スキルを身につけながら、一緒にやってみたい」にチェックした人が選ぶ「使える技術」「学びたい技術」の選択肢です。上から順に出ます。名前を変えると、すでに選んでいた人の記録も新しい名前になります。消しても、すでに選んでいた人の記録は人財一覧に残ります（次に選び直すときは選べません）。「" ~ C.SKILL_NONE ~ "」はいつも最後に出ます（消せません）。\n並べ替え・削除は「保存」を押すと反映されます。") }}</h5>
       <div id="skill-rows">
@@ -9391,106 +9092,11 @@ TEMPLATES = {
 </body>
 </html>
 ''',
-    'bizmap/domain.html': r'''{% extends "base.html" %}
-{% from "flow/_macros.html" import zoom_toolbar %}
-{% block title %}{{ d.name }}{% endblock %}
-{% block content %}
-<nav aria-label="breadcrumb"><ol class="breadcrumb small mb-2">
-  <li class="breadcrumb-item"><a href="{{ url_for('bizmap.index') }}">業務マップ</a></li>
-  <li class="breadcrumb-item active">{{ d.name }}</li>
-</ol></nav>
-<h2 class="mb-1">{{ d.name }}</h2>
-<p class="text-muted">{{ d.description }}</p>
-
-{% if row %}
-<div class="row g-3 mb-3">
-  <div class="col-6 col-md-2"><div class="card kpi-card"><div class="card-body py-2"><div class="kpi-label">登録</div><div class="kpi-value fs-3">{{ row.count }}</div></div></div></div>
-  <div class="col-6 col-md-2"><div class="card kpi-card"><div class="card-body py-2"><div class="kpi-label">案件候補</div><div class="kpi-value fs-3">{{ row.candidates }}</div></div></div></div>
-  <div class="col-6 col-md-2"><div class="card kpi-card"><div class="card-body py-2"><div class="kpi-label">月間時間</div><div class="kpi-value fs-3">{{ row.minutes|hours }}<span class="fs-6"> h</span></div></div></div></div>
-  <div class="col-6 col-md-2"><div class="card kpi-card"><div class="card-body py-2"><div class="kpi-label">充足率</div><div class="kpi-value fs-3">{{ C.fmt_num(row.fill_rate) }}<span class="fs-6">%</span></div></div></div></div>
-  <div class="col-6 col-md-2"><div class="card kpi-card"><div class="card-body py-2"><div class="kpi-label">確認済み</div><div class="kpi-value fs-3">{{ C.fmt_num(row.verified_rate) }}<span class="fs-6">%</span></div></div></div></div>
-  <div class="col-6 col-md-2"><div class="card kpi-card heat-{{ row.level }}"><div class="card-body py-2"><div class="kpi-label">分析状態</div><div class="kpi-value fs-4">{{ row.state }}</div><div class="kpi-sub">業務把握: {{ row.grasp }}</div></div></div></div>
-</div>
-{% if row.level <= 1 %}
-<div class="alert alert-warning">
-  この領域は業務情報が不足しています。登録を促すか、担当者へのヒアリングで業務の実態（目的・アウトプット・頻度・時間）を把握してください。
-</div>
-{% endif %}
-{% endif %}
-
-{% if info_flow %}
-<div class="card mb-3"><div class="card-body">
-  <div class="d-flex justify-content-between align-items-start flex-wrap gap-2">
-    <div>
-      <h5 class="mb-1">この領域の業務マップ{{ C.tip("取り出し元の情報 → 業務 → できるもの → 渡す相手の作業。業務の箱をクリックすると案件詳細を開きます。") }}</h5>
-      {{ info_legend|safe }}
-    </div>
-    {{ zoom_toolbar('info') }}
-  </div>
-  <div class="flow-canvas"><div class="flow-inner" id="flow-info" data-def="def-info"><span class="text-muted small">描画中…</span></div></div>
-  <script type="text/plain" id="def-info">{{ info_flow|safe }}</script>
-</div></div>
-{% endif %}
-
-<div class="card mb-3"><div class="card-body">
-  <h5 class="card-title">この領域の業務（月間時間順）</h5>
-  <div class="table-responsive">
-  <table class="table table-sm align-middle mb-0">
-    <thead><tr><th>業務名</th><th>Gr・役割／回答者</th><th>目的</th><th>アウトプット</th><th class="text-end">月間</th><th>状態</th><th>確認</th></tr></thead>
-    <tbody>
-    {% for t in tasks %}
-    <tr>
-      <td><a href="{{ url_for('cases.detail', task_id=t.id) }}">{{ t.name }}</a></td>
-      <td class="small">{{ t.workplace.name if t.workplace else '' }}／{{ t.respondent.name if t.respondent else '' }}</td>
-      <td class="small">{{ t.purpose }}</td>
-      <td class="small">{{ t.output }}</td>
-      <td class="text-end">{{ t.monthly_minutes|hours }} h</td>
-      <td><span class="badge text-bg-{{ C.STATUS_BADGE.get(t.status, 'secondary') }}">{{ t.status }}</span></td>
-      <td>{% if t.verified %}<span class="badge text-bg-success">済</span>{% else %}<span class="badge text-bg-light text-muted">未</span>{% endif %}</td>
-    </tr>
-    {% else %}
-    <tr><td colspan="7" class="text-muted">まだ登録がありません</td></tr>
-    {% endfor %}
-    </tbody>
-  </table>
-  </div>
-</div></div>
-
-<div class="row g-3">
-  <div class="col-lg-6">
-    <div class="card h-100"><div class="card-body">
-      <h5 class="card-title">ヒアリングが必要な業務{{ C.tip("必須項目が未入力、または担当者確認が済んでいない業務です。") }}</h5>
-      <ul class="mb-0 small">
-        {% for t in missing %}<li><a href="{{ url_for('cases.detail', task_id=t.id) }}">{{ t.name }}</a> — 必須項目に未入力</li>{% endfor %}
-        {% for t in unverified %}{% if t not in missing %}<li><a href="{{ url_for('cases.detail', task_id=t.id) }}">{{ t.name }}</a> — 担当者未確認</li>{% endif %}{% endfor %}
-        {% if not missing and not unverified %}<li class="text-muted">すべて確認済みです</li>{% endif %}
-      </ul>
-    </div></div>
-  </div>
-  <div class="col-lg-6">
-    <div class="card h-100"><div class="card-body">
-      <h5 class="card-title">業務のつながり</h5>
-      {% if flows %}
-      <ul class="mb-0 small">
-        {% for t in flows %}<li>{{ t.prev_task or '－' }} → <a href="{{ url_for('cases.detail', task_id=t.id) }}">{{ t.name }}</a> → {{ t.next_task or '－' }}</li>{% endfor %}
-      </ul>
-      {% else %}
-      <p class="text-muted small mb-0">前後の業務が登録されるとここに表示されます。</p>
-      {% endif %}
-    </div></div>
-  </div>
-</div>
-{% endblock %}
-{% block scripts %}
-<script src="{{ C.MERMAID_JS }}"></script>
-<script src="{{ url_for('static', filename='flows.js') }}"></script>
-{% endblock %}
-''',
     'bizmap/edit.html': r'''{% extends "base.html" %}
 {% block title %}{{ kind_label }}の編集{% endblock %}
 {% block content %}
 <div id="fe-app" class="fe-wrap"
-     data-kind="{{ kind }}" data-workplace="{{ workplace_id or '' }}" data-domain="{{ domain_id or '' }}"
+     data-kind="{{ kind }}" data-workplace="{{ workplace_id or '' }}"
      data-api="{{ url_for('bizmap.api_graph_get') }}">
   <div class="fe-toolbar">
     <div class="fe-title">
@@ -9517,7 +9123,7 @@ TEMPLATES = {
       <button type="button" class="btn btn-sm btn-outline-danger" id="fe-reset" title="手修正をすべて捨てて自動生成に戻します">自動生成に戻す</button>
       <button type="button" class="btn btn-sm btn-outline-success" id="fe-writeback" title="手で引いた矢印や直した業務名を、業務データ（前後の業務・情報の受け取り元・利用者・関わる人）に反映します">業務データに反映</button>
       <button type="button" class="btn btn-sm btn-outline-dark" id="fe-max" title="図を画面いっぱいに表示（Esc で戻る）"><i class="bi bi-arrows-fullscreen"></i> 最大表示</button>
-      <a class="btn btn-sm btn-outline-dark" href="{{ url_for('bizmap.index', workplace_id=workplace_id, domain_id=domain_id) }}">閲覧へ戻る</a>
+      <a class="btn btn-sm btn-outline-dark" href="{{ url_for('bizmap.index', workplace_id=workplace_id) }}">閲覧へ戻る</a>
     </div>
   </div>
   <div class="map-legend fe-kind-legend" id="fe-kind-legend"></div>
@@ -9602,9 +9208,9 @@ TEMPLATES = {
     </div>
     <div class="d-flex flex-column align-items-end gap-1">
       <div class="d-flex flex-wrap justify-content-end gap-1">
-        {% if key == 'info' and focus_label %}<a class="btn btn-sm btn-warning" href="{{ url_for('bizmap.index', workplace_id=args.get('workplace_id') or None, domain_id=args.get('domain_id') or None) }}#map-info">全体を表示</a>
-        {% elif key == 'info' and same %}<a class="btn btn-sm btn-outline-warning" href="{{ url_for('bizmap.index', focus='same', workplace_id=args.get('workplace_id') or None, domain_id=args.get('domain_id') or None) }}#map-info"><i class="bi bi-exclamation-circle-fill same-mark"></i> 同じかもしれない箱の流れだけ</a>{% endif %}
-        <a class="btn btn-sm btn-primary" href="{{ url_for('bizmap.edit', kind=key, workplace_id=args.get('workplace_id') or None, domain_id=args.get('domain_id') or None) }}">✎ この図を編集する</a>
+        {% if key == 'info' and focus_label %}<a class="btn btn-sm btn-warning" href="{{ url_for('bizmap.index', workplace_id=args.get('workplace_id') or None) }}#map-info">全体を表示</a>
+        {% elif key == 'info' and same %}<a class="btn btn-sm btn-outline-warning" href="{{ url_for('bizmap.index', focus='same', workplace_id=args.get('workplace_id') or None) }}#map-info"><i class="bi bi-exclamation-circle-fill same-mark"></i> 同じかもしれない箱の流れだけ</a>{% endif %}
+        <a class="btn btn-sm btn-primary" href="{{ url_for('bizmap.edit', kind=key, workplace_id=args.get('workplace_id') or None) }}">✎ この図を編集する</a>
       </div>
       {% if definition %}
       {{ zoom_toolbar(key) }}
@@ -9623,13 +9229,13 @@ TEMPLATES = {
 <form method="post" action="{{ url_for('bizmap.same') }}" class="d-inline">
   <input type="hidden" name="action" value="{{ action }}"><input type="hidden" name="kind" value="{{ kind }}">
   <input type="hidden" name="a" value="{{ a }}"><input type="hidden" name="b" value="{{ b }}"><input type="hidden" name="task_id" value="{{ task_id }}">
-  <input type="hidden" name="workplace_id" value="{{ args.get('workplace_id') or '' }}"><input type="hidden" name="domain_id" value="{{ args.get('domain_id') or '' }}">
+  <input type="hidden" name="workplace_id" value="{{ args.get('workplace_id') or '' }}">
   <input type="hidden" name="focus" value="{{ 'same' if focus_label else '' }}">
   <button class="btn btn-sm {{ cls }}">{{ label }}</button>
 </form>
 {%- endmacro %}
 {% block content %}
-<h2 class="mb-3">業務体系・業務マップ{{ C.tip("登録された業務から、仕事の流れ（作業 → 作業）と情報の流れ（情報 → 作業 → 情報）を1枚の図に自動生成します。案件が増えるほど製造部の業務全体像が描かれていきます。間違いは「この図を編集する」で手で直せ、直した内容は保存され、新しい業務を取り込んで再生成しても残ります。") }}</h2>
+<h2 class="mb-3">業務マップ{{ C.tip("登録された業務から、仕事の流れ（作業 → 作業）と情報の流れ（情報 → 作業 → 情報）を1枚の図に自動生成します。案件が増えるほど製造部の業務全体像が描かれていきます。間違いは「この図を編集する」で手で直せ、直した内容は保存され、新しい業務を取り込んで再生成しても残ります。") }}</h2>
 
 <form method="get" class="card mb-3"><div class="card-body py-2">
   <div class="row g-2 align-items-end">
@@ -9640,20 +9246,13 @@ TEMPLATES = {
         {% for w in workplaces %}<option value="{{ w.id }}" {% if args.get('workplace_id')|string == w.id|string %}selected{% endif %}>{{ w.name }}</option>{% endfor %}
       </select>
     </div>
-    <div class="col-6 col-md-3">
-      <label class="form-label small mb-0" for="map-domain">業務領域</label>
-      <select name="domain_id" id="map-domain" class="form-select form-select-sm" onchange="this.form.submit()">
-        <option value="">すべて</option>
-        {% for d in domains %}<option value="{{ d.id }}" {% if args.get('domain_id')|string == d.id|string %}selected{% endif %}>{{ d.name }}</option>{% endfor %}
-      </select>
-    </div>
-    <div class="col-12 col-md-6 small text-muted text-md-end">
+    <div class="col-6 col-md-9 small text-muted text-end">
       図に載せた業務 {{ task_count }} 件{% if pending_count %}・月次で挙がった未登録の業務 {{ pending_count }} 件{% endif %}
     </div>
   </div>
 </div></form>
 {% if truncated %}
-<div class="alert alert-warning py-2 small">業務が {{ max_tasks }} 件を超えるため、先頭 {{ max_tasks }} 件だけを描いています。Gr・役割や領域で絞り込んでください。</div>
+<div class="alert alert-warning py-2 small">業務が {{ max_tasks }} 件を超えるため、先頭 {{ max_tasks }} 件だけを描いています。Gr・役割で絞り込んでください。</div>
 {% endif %}
 
 <div class="bizmap-sections">
@@ -9667,7 +9266,7 @@ TEMPLATES = {
       <div class="d-flex flex-wrap justify-content-between align-items-start gap-2">
         <h5 class="card-title"><i class="bi bi-exclamation-circle-fill same-mark"></i> 同じものかもしれない箱{% if same %} <span class="badge text-bg-warning align-middle">{{ same|length }}</span>{% endif %}{{ C.tip(C.SAME_CARD_TIP if ai_enabled else C.SAME_RULE_TIP) }}</h5>
         {% if ai_enabled %}<form method="post" action="{{ url_for('bizmap.same_ai') }}" class="d-inline">
-          <input type="hidden" name="workplace_id" value="{{ args.get('workplace_id') or '' }}"><input type="hidden" name="domain_id" value="{{ args.get('domain_id') or '' }}">
+          <input type="hidden" name="workplace_id" value="{{ args.get('workplace_id') or '' }}">
           <input type="hidden" name="focus" value="{{ 'same' if focus_label else '' }}">
           <button class="btn btn-sm btn-outline-primary"{% if same_ai_at %} data-tip="前回: {{ same_ai_at }}"{% endif %}>AIで見直す</button>
         </form>{% endif %}
@@ -9680,7 +9279,7 @@ TEMPLATES = {
           <td class="small text-nowrap text-muted">{% if c.ai %}<span class="badge badge-flag me-1">AI</span>{% endif %}{{ {'info': '情報', 'pending': '業務（月次）', 'link': '前後の業務', 'task': '業務'}[c.kind] }}{% if c.kind == 'link' %}{{ C.tip("「" ~ c.owner ~ "」の" ~ ('前' if c.field == 'prev_task' else '後') ~ "の業務に書かれた名前と、登録済みの業務です。まとめると、仕事の流れの線でつながります。") }}{% elif c.kind == 'pending' %}{{ C.tip("月次アンケートで挙がった名前と、登録済みの業務です。まとめると、未登録の業務の箱は出なくなります。") }}{% elif c.kind == 'task' %}{{ C.tip("別々に登録された業務です。同じ業務なら、どちらかの登録を案件詳細で取り消してください。") }}{% endif %}</td>
           <td>「{{ c.a }}」<span class="text-muted">と</span>「{{ c.b }}」{% if c.ai %}{{ C.tip("AI の判断（確からしさ：" ~ c.ai.confidence ~ "）\n" ~ c.ai.reason) }}{% endif %}</td>
           <td class="text-end text-nowrap">
-            <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('bizmap.index', focus='same', pair=c.key, workplace_id=args.get('workplace_id') or None, domain_id=args.get('domain_id') or None) }}#map-info">図で見る</a>
+            <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('bizmap.index', focus='same', pair=c.key, workplace_id=args.get('workplace_id') or None) }}#map-info">図で見る</a>
             {% if c.kind == 'info' %}{{ same_form('merge', 'info', c.a, c.b, label='「' ~ (c.a|truncate(14, True, '…', 0)) ~ '」にまとめる') }} {{ same_form('merge', 'info', c.b, c.a, label='「' ~ (c.b|truncate(14, True, '…', 0)) ~ '」にまとめる') }}
             {% elif c.kind in ('pending', 'link') %}{{ same_form('merge', 'task', c.a, c.b, c.task_id, label='同じ業務としてまとめる') }}
             {% else %}{% for tid in c.task_ids %}<a class="btn btn-sm btn-link" href="{{ url_for('cases.detail', task_id=tid) }}">案件{{ loop.index }}を開く</a>{% endfor %}{% endif %}
@@ -9742,39 +9341,6 @@ TEMPLATES = {
     </div>
   </div>
 
-  <div id="tab-domains" class="mt-4">
-    <h2 class="section-title">領域別の把握状況</h2>
-    <div class="card"><div class="card-body">
-      <h5 class="card-title">業務領域ごとの把握状況（ヒートマップ）{{ C.tip("案件がない領域と、業務実態を把握できていない領域を区別します。絞り込みに関係なく製造部全体で判定しています。") }} <span class="badge text-bg-light border align-middle">全体</span></h5>
-      <div class="table-responsive">
-      <table class="table table-sm align-middle mb-2">
-        <thead><tr><th>業務領域</th><th>説明</th><th class="text-end">登録</th><th class="text-end">案件候補</th><th class="text-end">完了</th><th class="text-end">月間時間</th><th class="text-end">充足率</th><th class="text-end">確認済み</th><th>業務把握</th><th>分析状態</th></tr></thead>
-        <tbody>
-        {% for r in rows %}
-        <tr>
-          <td><a href="{{ url_for('bizmap.domain', domain_id=r.domain.id) }}">{{ r.domain.name }}</a></td>
-          <td class="small text-muted">{{ r.domain.description }}</td>
-          <td class="text-end">{{ r.count }}</td>
-          <td class="text-end">{{ r.candidates }}</td>
-          <td class="text-end">{{ r.completed }}</td>
-          <td class="text-end">{{ r.minutes|hours }} h</td>
-          <td class="text-end">{{ C.fmt_num(r.fill_rate) }}%</td>
-          <td class="text-end">{{ C.fmt_num(r.verified_rate) }}%</td>
-          <td class="heat-{{ r.level }}">{{ r.grasp }}</td>
-          <td class="heat-{{ r.level }}">{{ r.state }}</td>
-        </tr>
-        {% endfor %}
-        </tbody>
-      </table>
-      </div>
-      <div class="small text-muted">
-        判定{{ C.tip("登録件数と必須項目（目的・アウトプット・利用者・入力元・頻度・時間）の充足率、担当者確認率から判定。") }}
-        <span class="heat-3 px-1">分析済み</span> <span class="heat-2 px-1">追加調査</span> <span class="heat-1 px-1">情報不足</span> <span class="heat-0 px-1">未分析</span>
-        ／ 業務領域は <a href="{{ url_for('admin.index') }}">管理</a> で業務体系の確定版に合わせて編集できます。
-      </div>
-    </div></div>
-  </div>
-
   <div id="tab-dup" class="mt-4">
     <h2 class="section-title"><span>重複・つながり{{ C.tip("同じアウトプット・重複入力・前後の業務") }}</span></h2>
     <div class="row g-3 mb-3">
@@ -9827,11 +9393,10 @@ TEMPLATES = {
           {% if flow_rows %}
           <div class="table-responsive">
           <table class="table table-sm mb-0">
-            <thead><tr><th>領域</th><th>前の業務</th><th>業務</th><th>後の業務</th></tr></thead>
+            <thead><tr><th>前の業務</th><th>業務</th><th>後の業務</th></tr></thead>
             <tbody>
             {% for t in flow_rows %}
             <tr>
-              <td class="small">{{ t.domain.name if t.domain else '' }}</td>
               <td class="small text-muted">{{ t.prev_task or '－' }}</td>
               <td><a href="{{ url_for('cases.detail', task_id=t.id) }}">{{ t.name }}</a></td>
               <td class="small text-muted">{{ t.next_task or '－' }}</td>
@@ -10096,11 +9661,10 @@ TEMPLATES = {
       <table class="table table-sm mb-0">
         {% set aif = [] if task.verified else task.ai_fields_list %}
         {% set rulef = task.ai_extra_dict.get('rule_fields') or [] %}
-        {% set fixat = {'domain': 'domain_id', 'output_users_note': 'output_users', 'inputs_note': 'inputs'} %}
+        {% set fixat = {'output_users_note': 'output_users', 'inputs_note': 'inputs'} %}
         {% macro mark(key) %}{% if key in aif %}<a href="#f-{{ fixat.get(key, key) }}" class="badge badge-flag me-1 text-decoration-none" title="案件管理の「業務情報」で直せます（直すと印が外れます）">{{ '推定' if key in rulef else 'AI推定' }}</a>{% endif %}{% endmacro %}
         {% if task.steps %}<tr><th class="w-25">手順（聞き取り）</th><td><ol class="mb-0 ps-3 rq-steps-table">{% for x in task.steps %}<li>{{ x.action }}{% set rec = x.receive or [] %}{% if rec %} <span class="text-muted small">［{% for r in rec %}{{ r['from'] }}{% if r['from'] and r.what %}：{% endif %}{{ r.what }}{% if not loop.last %}、{% endif %}{% endfor %}］</span>{% endif %}{% set rest = (x.system or '').split('、')|reject('in', rec|map(attribute='from')|list)|select|join('、') %}{% if rest %} <span class="text-muted small">［{{ rest }}］</span>{% endif %}{% if x.output %} <span class="small">→ {{ x.output }}</span>{% endif %}{% if x.to %} <span class="small text-muted">（{{ x.to }} へ{% if x.how %}・{{ x.how }}{% endif %}）</span>{% endif %}</li>{% endfor %}</ol></td></tr>{% endif %}
-        <tr><th class="w-25">業務領域</th><td>{{ mark('domain') }}{{ task.domain.name if task.domain else '未選択' }}{% if task.domain_guess %} <span class="badge badge-flag">AI推定: {{ task.domain_guess }}</span>{% endif %}</td></tr>
-        <tr><th>目的</th><td>{{ mark('purpose') }}{{ task.purpose }}{% if task.purpose_unknown %} <span class="badge text-bg-danger">目的不明</span>{% endif %}</td></tr>
+        <tr><th class="w-25">目的</th><td>{{ mark('purpose') }}{{ task.purpose }}{% if task.purpose_unknown %} <span class="badge text-bg-danger">目的不明</span>{% endif %}</td></tr>
         <tr><th>アウトプット</th><td>{{ mark('output') }}{{ task.output }}</td></tr>
         <tr><th>利用者</th><td>{{ mark('output_users') or mark('output_users_note') }}{{ task.output_users_list|join('・') }}{% if task.output_users_note %}<div class="small text-muted">{{ task.output_users_note }}</div>{% endif %}</td></tr>
         <tr><th>入力情報</th><td>{{ mark('inputs') or mark('inputs_note') }}{{ task.inputs_list|join('・') }}{% if task.inputs_note %}<div class="small text-muted">{{ task.inputs_note }}</div>{% endif %}</td></tr>
@@ -10261,18 +9825,6 @@ TEMPLATES = {
       {% macro need(label) %}{% if label in task.unknown_required %} <span class="badge text-bg-warning">不明</span>{% elif label in missing %} <span class="badge text-bg-warning">未入力</span>{% endif %}{% endmacro %}
       <label class="form-label small mb-1 mt-2" id="case-info"><strong>業務情報</strong></label>{{ C.tip("直すと推定の印が外れます。必須項目が空なら「未入力」が付きます。\n頻度・1回の時間・担当人数を変えると、保存したときに月間時間を計算し直します。") }}
       <div class="row g-2 mb-2">
-        <div class="col-8">
-          <label class="form-label small mb-0" for="f-domain_id">業務領域{{ need('業務領域') }}</label>
-          <select name="domain_id" id="f-domain_id" class="form-select form-select-sm">
-            <option value="">未選択</option>
-            {% for d in domains %}<option value="{{ d.id }}" {% if task.domain_id == d.id %}selected{% endif %}>{{ d.name }}</option>{% endfor %}
-          </select>
-        </div>
-        <div class="col-4">
-          <label class="form-label small mb-0">担当人数</label>
-          <input type="number" name="headcount" class="form-control form-control-sm" min="1" max="999" step="1" value="{{ task.headcount or 1 }}">
-        </div>
-        {% if task.ai_extra_dict.get('headcount_guess') %}<div class="col-12 small text-muted mt-0">AI の推定は {{ task.ai_extra_dict.headcount_guess }}人（参考）。{{ C.tip("同じ作業をしている人数が分かったら担当人数に入れてください（月間時間に掛けます）。") }}</div>{% endif %}
         <div class="col-12">
           <label class="form-label small mb-0" for="f-purpose">目的（なぜやるのか・誰が何に使うか）{{ need('目的') }}</label>
           <textarea name="purpose" id="f-purpose" class="form-control form-control-sm" rows="2" maxlength="500">{{ task.purpose or '' }}</textarea>
@@ -10291,7 +9843,7 @@ TEMPLATES = {
           {{ checks('inputs', 'in', C.INPUT_SOURCES, task.inputs_list) }}
           <input type="text" name="inputs_note" class="form-control form-control-sm mt-1" value="{{ task.inputs_note or '' }}" maxlength="500" placeholder="具体的なシステム名・ファイル名・帳票名（「、」区切り）" aria-label="入力元の補足">
         </div>
-        <div class="col-6">
+        <div class="col-12">
           <label class="form-label small mb-0" for="f-frequency">頻度{{ need('頻度') }}</label>
           <select name="frequency" id="f-frequency" class="form-select form-select-sm">
             {% if task.frequency not in C.FREQUENCIES %}<option value="">未選択</option>{% endif %}
@@ -10305,6 +9857,11 @@ TEMPLATES = {
             {% for v in C.DURATIONS %}<option value="{{ v }}" {% if task.duration == v %}selected{% endif %}>{{ v }}</option>{% endfor %}
           </select>
         </div>
+        <div class="col-6">
+          <label class="form-label small mb-0">担当人数</label>
+          <input type="number" name="headcount" class="form-control form-control-sm" min="1" max="999" step="1" value="{{ task.headcount or 1 }}">
+        </div>
+        {% if task.ai_extra_dict.get('headcount_guess') %}<div class="col-12 small text-muted mt-0">AI の推定は {{ task.ai_extra_dict.headcount_guess }}人（参考）。{{ C.tip("同じ作業をしている人数が分かったら担当人数に入れてください（月間時間に掛けます）。") }}</div>{% endif %}
         <div class="col-6">
           <label class="form-label small mb-0" for="f-prev_task">前の業務</label>
           <input type="text" name="prev_task" id="f-prev_task" class="form-control form-control-sm" value="{{ task.prev_task or '' }}" maxlength="500">
@@ -10390,12 +9947,6 @@ TEMPLATES = {
         <div class="mb-2">
           <input type="text" name="verified_by" class="form-control form-control-sm" placeholder="確認者名（推進メンバー）">
         </div>
-        {% if task.domain_guess %}
-        <div class="form-check mb-2">
-          <input class="form-check-input" type="checkbox" name="adopt_ai_domain" id="adopt" value="1">
-          <label class="form-check-label small" for="adopt">業務領域をAI推定（{{ task.domain_guess }}）に{{ '変更する' if task.domain else 'する' }}</label>
-        </div>
-        {% endif %}
         <button class="btn btn-success btn-sm w-100">内容を確認した</button>
       {% endif %}
     </div></form>
@@ -10439,7 +9990,6 @@ TEMPLATES = {
     {% call pick('ステータス', 'status') %}{% for s in C.STATUSES %}{{ opt('status', s, s) }}{% endfor %}{% endcall %}
     {% call pick('進捗の段階', 'stage') %}{% for key, name, desc, steps in C.STAGES %}{{ opt('stage', key, loop.index ~ '. ' ~ ('作成／伴走' if key == 'build' else name)) }}{% endfor %}{% endcall %}
     {% call pick('Gr・役割', 'workplace_id') %}{% for w in workplaces %}{{ opt('workplace_id', w.id, w.name) }}{% endfor %}{% endcall %}
-    {% call pick('業務領域', 'domain_id') %}{% for d in domains %}{{ opt('domain_id', d.id, d.name) }}{% endfor %}{% endcall %}
     {% call pick('改善の希望', 'wish') %}{% for w in C.WISHES %}{{ opt('wish', w, w) }}{% endfor %}{% endcall %}
     {% call pick('絞り込み', 'filter') %}{% for value, text in (('candidates', '案件候補（受付で、なくしたい・減らしたい・困りごとあり）'), ('elimination', '廃止・統合候補（完了を除く）'), ('self', '自主改善希望'), ('unverified', '担当者未確認')) %}{{ opt('filter', value, text) }}{% endfor %}{% endcall %}
     <div class="col-6 col-md-4 col-xl">
@@ -10461,14 +10011,13 @@ TEMPLATES = {
 <div class="table-responsive">
 <table class="table table-sm table-hover align-middle bg-white">
   <thead><tr>
-    <th>業務名</th><th>Gr・役割／登録者</th><th>領域</th><th class="text-end">月間</th><th>改善の希望</th><th>自分で</th><th>ステータス</th><th>進捗（活動状況）</th><th>手順</th><th>確認</th><th>AI</th>
+    <th>業務名</th><th>Gr・役割／登録者</th><th class="text-end">月間</th><th>改善の希望</th><th>自分で</th><th>ステータス</th><th>進捗（活動状況）</th><th>手順</th><th>確認</th><th>AI</th>
   </tr></thead>
   <tbody>
   {% for t in tasks %}
   <tr>
     <td><a href="{{ url_for('cases.detail', task_id=t.id) }}">{{ t.name }}</a>{% if t.shift and t.shift != '普通勤務' %} <span class="badge text-bg-dark">{{ t.shift }}</span>{% endif %}{% if t.is_demo %} <span class="badge bg-warning-subtle text-warning-emphasis">デモ</span>{% endif %}<div class="small text-muted">{{ t.output }}</div></td>
     <td class="small">{{ t.workplace.name if t.workplace else '' }}<br>{{ t.respondent.name if t.respondent else '' }}</td>
-    <td class="small">{{ t.domain.name if t.domain else '' }}</td>
     <td class="text-end">{{ t.monthly_minutes|hours }} h</td>
     <td class="small">{{ t.wish or '' }}</td>
     <td class="small">{% if t.self_improve in C.SELF_IMPROVE_POSITIVE %}<span class="badge text-bg-success">希望</span>{% else %}{{ t.self_improve or C.SELF_IMPROVE_UNCHECKED }}{% endif %}</td>
@@ -10480,7 +10029,7 @@ TEMPLATES = {
       {% for f in t.ai_flags_list[:2] %}<span class="badge badge-flag">{{ f }}</span>{% endfor %}</td>
   </tr>
   {% else %}
-  <tr><td colspan="11" class="text-muted">該当する案件はありません</td></tr>
+  <tr><td colspan="10" class="text-muted">該当する案件はありません</td></tr>
   {% endfor %}
   </tbody>
 </table>
@@ -10565,10 +10114,9 @@ TEMPLATES = {
 
 <h2 class="section-title">柱② AI活用（業務の見える化）{{ C.tip("登録した業務の情報がそろい、業務の全体像が見えてきているか") }}</h2>
 <div class="row g-3 mb-2">
-  {% call card('bi-check2-circle', 'tile-purple', '業務情報の充足率', C.fmt_num(k.sufficient_rate), '%', '必要な項目がそろい、推進メンバーの確認が済んだ業務の割合') %}必要な項目がそろった業務 {{ C.fmt_num(k.filled_rate) }}%{% endcall %}
-  {% call card('bi-patch-check', 'tile-teal', '確認済みの業務', C.fmt_num(k.verified_rate), '%', '担当者確認が済んだ業務の割合') %}登録された業務 {{ k.task_count }} 件のうち{% endcall %}
-  {% call card('bi-exclamation-triangle', 'tile-red', '分析不足の領域', k.insufficient_domains|length, '領域', '業務の件数や情報が足りず、全体像をつかめていない業務領域') %}業務領域 {{ k.domain_rows|length }} 領域のうち{% endcall %}
-  {% call card('bi-cpu', 'tile-blue', 'AIで分析した業務', pr.ai_analyzed, '件', '登録時や再分析で、AI が分類・改善案を出した業務') %}案件候補 {{ k.candidate_count }} 件{% endcall %}
+  {% call card('bi-check2-circle', 'tile-purple', '業務情報の充足率', C.fmt_num(k.sufficient_rate), '%', '必要な項目がそろい、推進メンバーの確認が済んだ業務の割合', 'col-6 col-lg-4') %}必要な項目がそろった業務 {{ C.fmt_num(k.filled_rate) }}%{% endcall %}
+  {% call card('bi-patch-check', 'tile-teal', '確認済みの業務', C.fmt_num(k.verified_rate), '%', '担当者確認が済んだ業務の割合', 'col-6 col-lg-4') %}登録された業務 {{ k.task_count }} 件のうち{% endcall %}
+  {% call card('bi-cpu', 'tile-blue', 'AIで分析した業務', pr.ai_analyzed, '件', '登録時や再分析で、AI が分類・改善案を出した業務', 'col-6 col-lg-4') %}案件候補 {{ k.candidate_count }} 件{% endcall %}
 </div>
 
 <h2 class="section-title">柱③ 人材育成{{ C.tip("自ら改善できる人を増やす活動の進み具合") }}</h2>
@@ -12023,7 +11571,7 @@ document.addEventListener("DOMContentLoaded", function () {
 
 (function () {
   if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-  var targets = document.querySelectorAll(".stat-value, .kpi-value");
+  var targets = document.querySelectorAll(".stat-value");
   var ease = function (t) { return 1 - Math.pow(1 - t, 3); };
   targets.forEach(function (el, i) {
     var node = el.firstChild;
@@ -12208,7 +11756,6 @@ document.addEventListener("DOMContentLoaded", function () {
   var cfg = {
     kind: app.dataset.kind,
     workplace: app.dataset.workplace,
-    domain: app.dataset.domain,
     api: app.dataset.api
   };
   var els = {
@@ -13076,7 +12623,6 @@ document.addEventListener("DOMContentLoaded", function () {
   function apiUrl() {
     var q = new URLSearchParams({ kind: cfg.kind });
     if (cfg.workplace) q.set("workplace_id", cfg.workplace);
-    if (cfg.domain) q.set("domain_id", cfg.domain);
     return cfg.api + "?" + q.toString();
   }
   async function getJson(url) {
@@ -13124,13 +12670,13 @@ document.addEventListener("DOMContentLoaded", function () {
     if (!meta.saved_at) setStatus("自動生成（未保存）。配置や名前を直して保存すると、再生成しても修正が残ります");
     if (newIds.length) setMode("新しく登録された業務など " + newIds.length + " 件を右端に追加しました。配置を整えて保存してください");
     else setMode("");
-    if (meta.truncated) setMode("業務が " + meta.task_count + " 件を超えるため一部のみ表示しています。Gr・役割や領域で絞り込んでください");
+    if (meta.truncated) setMode("業務が " + meta.task_count + " 件を超えるため一部のみ表示しています。Gr・役割で絞り込んでください");
   }
 
   async function save() {
     setStatus("保存中…");
     var payload = {
-      kind: cfg.kind, workplace_id: cfg.workplace || null, domain_id: cfg.domain || null,
+      kind: cfg.kind, workplace_id: cfg.workplace || null,
       data: { nodes: G.nodes, edges: G.edges, suppressed_nodes: G.suppressed_nodes, suppressed_edges: G.suppressed_edges, view: view }
     };
     try {
@@ -13209,7 +12755,7 @@ document.addEventListener("DOMContentLoaded", function () {
     var ids = Array.prototype.map.call(wbList.querySelectorAll("input:checked"), function (cb) { return cb.value; });
     if (!ids.length) { setMode("反映する変更を選んでください"); return; }
     try {
-      var data = await postJson(wbApi, { kind: cfg.kind, workplace_id: cfg.workplace || null, domain_id: cfg.domain || null, ids: ids });
+      var data = await postJson(wbApi, { kind: cfg.kind, workplace_id: cfg.workplace || null, ids: ids });
       wbPop.classList.remove("fe-show");
       var done = "✅ 業務データに " + data.applied + " 件反映しました";
       if (data.ai_stale) done += "（AI 分析の案件 " + data.ai_stale + " 件は、案件詳細の「再分析」で新しくなります）";
@@ -13767,14 +13313,10 @@ hr { border-color: var(--ui-line); opacity: 1; }
 .tile-teal { background: linear-gradient(135deg, #32ade6, #64d2ff); }
 .tile-pink { background: linear-gradient(135deg, #ff2d55, #ff6482); }
 .tile-purple { background: linear-gradient(135deg, #af52de, #c77dff); }
-.tile-red { background: linear-gradient(135deg, #ff3b30, #ff6961); }
 .stat-label { font-size: 0.9rem; font-weight: 600; color: var(--ui-text); line-height: 1.25; }
 .stat-value { font-size: 2.4rem; font-weight: 700; letter-spacing: -0.04em; line-height: 1; color: var(--ui-text); font-variant-numeric: tabular-nums; }
 .stat-unit { font-size: 0.95rem; font-weight: 600; color: var(--ui-text-2); margin-left: 0.3rem; letter-spacing: 0; }
 .stat-sub { font-size: 0.8rem; color: var(--ui-text-2); margin-top: 0.6rem; line-height: 1.45; }
-.kpi-card .kpi-value { font-size: 2.1rem; font-weight: 700; line-height: 1.1; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; color: var(--ui-text); }
-.kpi-card .kpi-label, .kpi-label { font-size: 0.78rem; font-weight: 600; color: var(--ui-text-2); }
-.kpi-card .kpi-sub { color: var(--ui-text-3); font-size: 0.78rem; }
 @media (max-width: 575.98px) {
   .stat .card-body { padding: 1rem 1.05rem 0.95rem; }
   .stat-head { gap: 0.5rem; margin-bottom: 0.6rem; }
@@ -13838,11 +13380,6 @@ hr { border-color: var(--ui-line); opacity: 1; }
 .alert-success { background: var(--ui-green-soft); color: var(--ui-green-text); }
 .alert-danger { background: var(--ui-red-soft); color: var(--ui-red-text); }
 .alert-secondary { background: #ececf0; color: #4b4b50; }
-td.heat-0, td.heat-1, td.heat-2, td.heat-3 { background: transparent; }
-.heat-0 { background: var(--ui-fill); color: var(--ui-text-2); }
-.heat-1 { background: var(--ui-red-soft); color: var(--ui-red-text); }
-.heat-2 { background: var(--ui-yellow-soft); color: var(--ui-yellow-text); }
-.heat-3 { background: var(--ui-green-soft); color: var(--ui-green-text); }
 .btn-close:focus { box-shadow: none; }
 
 /* 進捗掲示板（見出しの強弱） */
