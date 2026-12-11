@@ -80,10 +80,6 @@ SHIFT_TEAMS = ["1班", "2班", "3班"]
 SHIFT_OPTIONS = ["昼勤", "夜勤", "昼勤・夜勤の両方"]
 FREQUENCY_HINTS = {"毎日": "毎日（出勤のたび）", "不定期": "不定期（月1回として計算）"}
 
-# ---- 使える技術・学びたい技術（「一緒にやってみたい」にチェックした人に出すチップ） ----
-SKILLS = ["Excel関数", "ピボットテーブル", "Excel VBA", "Access", "Power Query", "Power BI", "Python", "RPA", "生成AI", "特になし"]
-SKILL_NONE = "特になし"
-
 # ---- 月間時間の算出（設計書 10. 集計・活用の流れ） ----
 FREQ_COEF = {
     "毎日": 20.0,
@@ -273,14 +269,8 @@ class Respondent(db.Model):
     work_pattern = db.Column(db.String(20), default="")
     shift_team = db.Column(db.String(10), default="")
 
-    c2_skills = db.Column(db.Text, default="")
-    c3_learn = db.Column(db.Text, default="")
-
     workplace = db.relationship("Workplace", back_populates="respondents")
     tasks = db.relationship("Task", back_populates="respondent", cascade="all, delete-orphan")
-
-    skills = _list_field("c2_skills")
-    learn = _list_field("c3_learn")
 
 _SHOW_NAMES = contextvars.ContextVar("show_names", default=False)
 NAME_FIELDS = ("prev_task", "next_task", "actors", "info_from", "output_users_note", "inputs_note")
@@ -1162,14 +1152,6 @@ def person_stance(emp_id):
     return latest_stance(rows)
 
 # ----- DX人財情報 -----
-def skills_summary(people=None):
-    have = Counter()
-    learn = Counter()
-    for p in dx_people() if people is None else people:
-        have.update(p["skills"])
-        learn.update(p["learn"])
-    return have, learn
-
 def _positive(last_check, stance, stance_row):
     if last_check is not None and (stance_row is None or last_check >= (stance_row.created_at or datetime.min)):
         return True
@@ -1206,7 +1188,6 @@ def dx_people(include_excluded=False):
         newest_ask = asked_at is not None and (last_check is None or asked_at > last_check)
         later_ask = newest_ask and last_check is not None
         review = newest_ask and any(asked_at > (t.created_at or datetime.min) for t in accompanied)
-        raw_skills, raw_learn = (r.skills, r.learn) if r is not None else ([], [])
         want_row = next((m for m in monthly if m.answer("wants") == "ある" and task_names(m.answer("wants_tasks"))), None)
         p.update(
             name=(r.name if r is not None else "") or (latest.name if latest else "") or p["name"] or names.get(p["key"][1], ""),
@@ -1216,8 +1197,6 @@ def dx_people(include_excluded=False):
             wish=C.SELF_IMPROVE_YES if checked else (C.SELF_IMPROVE_UNCHECKED if tasks else ""),
             wish_note=C.SELF_IMPROVE_LATER_ASK if later_ask or review else "",
             wish_hint=C.ASSIGNMENT_REVIEW if review else "",
-            skills=[s for s in raw_skills if s != C.SKILL_NONE], learn=[s for s in raw_learn if s != C.SKILL_NONE],
-            skills_none=C.SKILL_NONE in raw_skills, learn_none=C.SKILL_NONE in raw_learn,
             task_count=len(tasks), checked_count=len(checked), accompanied_count=len(accompanied), minutes=sum(t.monthly_minutes or 0 for t in tasks),
             target_tasks=[{"task": t, "label": C.BUILD_STAGE_SELF if t in accompanied else "希望"} for t in tasks if t in checked or t.assignment == "自主改善"],
             stance_latest=stance, stance_period=stance_row.period if stance_row else "", stance_label=period_label(stance_row.period) if stance_row else "",
@@ -1263,12 +1242,6 @@ def suggest_actions(limit=10):
     for group in duplicate_output_groups()[:2]:
         add("ECRS 結合", f"同じアウトプット「{group['output']}」を {len(group['tasks'])} 人が作成しています",
             f"合計 月間 {fmt_num(group['minutes'] / 60, 1)} 時間。1つにまとめる、または上流で自動生成する統合候補です。", "bizmap.index", _anchor="tab-dup")
-
-    _, learn = skills_summary()
-    if learn:
-        skill, n = learn.most_common(1)[0]
-        add("人材育成", f"教育テーマ候補: {skill}（学びたい人 {n} 人）",
-            "自主改善希望者の業務を題材にした実践型の勉強会を計画してください。", "admin.employees", learn=skill)
 
     quiet = [w["workplace"].name for w in workplace_stats() if not w["ever_answered"]]
     if quiet:
@@ -5474,7 +5447,7 @@ ACTION_SYSTEM_PROMPT = """あなたは製造部の「PC定型業務ゼロ化プ�
 観点:
 1. 同じ情報の重複入力や同じアウトプットの重複作成 → 共通化・統合（ECRSの結合）
 2. 目的不明・利用者不明の業務 → 廃止候補の確認（ECRSの排除）
-3. 自主改善希望者とスキルの状況 → 教育テーマの提案
+3. 自主改善を希望する人の状況 → 伴走・育成の進め方の提案
 
 出力は次の形式のJSON配列のみ（最大6件、重要な順）:
 [{"kind": "ECRS 排除|ECRS 結合|案件|人材育成|回答促進", "title": "<30字以内>", "detail": "<80字以内。根拠の数字を含める>"}]
@@ -5552,14 +5525,14 @@ def _core_in_order(qs):
 
 # ----- デモデータ -----
 DEMO_RESPONDENTS = [
-    ("田中 一郎", "製造1課", ["Excel関数"], ["Excel VBA", "RPA"]),
-    ("佐藤 花子", "製造1課", ["Excel関数", "ピボットテーブル", "Excel VBA"], ["Python", "Power BI"]),
-    ("鈴木 健", "製造2課", ["Excel関数"], ["Excel VBA"]),
-    ("高橋 美咲", "組立課", ["Excel関数"], ["Power Query", "RPA"]),
-    ("伊藤 大輔", "検査・品質保証課", ["Excel関数", "ピボットテーブル", "Access"], ["Python", "生成AI"]),
-    ("渡辺 由美", "生産管理課", ["Excel関数", "ピボットテーブル"], []),
-    ("山本 剛", "設備保全課", ["特になし"], ["Excel関数", "Excel VBA"]),
-    ("中村 翔太", "製造2課", ["Excel関数", "ピボットテーブル"], ["Power BI"]),
+    ("田中 一郎", "製造1課"),
+    ("佐藤 花子", "製造1課"),
+    ("鈴木 健", "製造2課"),
+    ("高橋 美咲", "組立課"),
+    ("伊藤 大輔", "検査・品質保証課"),
+    ("渡辺 由美", "生産管理課"),
+    ("山本 剛", "設備保全課"),
+    ("中村 翔太", "製造2課"),
 ]
 
 def _ds(action, system="", output="", who="", recv=(), to="", how="", use=""):
@@ -5865,7 +5838,7 @@ def seed_demo():
     base = datetime.now() - timedelta(days=20)
 
     resp_by_name = {}
-    for i, (name, wp, skills, learn) in enumerate(DEMO_RESPONDENTS):
+    for i, (name, wp) in enumerate(DEMO_RESPONDENTS):
         workplace = _demo_master(wp_by_name, Workplace, wp, 100 + i, created["workplaces"])
         emp_id = f"DEMO-{i + 1:03d}"
         r = _respondent_for(emp_id)
@@ -5873,7 +5846,6 @@ def seed_demo():
             r = Respondent(
                 emp_id=emp_id,
                 name=name, workplace=workplace, is_demo=True, work_pattern=_demo_shift(i)[0], shift_team=_demo_shift(i)[1],
-                c2_skills=C.join_list(skills), c3_learn=C.join_list(learn),
                 created_at=base + timedelta(days=i),
             )
             db.session.add(r)
@@ -6160,7 +6132,6 @@ def index():
         return redirect(url_for("board.index"))
     k = kpis()
     progress = dashboard_progress()
-    wish_counts, have, learn = people_summary(dx_people())
     charts = {"timeline": progress["timeline"], "stages": progress["stages"], "decisions": progress["decisions"]}
     return render_template(
         "index.html",
@@ -6169,10 +6140,7 @@ def index():
         charts_json=_script_json(charts),
         suggestions=_resolve_urls(suggest_actions()),
         ai_suggestions=_json_column(Setting.get("ai_suggestions"), []),
-        wish_counts=wish_counts,
-        have=have.most_common(6),
-        learn=learn.most_common(6),
-        learn_kinds=len(learn),
+        wish_counts=people_summary(dx_people()),
     )
 
 @bp_main.post("/ai/suggest")
@@ -6181,7 +6149,6 @@ def ai_suggest():
         flash(AI_OFF_MSG, "warning")
         return redirect(url_for("main.index"))
     k = kpis()
-    have, learn = skills_summary()
     tasks = Task.query.all()
     context = {
         "登録業務件数": k["task_count"],
@@ -6203,8 +6170,6 @@ def ai_suggest():
             {"業務": t.name, "月間時間（時間）": round_half_up((t.monthly_minutes or 0) / 60, 1), "改善希望": t.wish}
             for t in sorted([t for t in tasks if t.is_candidate], key=lambda x: -(x.monthly_minutes or 0))[:8]
         ],
-        "保有スキル": dict(have.most_common()),
-        "学びたい技術": dict(learn.most_common()),
     }
     result = suggest_actions_ai(context)
     if result is None:
@@ -6232,31 +6197,6 @@ def _int_or(value, default):
     except (TypeError, ValueError):
         return default
 
-SKILL_OPTIONS_KEY = "skill_options"
-
-def skill_options():
-    data = _json_column(Setting.get(SKILL_OPTIONS_KEY, ""), None)
-    items = [str(v).strip() for v in data] if isinstance(data, list) else list(C.SKILLS)
-    seen, out = set(), []
-    for v in items:
-        key = normalize_text(v)
-        if v and v != C.SKILL_NONE and key not in seen:
-            seen.add(key)
-            out.append(v)
-    return out + [C.SKILL_NONE]
-
-def skill_usage():
-    have, learn = Counter(), Counter()
-    for r in Respondent.query.all():
-        have.update(set(r.skills))
-        learn.update(set(r.learn))
-    return have, learn
-
-def _skill_list(values):
-    options = skill_options()
-    picked = list(dict.fromkeys(v for v in values or [] if v in options))
-    return [v for v in picked if v != C.SKILL_NONE] if len(picked) > 1 else picked
-
 def _check_emp_id(raw, missing):
     info = lookup(raw)
     emp_id = info["emp_id"] if info else norm_emp_id(raw)
@@ -6278,8 +6218,6 @@ def _respondent_json(r):
         "emp_id": r.emp_id or "",
         "workplace_id": r.workplace_id,
         "work_pattern": r.work_pattern or "",
-        "c2_skills": r.skills,
-        "c3_learn": r.learn,
     }
 
 def _task_json(t):
@@ -6374,8 +6312,6 @@ def _options():
         "shift_options": C.SHIFT_OPTIONS,
         "frequency_hints": C.FREQUENCY_HINTS,
         "self_improve_yes": C.SELF_IMPROVE_YES,
-        "skills": skill_options(),
-        "skill_none": C.SKILL_NONE,
     }
 
 def _entry_args():
@@ -6764,8 +6700,6 @@ def api_task_create():
         steps_json=json.dumps(state["steps"], ensure_ascii=False), intake_json=json.dumps(messages, ensure_ascii=False),
     )
     if data.get("self_improve"):
-        r.c2_skills = C.join_list(_skill_list(data.get("skills")))
-        r.c3_learn = C.join_list(_skill_list(data.get("learn")))
         task.assignment = "自主改善"
     db.session.add(task)
     db.session.flush()
@@ -7268,13 +7202,12 @@ def api_writeback_apply():
     db.session.commit()
     return jsonify({"ok": True, "applied": applied, "selected": len(selected), "ai_stale": ai_stale})
 
-# ===== ダッシュボード: 意欲・技術の集計 =====
+# ===== ダッシュボード: 意欲の集計 =====
 def people_summary(everyone):
-    have, learn = skills_summary(everyone)
     latest_stances = Counter(p["stance_latest"] for p in everyone if p["stance_latest"] and not p["stance_old"])
     wish_counts = [("登録: " + opt, len([p for p in everyone if p["wish"] == opt])) for opt in C.DX_WISH_OPTIONS]
     wish_counts += [("月次の進め方: " + opt, latest_stances.get(opt, 0)) for opt in C.STANCE_OPTIONS]
-    return wish_counts, have, learn
+    return wish_counts
 
 # ===== 画面: 管理 =====
 bp_admin = Blueprint("admin", __name__, url_prefix="/admin")
@@ -7292,48 +7225,7 @@ def index():
         task_count=Task.query.count(),
         auth_status=auth_status_text(),
         ldap_status=ldap_status_text(),
-        skill_rows=_skill_rows(),
     )
-
-def _skill_rows():
-    have, learn = skill_usage()
-    return [{"name": s, "have": have.get(s, 0), "learn": learn.get(s, 0)} for s in skill_options() if s != C.SKILL_NONE]
-
-@bp_admin.post("/skills")
-def save_skills():
-    names, origs = request.form.getlist("name"), request.form.getlist("orig")
-    out, renames, seen, dups = [], {}, set(), []
-    for name, orig in zip(names, origs + [""] * (len(names) - len(origs))):
-        name, orig = name.strip()[:30], orig.strip()
-        if not name or name == C.SKILL_NONE:
-            continue
-        key = normalize_text(name)
-        if key in seen:
-            dups.append(name)
-            continue
-        seen.add(key)
-        out.append(name)
-        if orig and orig != name:
-            renames[orig] = name
-    if not out:
-        flash("技術を1つ以上入れてください（「特になし」だけにはできません）。", "danger")
-        return redirect(url_for("admin.index") + "#skills")
-    Setting.set(SKILL_OPTIONS_KEY, json.dumps(out, ensure_ascii=False))
-    moved = 0
-    if renames:
-        for r in Respondent.query.all():
-            for attr in ("c2_skills", "c3_learn"):
-                values = C.split_list(getattr(r, attr))
-                new = list(dict.fromkeys(renames.get(v, v) for v in values))
-                if new != values:
-                    setattr(r, attr, C.join_list(new))
-                    moved += 1
-    db.session.commit()
-    message = "技術の選択肢を保存しました。" + (f"名前を変えた技術は、選んでいた人の記録も新しい名前にしました（{moved} 件）。" if renames else "")
-    if dups:
-        message += "同じ名前が重なっていたもの（" + "・".join(dict.fromkeys(dups)) + "）は1つにまとめました。"
-    flash(message, "warning" if dups else "success")
-    return redirect(url_for("admin.index") + "#skills")
 
 @bp_admin.post("/settings")
 def save_settings():
@@ -7447,8 +7339,6 @@ MEMBER_COLUMNS = [
     ("wp", "Gr・役割", ""),
     ("pat", "勤務形態", ""),
     ("team", "班", ""),
-    ("skills", "使える技術", ""),
-    ("learn", "学びたい技術", ""),
     ("tasks", "自動化したい業務（件）", ""),
     ("task_names", "自動化したい業務名", "登録した業務すべて（登録した順）。名前を押すと案件詳細を開きます。"),
     ("checked", "一緒にやってみたい（件）", f"「自動化したい業務を登録」で「{SELF_IMPROVE_YES}」にチェックした業務の数"),
@@ -7490,15 +7380,12 @@ def employees():
         "wp": same([n for n in names if n in used] + sorted(used - set(names))) + [("-", "（未設定）")],
         "pat": same(C.WORK_PATTERNS) + [("-", "（未設定）")],
         "team": same(C.SHIFT_TEAMS) + [("-", "（なし）")],
-        "skills": same(sorted({x for p in dx_all for x in p["skills"]})) + [("-", "（なし）")],
-        "learn": same(sorted({x for p in dx_all for x in p["learn"]})) + [("-", "（なし）")],
         "tasks": count("件"), "checked": count("件"), "accompanied": count("件"), "answers": count("回"), "self_count": count("回"),
         "stance": same(stance_options) + [("-", "（回答なし）")],
         "stance_month": months("stance_period") + [("-", "（回答なし）")],
         "wants_month": months("monthly_wants_period") + [("-", "（なし）")],
     }
-    learn_arg = (request.args.get("learn") or "").strip()
-    filter_selected = {"wp": [wp.name] if wp is not None else [], "learn": [learn_arg] if learn_arg else []}
+    filter_selected = {"wp": [wp.name] if wp is not None else []}
     return render_template(
         "admin/employees.html",
         rows=rows,
@@ -8127,14 +8014,13 @@ def _target_names(p, label):
 def export_respondents():
     header = ["ユーザーID", "氏名", "Gr・役割", "勤務形態", "班", "自分で改善したい", "意欲（自動化したい業務を登録）", C.SELF_IMPROVE_LATER_ASK, C.ASSIGNMENT_REVIEW,
               "月次の進め方（空でない直近の答え）", "その月度", f"その月度が{C.STANCE_MONTHS}か月より前", "月次で自分で・一緒にと答えた回数",
-              "使える技術", "学びたい技術", "登録業務数", "月間時間(分)", "一緒にやってみたい業務数", f"{C.BUILD_STAGE_SELF}の業務", "希望の業務"]
+              "登録業務数", "月間時間(分)", "一緒にやってみたい業務数", f"{C.BUILD_STAGE_SELF}の業務", "希望の業務"]
     mark = lambda v: "○" if v else ""
     rows = []
     for p in dx_people():
         rows.append([
             p["emp_id"], p["name"], p["workplace"].name if p["workplace"] else "", p["work_pattern"], p["shift_team"], mark(p["positive"]), p["wish"],
             mark(p["wish_note"]), mark(p["wish_hint"]), p["stance_latest"], p["stance_label"], mark(p["stance_old"]), p["self_positive_count"] if p["monthly"] else "",
-            "・".join(p["skills"]) or (C.SKILL_NONE if p["skills_none"] else ""), "・".join(p["learn"]) or (C.SKILL_NONE if p["learn_none"] else ""),
             p["task_count"], p["minutes"], p["checked_count"], _target_names(p, C.BUILD_STAGE_SELF), _target_names(p, "希望"),
         ])
     return header, rows
@@ -8185,7 +8071,7 @@ EXPORTS = OrderedDict([
     ("steps", ("業務の手順", "1手順1行。だれ・受け取り（どこから・何を・どのように）・システム・できるもの・渡す相手・使いみち", export_steps)),
     ("stage_logs", ("段階の記録", "案件の段階を変えた履歴（1回1行）", export_stage_logs)),
     ("members", ("人財一覧", "1人1行（対象外の人も含む）。Gr・役割・勤務形態・対象外と、月ごとの回答（回答／未回答／対象外／対象前）", export_members)),
-    ("respondents", ("回答者の意欲・技術", "回答した人（対象外を除く）ごとの意欲・月次の進め方・使える技術・学びたい技術・登録した業務", export_respondents)),
+    ("respondents", ("回答者の意欲", "回答した人（対象外を除く）ごとの意欲・月次の進め方・登録した業務", export_respondents)),
     ("monthly", ("月次アンケートの回答", "1回答1行。全月度・全設問とコメント", export_monthly)),
     ("questions", ("月次アンケートの設問", "月度ごとの設問（1設問1行）。回答画面と同じ番号・種類・選択肢（表現と集計に使う値）・必須・出す条件", export_questions)),
     ("workplaces", ("Gr・役割マスタ", "Gr・役割の一覧", export_workplaces)),
@@ -8323,8 +8209,6 @@ TEMPLATES = {
       <td class="small" data-sort="{{ r.workplace }}">{{ r.workplace or '－' }}</td>
       <td class="small" data-sort="{{ r.work_pattern }}">{{ r.work_pattern or '－' }}</td>
       <td class="small text-nowrap" data-sort="{{ r.shift_team }}">{{ r.shift_team or '－' }}</td>
-      <td class="small member-wide" data-sort="{{ d.skills|join('・') if d else '' }}" data-list="{{ d.skills|join('|') if d else '' }}">{{ (d.skills|join('・') or (C.SKILL_NONE if d.skills_none else '－')) if d else '－' }}</td>
-      <td class="small member-wide" data-sort="{{ d.learn|join('・') if d else '' }}" data-list="{{ d.learn|join('|') if d else '' }}">{{ (d.learn|join('・') or (C.SKILL_NONE if d.learn_none else '－')) if d else '－' }}</td>
       {% set tasks = d.tasks if d else [] %}
       <td class="small text-end text-nowrap" data-sort="{{ r.considered }}">{{ r.considered }} 件</td>
       <td class="small member-tasks" data-sort="{{ tasks|map(attribute='name')|join('・') }}">{% for t in tasks %}<div><a href="{{ url_for('cases.detail', task_id=t.id) }}">{{ t.name }}</a></div>{% else %}－{% endfor %}</td>
@@ -8366,7 +8250,7 @@ TEMPLATES = {
   KEYS.forEach(function (k, i) { COL[k] = i; });
   var FIXED = KEYS.length;
   var NUM = { excluded: true, tasks: true, checked: true, accompanied: true, answers: true, stance: true, self_count: true };
-  var KIND = { excluded: "flag", id: "text", name: "text", task_names: "text", wants: "text", skills: "list", learn: "list",
+  var KIND = { excluded: "flag", id: "text", name: "text", task_names: "text", wants: "text",
                tasks: "count", checked: "count", accompanied: "count", answers: "count", self_count: "count" };
   var ORDER = { yes: 0, no: 1, out: 2, before: 3 };
   var sortCol = "", sortDir = 1;
@@ -8408,7 +8292,6 @@ TEMPLATES = {
       applySort();
     });
   });
-  function hasToken(list, v) { return ("|" + (list || "") + "|").indexOf("|" + v + "|") >= 0; }
   function picked(f) {
     if (f.tagName === "INPUT") return f.value.trim() ? [f.value.trim()] : [];
     return Array.prototype.filter.call(f.querySelectorAll("input"), function (c) { return c.checked; }).map(function (c) { return c.value; });
@@ -8416,7 +8299,6 @@ TEMPLATES = {
   function matchOne(tr, td, kind, v) {
     if (kind === "flag") return tr.dataset.excluded === v;
     if (kind === "text") return (td.dataset.sort || "").toLowerCase().indexOf(v.toLowerCase()) >= 0;
-    if (kind === "list") return v === "-" ? !td.dataset.list : hasToken(td.dataset.list, v);
     if (kind === "count") return v === "0" ? Number(td.dataset.sort) === 0 : Number(td.dataset.sort) > 0;
     var val = "val" in td.dataset ? td.dataset.val : (td.dataset.sort || "");
     return v === "-" ? !val : val === v;
@@ -9030,49 +8912,8 @@ TEMPLATES = {
         <button class="btn btn-sm btn-primary text-nowrap">追加</button>
       </form>
     </div></div>
-
-    <form method="post" action="{{ url_for('admin.save_skills') }}" class="card mt-3" id="skills"><div class="card-body">
-      <h5 class="card-title">技術の選択肢（自動化したい業務を登録）{{ C.tip("「スキルを身につけながら、一緒にやってみたい」にチェックした人が選ぶ「使える技術」「学びたい技術」の選択肢です。上から順に出ます。名前を変えると、すでに選んでいた人の記録も新しい名前になります。消しても、すでに選んでいた人の記録は人財一覧に残ります（次に選び直すときは選べません）。「" ~ C.SKILL_NONE ~ "」はいつも最後に出ます（消せません）。\n並べ替え・削除は「保存」を押すと反映されます。") }}</h5>
-      <div id="skill-rows">
-      {% for s in skill_rows %}
-        <div class="row g-1 align-items-center mb-1 skill-row">
-          <div class="col"><input type="text" name="name" class="form-control form-control-sm" value="{{ s.name }}" maxlength="30" aria-label="技術名"><input type="hidden" name="orig" value="{{ s.name }}"></div>
-          <div class="col-auto small text-muted">使える {{ s.have }} 人・学びたい {{ s.learn }} 人</div>
-          <div class="col-auto d-flex gap-1">
-            <button type="button" class="btn btn-sm btn-outline-secondary skill-up" title="上へ" aria-label="{{ s.name }} を上へ"><i class="bi bi-arrow-up"></i></button>
-            <button type="button" class="btn btn-sm btn-outline-secondary skill-down" title="下へ" aria-label="{{ s.name }} を下へ"><i class="bi bi-arrow-down"></i></button>
-            <button type="button" class="btn btn-sm btn-outline-danger skill-del" data-name="{{ s.name }}" data-used="{{ s.have + s.learn }}">削除</button>
-          </div>
-        </div>
-      {% endfor %}
-      </div>
-      <div class="row g-1 align-items-center mt-2 mb-2">
-        <div class="col"><input type="text" name="name" class="form-control form-control-sm" placeholder="追加する技術（例: Copilot）" maxlength="30" aria-label="追加する技術"><input type="hidden" name="orig" value=""></div>
-      </div>
-      <button class="btn btn-primary btn-sm">保存</button>
-    </div></form>
   </div>
 </div>
-{% endblock %}
-{% block scripts %}
-<script>
-(function () {
-  var box = document.getElementById("skill-rows");
-  if (!box) return;
-  box.addEventListener("click", function (e) {
-    var b = e.target.closest("button");
-    if (!b) return;
-    var row = b.closest(".skill-row");
-    if (b.classList.contains("skill-up") && row.previousElementSibling) box.insertBefore(row, row.previousElementSibling);
-    if (b.classList.contains("skill-down") && row.nextElementSibling) box.insertBefore(row.nextElementSibling, row);
-    if (b.classList.contains("skill-del")) {
-      var used = Number(b.dataset.used || 0);
-      if (!confirm("「" + b.dataset.name + "」を選択肢から消しますか？" + (used ? "（すでに選んでいた " + used + " 件の記録は残ります）" : "") + "「保存」を押すと反映されます。")) return;
-      row.remove();
-    }
-  });
-})();
-</script>
 {% endblock %}
 ''',
     'auth/login.html': r'''{% extends "base.html" %}
@@ -10168,8 +10009,8 @@ TEMPLATES = {
     'index.html': r'''{% extends "base.html" %}
 {% block title %}ダッシュボード{% endblock %}
 {% from "stats/_macros.html" import num, pct, delta, card, chart_card with context %}
-{% macro bar_list(title, rows, label_width='9rem', bar_cls='', empty='データなし') -%}
-  <div class="col-lg-4">
+{% macro bar_list(title, rows, label_width='9rem', bar_cls='', empty='データなし', cols='col-lg-4') -%}
+  <div class="{{ cols }}">
     <div class="card h-100"><div class="card-body">
       <h5 class="card-title">{{ title }}</h5>
       {% set top = (rows|map(attribute=1)|max) if rows else 1 %}
@@ -10228,16 +10069,13 @@ TEMPLATES = {
 
 <h2 class="section-title">柱③ 人材育成{{ C.tip("自ら改善できる人を増やす活動の進み具合") }}</h2>
 <div class="row g-3 mb-2">
-  {% call card('bi-person-workspace', 'tile-indigo', '伴走中の案件', pr.accompanied, '件', '担当区分が「自主改善」で、改善チームが伴走している案件（完了を除く）') %}自主改善を希望した人と一緒に進めています{% endcall %}
-  {% call card('bi-award', 'tile-green', '自主改善で完了', pr.self_done, '件', '担当区分が「自主改善」で完了した案件') %}完了した改善のうち {{ pct(pr.independent_rate) }}（改善チームの直接開発によらない割合）{% endcall %}
-  {% call card('bi-hand-thumbs-up', 'tile-blue', '自分で・一緒に取り組みたい率', num(sl.self_rate) if sl else '－', '%', '月次アンケートで「自分で取り組みたい」か「学びながら改善チームと一緒に取り組みたい」と答えた人の割合（いちばん新しい月度）') %}{% if sl %}{{ sl.label }}{% if sp %} {{ delta(sl.self_rate, sp.self_rate, 'pt') }}<span class="text-muted"> 前の月度と比べて</span>{% endif %}{% else %}月次アンケートの回答はまだありません{% endif %}{% endcall %}
-  {% call card('bi-mortarboard', 'tile-orange', '学びたい技術', learn_kinds, '種類', '「自動化したい業務を登録」で、学びたい技術として挙げられたもの') %}{% for skill, n in learn[:3] %}{{ skill }} {{ n }} 人{% if not loop.last %}・{% endif %}{% else %}まだありません{% endfor %}{% endcall %}
+  {% call card('bi-person-workspace', 'tile-indigo', '伴走中の案件', pr.accompanied, '件', '担当区分が「自主改善」で、改善チームが伴走している案件（完了を除く）', 'col-6 col-lg-4') %}自主改善を希望した人と一緒に進めています{% endcall %}
+  {% call card('bi-award', 'tile-green', '自主改善で完了', pr.self_done, '件', '担当区分が「自主改善」で完了した案件', 'col-6 col-lg-4') %}完了した改善のうち {{ pct(pr.independent_rate) }}（改善チームの直接開発によらない割合）{% endcall %}
+  {% call card('bi-hand-thumbs-up', 'tile-blue', '自分で・一緒に取り組みたい率', num(sl.self_rate) if sl else '－', '%', '月次アンケートで「自分で取り組みたい」か「学びながら改善チームと一緒に取り組みたい」と答えた人の割合（いちばん新しい月度）', 'col-6 col-lg-4') %}{% if sl %}{{ sl.label }}{% if sp %} {{ delta(sl.self_rate, sp.self_rate, 'pt') }}<span class="text-muted"> 前の月度と比べて</span>{% endif %}{% else %}月次アンケートの回答はまだありません{% endif %}{% endcall %}
 </div>
-<h5 class="sub-title mt-3 mb-2"><span>意欲と技術{{ C.tip("回答した人（対象外を除く）で数えます。月次アンケートの改善の進め方は、直近" ~ C.STANCE_MONTHS ~ "か月の答えで数えます。") }}</span></h5>
+<h5 class="sub-title mt-3 mb-2"><span>意欲{{ C.tip("回答した人（対象外を除く）で数えます。月次アンケートの改善の進め方は、直近" ~ C.STANCE_MONTHS ~ "か月の答えで数えます。") }}</span></h5>
 <div class="row g-3 mb-4">
-  {{ bar_list('意欲（「自動化したい業務を登録」と直近の月次）', wish_counts, '15rem', empty='') }}
-  {{ bar_list('現在使える技術', have) }}
-  {{ bar_list('学びたい技術', learn, bar_cls='bg-success') }}
+  {{ bar_list('意欲（「自動化したい業務を登録」と直近の月次）', wish_counts, '15rem', empty='', cols='col-lg-8') }}
 </div>
 
 <h2 class="section-title">活動定着{{ C.tip("アンケートへの参加と、Gr・役割ごとの活動の広がり") }}</h2>
@@ -11518,10 +11356,6 @@ TEMPLATES = {
           <input class="form-check-input" type="checkbox" id="rq-self">
           <label class="form-check-label" for="rq-self" id="rq-self-label"></label>
           <div class="small text-muted d-none" id="rq-self-note"></div>
-        </div>
-        <div id="rq-skills" class="rq-skills d-none">
-          <div class="rq-field"><div class="rq-label"><span>使える技術</span><span class="rq-opt">任意</span></div><div class="rq-pills" id="rq-skills-have"></div></div>
-          <div class="rq-field"><div class="rq-label"><span>学びたい技術</span><span class="rq-opt">任意</span></div><div class="rq-pills" id="rq-skills-learn"></div></div>
         </div>
         <div class="rq-actions">
           <button type="button" class="btn btn-primary btn-lg" id="rq-save-task"><i class="bi bi-plus-lg"></i> この業務を登録</button>
@@ -13896,7 +13730,6 @@ summary { transition: color 0.15s ease; }
 .rq-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem 1.5rem; margin-bottom: 1rem; }
 .rq-title { font-size: 1.6rem; margin: 0; }
 .rq-no { display: inline-flex; align-items: center; justify-content: center; width: 1.5rem; height: 1.5rem; border-radius: 50%; background: #fff; color: var(--ui-text-2); font-size: 0.78rem; font-weight: 700; }
-.rq-opt { font-size: 0.66rem; border: 1px solid currentColor; border-radius: 4px; padding: 0 0.3rem; opacity: 0.7; }
 .rq-card .card-body { padding: 1.5rem 1.75rem; }
 .rq-field { margin-bottom: 1.15rem; }
 .rq-label { display: flex; align-items: center; gap: 0.45rem; font-weight: 600; margin-bottom: 0.45rem; font-size: 0.95rem; }
@@ -14154,7 +13987,6 @@ summary { transition: color 0.15s ease; }
     });
   }
   function pillValue(c) { var on = c.querySelector(".rq-pill.is-on"); return on ? on.dataset.value : ""; }
-  function pillValues(c) { return Array.prototype.map.call(c.querySelectorAll(".rq-pill.is-on"), function (p) { return p.dataset.value; }); }
   function setPill(c, v) { c.querySelectorAll(".rq-pill").forEach(function (p) { p.classList.toggle("is-on", !!v && p.dataset.value === v); }); }
   function fieldError(key, msg) {
     var f = document.querySelector('#rq-final .rq-field[data-key="' + key + '"]');
@@ -14704,8 +14536,6 @@ summary { transition: color 0.15s ease; }
       var st = S.stance;
       var preset = !!(st && st.self_improve);
       $("rq-self").checked = preset;
-      $("rq-skills").classList.toggle("d-none", !preset);
-      fillSkills();
       $("rq-self-note").textContent = preset ? "月次アンケート（" + st.period_label + "）で「" + st.value + "」と答えたので、チェックを入れています（外せます）" : "";
       $("rq-self-note").classList.toggle("d-none", !preset);
       $("rq-name").value = "";
@@ -14724,24 +14554,8 @@ summary { transition: color 0.15s ease; }
   pills($("rq-duration"), O.durations, true);
   pills($("rq-wish"), O.wishes, true);
   pills($("rq-shift"), O.shift_options, true);
-  [$("rq-skills-have"), $("rq-skills-learn")].forEach(function (box) {
-    pills(box, O.skills, false);
-    box.addEventListener("click", function (e) {
-      var b = e.target.closest(".rq-pill");
-      if (!b || !b.classList.contains("is-on")) return;
-      box.querySelectorAll(".rq-pill.is-on").forEach(function (p) {
-        if (p !== b && (b.dataset.value === O.skill_none || p.dataset.value === O.skill_none)) p.classList.remove("is-on");
-      });
-    });
-  });
-  function fillSkills() {
-    var on = function (box, vals) { box.querySelectorAll(".rq-pill").forEach(function (p) { p.classList.toggle("is-on", (vals || []).indexOf(p.dataset.value) >= 0); }); };
-    on($("rq-skills-have"), S.respondent && S.respondent.c2_skills);
-    on($("rq-skills-learn"), S.respondent && S.respondent.c3_learn);
-  }
   $("rq-self-label").textContent = O.self_improve_yes;
   $("rq-name").addEventListener("input", function () { clearError($("rq-name-field")); });
-  $("rq-self").addEventListener("change", function () { $("rq-skills").classList.toggle("d-none", !this.checked); });
   $("rq-save-task").addEventListener("click", async function () {
     if (!conv) return;
     var btn = this;
@@ -14749,7 +14563,7 @@ summary { transition: color 0.15s ease; }
       name: conv.state.title || conv.title || $("rq-name").value.trim(), state: conv.state, messages: conv.messages,
       frequency: pillValue($("rq-frequency")), duration: pillValue($("rq-duration")), wish: pillValue($("rq-wish")),
       force: !!(conv.allowDup && normName(conv.state.title || conv.title) === conv.allowDup),
-      self_improve: $("rq-self").checked, skills: pillValues($("rq-skills-have")), learn: pillValues($("rq-skills-learn")),
+      self_improve: $("rq-self").checked,
       shift: pillValue($("rq-shift")), monthly_name: conv.monthlyName || ""
     };
     var missing = false;
