@@ -6312,6 +6312,7 @@ def _options():
         "shift_teams": C.SHIFT_TEAMS,
         "shift_options": C.SHIFT_OPTIONS,
         "frequency_hints": C.FREQUENCY_HINTS,
+        "step_limit": _intake_config()["step_limit"],
         "self_improve_yes": C.SELF_IMPROVE_YES,
     }
 
@@ -6526,15 +6527,36 @@ def api_intake():
     if result is None:
         return jsonify({"success": False, "message": "AI から応答がありませんでした。もう一度送ってください（" + (_LAST_ERROR["text"] or "原因不明") + "）"}), 502
     result["state"]["checked"] = sorted(set(state["checked"]) | used)[:20]
-    view = _clean_state(result["state"])
-    result["view"] = {"title": view["title"], "steps": view["steps"]}
+    result["view"], draw = _flow_views(result["state"], r)
+    count = len(result["view"]["steps"])
+    shown = max(0, min(_int_or(data.get("shown") or 0, 0), count))
+    result["frames"] = [draw(i) for i in range(shown + 1, count + 1)]
+    result["diagram"] = draw(count) if count else ""
+    return jsonify({"success": True, **result})
+
+
+def _flow_views(state, r):
+    """聞き取りの state から、画面に見せる手順（氏名を置き換えたもの）と流れ図を作る。frames は手順が1つずつ増えていく図"""
+    view = _clean_state(state)
     steps = view["steps"]
-    shown = max(0, min(_int_or(data.get("shown") or 0, 0), len(steps)))
     own = r.workplace.name if r.workplace else ""
     purpose = view.get("purpose") or ""
-    result["frames"] = [build_steps_flow(steps[:i], own, purpose).render() for i in range(shown + 1, len(steps) + 1)]
-    result["diagram"] = build_steps_flow(steps, own, purpose).render() if steps else ""
-    return jsonify({"success": True, **result})
+    draw = lambda upto: build_steps_flow(steps[:upto], own, purpose).render()
+    return {"title": view["title"], "steps": steps}, draw
+
+
+@bp_survey.post("/api/flow")
+def api_flow():
+    """流れ図を手で直したとき: 送られた手順を整えて、図を描き直す（AI は呼ばない）"""
+    data = _json_body()
+    r, err = _need_respondent(data.get("emp_id"))
+    if err:
+        return err
+    state = _clean_state(data.get("state") or {}, mask=False)
+    view, draw = _flow_views(state, r)
+    count = len(view["steps"])
+    return jsonify({"success": True, "state": state, "view": view,
+                    "frames": [draw(i) for i in range(1, count + 1)], "diagram": draw(count) if count else ""})
 
 
 _STATE_TEXT_FIELDS = (("output", "outputs"), ("inputs_note", "sources"), ("output_users_note", "recipients"), ("pains_note", "pains"))
@@ -11324,11 +11346,12 @@ TEMPLATES = {
       <div id="rq-intake" class="rq-intake d-none">
         <div class="rq-flowpane" id="rq-flowpane">
           <div class="rq-flowhead">
-            <span class="rq-flowtitle" id="rq-flow-title">流れ図</span>
+            <span class="rq-flowtitle"><span id="rq-flow-title">流れ図</span>{{ C.tip("図の番号つきの箱か、下の手順をクリックすると、手で直せます。\n手順の左の ⋮⋮ をつまんで上下に動かすと、順番を入れ替えられます。\n「手順を足す」で、手順を足せます。") }}</span>
             <span class="rq-flowhead-right"><button type="button" class="btn btn-link btn-sm rq-replay d-none" id="rq-replay"><i class="bi bi-play-fill"></i> 最初から見る</button><span class="rq-stepcount" id="rq-stepcount">手順 0</span></span>
           </div>
           <div class="rq-flowbox" id="rq-flow"><div class="rq-flow-empty">ここに流れができていきます</div></div>
           <ol class="rq-steps" id="rq-steps"></ol>
+          <button type="button" class="btn btn-link btn-sm rq-step-add d-none" id="rq-step-add"><i class="bi bi-plus-lg"></i> 手順を足す</button>
         </div>
         <div class="rq-chatpane">
           <div class="rq-chathead"><span id="rq-progress">AI が質問します</span><button type="button" class="btn btn-link btn-sm" id="rq-restart">最初からやり直す</button></div>
@@ -11350,6 +11373,7 @@ TEMPLATES = {
             <div class="rq-confirm-q">この流れで合っていますか？</div>
             <div class="d-flex gap-2 flex-wrap">
               <button type="button" class="btn btn-success" id="rq-confirm-yes"><i class="bi bi-check-lg"></i> はい、合っています</button>
+              <button type="button" class="btn btn-outline-secondary" id="rq-confirm-edit"><i class="bi bi-pencil"></i> 手で直す</button>
               <button type="button" class="btn btn-outline-secondary" id="rq-confirm-no">直したい（会話で伝える）</button>
             </div>
           </div>
@@ -11428,7 +11452,8 @@ TEMPLATES = {
       respondent: "{{ url_for('survey.api_respondent') }}",
       reset: "{{ url_for('survey.api_reset') }}",
       tasks: "{{ url_for('survey.api_task_create') }}",
-      intake: "{{ url_for('survey.api_intake') }}"
+      intake: "{{ url_for('survey.api_intake') }}",
+      flow: "{{ url_for('survey.api_flow') }}"
     }
   };
 </script>
@@ -14117,6 +14142,30 @@ summary { transition: color 0.15s ease; }
 .rq-flow-empty { color: var(--ui-text-3); font-size: 0.9rem; }
 .rq-steps { margin: 0.6rem 0 0; padding-left: 1.3rem; font-size: 0.88rem; }
 .rq-steps li { margin: 0.15rem 0; }
+.rq-step { border-radius: 8px; padding: 0.1rem 0.2rem; }
+.rq-step-grip { display: inline-block; margin-right: 0.15rem; color: var(--ui-text-2); cursor: grab; touch-action: none; opacity: 0.55; }
+.rq-step-grip:hover { opacity: 1; }
+.rq-step-text { cursor: pointer; border-radius: 6px; padding: 0.05rem 0.25rem; }
+.rq-step-text:hover { background: var(--ui-accent-soft); }
+.rq-step-text::after { content: "\F4CB"; font-family: "bootstrap-icons"; margin-left: 0.4rem; font-size: 0.75rem; color: var(--ui-accent-text); opacity: 0; }
+.rq-step-text:hover::after { opacity: 1; }
+.rq-step.is-dragging { background: var(--ui-accent-soft); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16); }
+body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; user-select: none; }
+.rq-step.is-editing { background: var(--ui-surface); box-shadow: 0 0 0 2px var(--ui-accent-soft); padding: 0.5rem; margin: 0.4rem 0; }
+.rq-step.is-editing > .rq-step-grip, .rq-step.is-editing > .rq-step-text { display: none; }
+.rq-step-form { display: grid; gap: 0.45rem; }
+.rq-sf { display: block; margin: 0; flex: 1 1 9rem; min-width: 0; }
+.rq-sf-label { display: block; font-size: 0.74rem; font-weight: 600; color: var(--ui-text-2); margin-bottom: 0.1rem; }
+.rq-sf-row { display: flex; flex-wrap: wrap; gap: 0.45rem; }
+.rq-sf-recrow { display: flex; gap: 0.3rem; margin-bottom: 0.25rem; }
+.rq-sf-recrow input { flex: 1 1 0; min-width: 0; }
+.rq-sf-del { flex: 0 0 auto; padding: 0 0.3rem; }
+.rq-sf-add { padding: 0; font-size: 0.8rem; text-decoration: none; }
+.rq-sf-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
+.rq-sf-actions .rq-sf-remove { margin-left: auto; }
+.rq-step-add { padding: 0.1rem 0.25rem; font-size: 0.82rem; text-decoration: none; }
+.rq-flowbox g.rq-node-edit { cursor: pointer; }
+.rq-flowpane.is-hint .rq-steps { animation: rq-bump 0.5s ease-out 2; }
 .rq-steps li.is-new { animation: rq-slide 0.5s ease-out; }
 .rq-node-new { animation: rq-pop 0.6s ease-out; transform-box: fill-box; transform-origin: center; }
 .rq-chatpane { display: flex; flex-direction: column; gap: 0.5rem; min-height: 16rem; }
@@ -14159,6 +14208,9 @@ summary { transition: color 0.15s ease; }
   .rq-flowpane { position: static; min-height: 0; }
   .rq-messages { max-height: 16rem; }
   .rq-pick-row { flex-direction: column; }
+  .rq-sf-recrow { flex-wrap: wrap; background: var(--ui-fill); border-radius: 8px; padding: 0.3rem; }
+  .rq-sf-recrow input { flex: 1 1 100%; }
+  .rq-sf-recrow .rq-sf-del { order: -1; margin-left: auto; }
 }
 
 ''',
@@ -14535,15 +14587,30 @@ summary { transition: color 0.15s ease; }
   var CIRCLED = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳";
   function circled(n) { return n >= 1 && n <= CIRCLED.length ? CIRCLED.charAt(n - 1) : "(" + n + ")"; }
   function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function stepText(x) {
+    var rec = (x.receive || []).filter(function (r) { return r.from || r.what; });
+    var froms = rec.map(function (r) { return r.from; });
+    var rest = (x.system || "").split("、").filter(function (v) { return v && froms.indexOf(v) < 0; }).join("、");
+    var recText = rec.length ? "［" + rec.map(function (r) { return (r.from || "") + (r.from && r.what ? "：" : "") + (r.what || ""); }).join("、") + "］" : "";
+    return x.action + recText + (rest ? "［" + rest + "］" : "") + (x.to ? " → " + x.to + (x.how ? "（" + x.how + "）" : "") : "");
+  }
   function renderSteps(steps, upto) {
     stepsBox.innerHTML = "";
+    editing = -1;
     steps.slice(0, upto).forEach(function (x, i) {
-      var rec = (x.receive || []).filter(function (r) { return r.from || r.what; });
-      var froms = rec.map(function (r) { return r.from; });
-      var rest = (x.system || "").split("、").filter(function (v) { return v && froms.indexOf(v) < 0; }).join("、");
-      var recText = rec.length ? "［" + rec.map(function (r) { return (r.from || "") + (r.from && r.what ? "：" : "") + (r.what || ""); }).join("、") + "］" : "";
-      stepsBox.appendChild(el("li", i >= conv.shownSteps ? "is-new" : null, x.action + recText + (rest ? "［" + rest + "］" : "") + (x.to ? " → " + x.to + (x.how ? "（" + x.how + "）" : "") : "")));
+      var li = el("li", "rq-step" + (i >= conv.shownSteps ? " is-new" : ""));
+      var grip = el("span", "rq-step-grip");
+      grip.title = "つまんで上下に動かすと、順番を入れ替えます";
+      grip.appendChild(el("i", "bi bi-grip-vertical"));
+      grip.addEventListener("pointerdown", function (e) { startStepDrag(e, i); });
+      var text = el("span", "rq-step-text", stepText(x));
+      text.title = "クリックすると、手で直せます";
+      text.addEventListener("click", function () { openStepEditor(i); });
+      li.appendChild(grip);
+      li.appendChild(text);
+      stepsBox.appendChild(li);
     });
+    $("rq-step-add").classList.toggle("d-none", upto < steps.length || steps.length >= (O.step_limit || 99));
     var sc = $("rq-stepcount");
     sc.textContent = "手順 " + upto;
     if (upto > conv.shownSteps) { sc.classList.remove("is-bump"); void sc.offsetWidth; sc.classList.add("is-bump"); }
@@ -14566,6 +14633,11 @@ summary { transition: color 0.15s ease; }
         var id = (g.id || "").replace(/^flowchart-/, "").replace(/-\d+$/, "");
         ids.push(id);
         if (conv.lastNodes.indexOf(id) < 0) g.classList.add("rq-node-new");
+        var m = /^st(\d+)$/.exec(id);  // 手順の箱は、クリックで手直しを開く
+        if (m) {
+          g.classList.add("rq-node-edit");
+          g.addEventListener("click", function () { openStepEditor(Number(m[1]) - 1); });
+        }
       });
       conv.lastNodes = ids;
     } catch (e) {
@@ -14587,6 +14659,164 @@ summary { transition: color 0.15s ease; }
     c.shownSteps = steps.length;
     $("rq-replay").classList.toggle("d-none", !c.frames.length);
   }
+  // ---------- 流れを手で直す（図の箱か手順をクリックして直す・⋮⋮ をつまんで順番を入れ替える・足す・消す。AI は呼ばない） ----------
+  var editing = -1, stepDrag = null;
+  // 直した手順をサーバーで整えてもらい、図を描き直す。会話の記録にも「手で直した」と残す（このあとの AI にも伝わる）
+  async function applySteps(steps, note) {
+    if (busy || !conv) return;
+    var c = conv;
+    setBusy(true);
+    var state = Object.assign({}, c.state, { steps: steps.map(function (x, k) { return Object.assign({}, x, { no: k + 1 }); }) });
+    var j = await api("POST", CFG.api.flow, { emp_id: empNow(), state: state });
+    if (conv !== c) return;
+    setBusy(false);
+    if (!j._ok) {
+      renderSteps(c.view.steps || [], (c.view.steps || []).length);
+      if (!respondentLost(j)) toast(j.message || "直した内容を反映できませんでした。もう一度お試しください");
+      return;
+    }
+    c.state = j.state;
+    c.view = j.view;
+    c.frames = j.frames || [];
+    c.finalDef = j.diagram || "";
+    c.shownSteps = c.view.steps.length;
+    c.messages.push({ role: "user", text: "（流れ図を手で直しました）" + note + "。いまの手順が正しい内容です。" });
+    addNote("✎ " + note);
+    renderSteps(c.view.steps, c.view.steps.length);
+    await renderDef(c.finalDef);
+    if (conv === c) $("rq-replay").classList.toggle("d-none", !c.frames.length);
+  }
+  function sameRows(a, b) {
+    var key = function (rows) { return JSON.stringify((rows || []).map(function (r) { return [r.from || "", r.what || "", r.how || ""]; })); };
+    return key(a) === key(b);
+  }
+  // 手順を直す欄を、その手順の場所に開く（fresh は、これから足す手順）
+  function openStepEditor(i, fresh) {
+    if (busy || !conv || stepDrag) return;
+    var steps = conv.state.steps || [];
+    var x = fresh || steps[i];
+    if (!x) return;
+    if (editing >= 0 || stepsBox.querySelector(".is-editing")) renderSteps(conv.view.steps || [], (conv.view.steps || []).length);
+    editing = i;
+    var li = fresh ? stepsBox.appendChild(el("li", "rq-step")) : stepsBox.children[i];
+    if (!li) return;
+    li.classList.add("is-editing");
+    // 受け取るものが文章だけの手順は、1行にして見せる（変えなければ、元のまま送る）
+    var rows0 = (x.receive || []).length ? x.receive : (x.input ? [{ from: "", what: x.input, how: x.how_from || "" }] : []);
+    var form = el("div", "rq-step-form");
+    function field(label, key, max, ph) {
+      var w = el("label", "rq-sf");
+      w.appendChild(el("span", "rq-sf-label", label));
+      var inp = el("input", "form-control form-control-sm");
+      inp.type = "text"; inp.value = x[key] || ""; inp.placeholder = ph || ""; inp.maxLength = max; inp.dataset.key = key;
+      w.appendChild(inp);
+      return w;
+    }
+    function row() {
+      var r = el("div", "rq-sf-row");
+      Array.prototype.forEach.call(arguments, function (f) { r.appendChild(f); });
+      return form.appendChild(r);
+    }
+    row(field("やること", "action", 200, "例：前日の実績を集計表に転記する"));
+    row(field("だれが", "who", 60, "空なら自分"), field("使うシステム・道具", "system", 100, "例：生産管理システム、Excel"));
+    var recBox = form.appendChild(el("div", "rq-sf-rec"));
+    recBox.appendChild(el("span", "rq-sf-label", "受け取るもの"));
+    var addRec = button("btn btn-link btn-sm rq-sf-add", "＋ 受け取るものを足す", function () { recRow(null).querySelector("input").focus(); });
+    recBox.appendChild(addRec);
+    function recRow(r) {
+      var line = el("div", "rq-sf-recrow");
+      [["from", "だれ・どこから", 60], ["what", "何を", 100], ["how", "どうやって（メールなど）", 40]].forEach(function (f) {
+        var inp = el("input", "form-control form-control-sm");
+        inp.type = "text"; inp.placeholder = f[1]; inp.maxLength = f[2]; inp.dataset.rec = f[0]; inp.value = (r && r[f[0]]) || "";
+        inp.setAttribute("aria-label", "受け取るもの: " + f[1]);
+        line.appendChild(inp);
+      });
+      var del = button("btn btn-sm btn-link text-danger rq-sf-del", null, function () { line.remove(); });
+      del.title = "この行を消す";
+      del.setAttribute("aria-label", "この行を消す");
+      del.appendChild(el("i", "bi bi-x-lg"));
+      line.appendChild(del);
+      return recBox.insertBefore(line, addRec);
+    }
+    rows0.forEach(recRow);
+    row(field("作るもの", "output", 200, "例：日次実績の集計表"), field("渡す相手", "to", 100, "例：課長"), field("渡し方", "how", 60, "例：メール"));
+    function read() {
+      var v = {};
+      form.querySelectorAll("[data-key]").forEach(function (inp) { v[inp.dataset.key] = inp.value.trim(); });
+      var rows = [];
+      form.querySelectorAll(".rq-sf-recrow").forEach(function (line) {
+        var r = {};
+        line.querySelectorAll("[data-rec]").forEach(function (inp) { r[inp.dataset.rec] = inp.value.trim(); });
+        if (r.from || r.what) rows.push(r);
+      });
+      // 受け取るものを変えたときだけ、文章の「受け取るもの」を作り直してもらう（空にして送る）
+      return Object.assign({}, x, v, sameRows(rows, rows0) ? {} : { receive: rows, input: "", how_from: "" });
+    }
+    function save() {
+      var v = read();
+      if (!v.action) { toast("「やること」を入れてください"); form.querySelector('[data-key="action"]').focus(); return; }
+      var next = steps.slice();
+      if (fresh) next.push(v); else next[i] = v;
+      applySteps(next, fresh ? "手順" + circled(next.length) + "「" + v.action + "」を足しました" : "手順" + circled(i + 1) + " を直しました");
+    }
+    var actions = form.appendChild(el("div", "rq-sf-actions"));
+    actions.appendChild(button("btn btn-primary btn-sm", "決定", save));
+    actions.appendChild(button("btn btn-outline-secondary btn-sm", "やめる", function () { renderSteps(conv.view.steps || [], (conv.view.steps || []).length); }));
+    if (!fresh) {
+      actions.appendChild(button("btn btn-outline-danger btn-sm rq-sf-remove", "この手順を消す", function () {
+        if (steps.length <= 1) { toast("手順は1つ以上必要です"); return; }
+        applySteps(steps.filter(function (_x, k) { return k !== i; }), "手順" + circled(i + 1) + "「" + x.action + "」を消しました");
+      }));
+    }
+    form.addEventListener("keydown", function (e) {
+      if (e.key === "Enter" && !e.isComposing && e.target.tagName === "INPUT") { e.preventDefault(); save(); }
+      if (e.key === "Escape") { e.preventDefault(); renderSteps(conv.view.steps || [], (conv.view.steps || []).length); }
+    });
+    li.appendChild(form);
+    $("rq-step-add").classList.add("d-none");
+    li.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    form.querySelector('[data-key="action"]').focus();
+  }
+  $("rq-step-add").addEventListener("click", function () {
+    openStepEditor((conv && conv.state.steps || []).length, { action: "", who: "", receive: [], system: "", input: "", output: "", to: "", how: "", use: "", how_from: "" });
+  });
+  $("rq-confirm-edit").addEventListener("click", function () {
+    var pane = $("rq-flowpane");
+    pane.scrollIntoView({ behavior: "smooth", block: "center" });
+    pane.classList.remove("is-hint"); void pane.offsetWidth; pane.classList.add("is-hint");
+    toast("直したい手順（図の番号つきの箱か、下の一覧）をクリックしてください");
+  });
+  // ⋮⋮ をつまんで上下に動かすと、その場で並びが変わる。離したところで順番を決める
+  function startStepDrag(e, i) {
+    if (e.button !== 0 || busy || !conv || editing >= 0) return;
+    e.preventDefault();
+    var items = Array.prototype.slice.call(stepsBox.children);
+    stepDrag = { from: i, to: i, li: items[i], items: items };
+    items[i].classList.add("is-dragging");
+    document.body.classList.add("rq-step-dragging");
+  }
+  document.addEventListener("pointermove", function (e) {
+    var d = stepDrag;
+    if (!d) return;
+    var others = d.items.filter(function (li) { return li !== d.li; }), above = 0;
+    others.forEach(function (li) { var r = li.getBoundingClientRect(); if (r.top + r.height / 2 < e.clientY) above++; });
+    if (above !== d.to) { d.to = above; stepsBox.insertBefore(d.li, others[above] || null); }
+  });
+  function endStepDrag(cancel) {
+    var d = stepDrag;
+    if (!d) return;
+    stepDrag = null;
+    d.li.classList.remove("is-dragging");
+    document.body.classList.remove("rq-step-dragging");
+    if (!conv) return;
+    if (cancel || d.to === d.from) { renderSteps(conv.view.steps || [], (conv.view.steps || []).length); return; }
+    var next = conv.state.steps.slice(), moved = next.splice(d.from, 1)[0];
+    next.splice(d.to, 0, moved);
+    applySteps(next, "手順" + circled(d.from + 1) + "「" + moved.action + "」を " + (d.to + 1) + " 番目に動かしました");
+  }
+  document.addEventListener("pointerup", function () { endStepDrag(false); });
+  document.addEventListener("pointercancel", function () { endStepDrag(true); });
+
   function addNote(text) {
     var n = el("div", "rq-note is-new", text);
     n.addEventListener("click", function () { $("rq-flowpane").scrollIntoView({ behavior: "smooth", block: "center" }); });
