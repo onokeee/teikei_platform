@@ -14034,8 +14034,10 @@ summary { transition: color 0.15s ease; }
 .nav-admin { background: none; border: 0; padding: 0.4rem 0.5rem; font-size: 0.78rem; color: var(--ui-text-3); text-decoration: none; white-space: nowrap; border-radius: 999px; margin-left: 0.5rem; }
 .nav-admin:hover { color: var(--ui-text-2); background: rgba(0, 0, 0, 0.04); text-decoration: none; }
 @media (min-width: 1200px) and (max-width: 1399.98px) {
-  .app-nav .nav-link { font-size: 0.8rem; padding: 0.35rem 0.4rem; }
-  .app-nav .navbar-brand { font-size: 0.92rem; }
+  .app-nav .navbar-nav .nav-link { font-size: 0.8rem; padding: 0.35rem 0.26rem; }
+  .app-nav .navbar-brand { font-size: 0.92rem; margin-right: 0.5rem; }
+  .app-nav > .container { padding-left: 1.25rem; padding-right: 1.25rem; }
+  .nav-admin { margin-left: 0.25rem; }
   .nav-sep { margin: 0 0.25rem; }
 }
 @media (max-width: 1199.98px) {
