@@ -9,6 +9,8 @@ import mimetypes
 import os
 import re
 import secrets
+import smtplib
+import ssl
 import sys
 import threading
 import time
@@ -19,9 +21,12 @@ from collections import Counter, OrderedDict, defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
+from email.header import Header
+from email.message import EmailMessage
+from email.utils import formataddr, formatdate, make_msgid
 from types import SimpleNamespace as _NS
 
-from flask import Blueprint, Flask, Response, abort, flash, g, has_request_context, jsonify, redirect, render_template, request, session, url_for
+from flask import Blueprint, Flask, Response, abort, current_app, flash, g, has_request_context, jsonify, redirect, render_template, request, session, url_for
 from flask_sqlalchemy import SQLAlchemy
 from jinja2 import DictLoader
 from markupsafe import Markup
@@ -6077,6 +6082,242 @@ def authenticate(user_id, password):
         return {"emp_id": admin_id, "name": "管理者"}
     return None
 
+# ===== メール送信（SMTP）: 「自動化したい業務の手順書を送る」を推進メンバーへ届ける =====
+# 作りは AIワークハブのメール設定と同じ: config.py の値が初期値で、管理 → メール設定 で保存した値を上に重ねる。
+# 社内リレー（ポート25・暗号化なし・認証なし）が前提。暗号化と認証は config.py だけで決める（画面には出さない）。
+# テスト送信モード（既定）のあいだは送らず、instance/mail_outbox に .eml で残す（送られた手順書をなくさないため）。
+EMAIL_RE = re.compile(r"^[^@\s,;:<>\"]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+MAIL_SECURITY_LABELS = {"none": "暗号化なし", "starttls": "STARTTLS", "ssl": "SSL"}
+MAIL_SETTING_KEYS = ("host", "port", "timeout", "sender", "sender_name", "body_header", "show_sender", "request_to", "dry_run")
+DOC_MAX_FILES = 10
+_MAIL_LOCK = threading.Lock()
+_MAIL_LOG = []  # 直近の送信記録（管理 → メール設定 に出す）。再起動で消える
+
+
+class MailError(Exception):
+    """送れない理由（そのまま画面に出す）"""
+
+
+def mail_addresses(value):
+    out = []
+    for a in re.split(r"[;,、\s]+", str(value or "")):
+        if a and a.lower() not in [x.lower() for x in out]:
+            out.append(a)
+    return out
+
+
+def _mail_int(value, default, lo, hi):
+    try:
+        return min(hi, max(lo, int(str(value).strip())))
+    except (TypeError, ValueError):
+        return default
+
+
+def mail_settings():
+    """config.py の値に、管理 → メール設定 で保存した値を重ねて返す（保存した欄は、空でも保存した値を使う）"""
+    saved = {row.key[5:]: row.value or "" for row in Setting.query.filter(Setting.key.in_(["mail_" + k for k in MAIL_SETTING_KEYS]))}
+
+    def pick(key, name, default=""):
+        return saved[key] if key in saved else conf.get(name, default)
+
+    def flag(key, name, default):
+        return saved[key] == "1" if key in saved else bool(conf.get(name, default))
+
+    return _NS(
+        host=str(pick("host", "SMTP_HOST") or "").strip(),
+        port=_mail_int(pick("port", "SMTP_PORT", 25), 25, 1, 65535),
+        timeout=_mail_int(pick("timeout", "SMTP_TIMEOUT", 20), 20, 1, 300),
+        security=str(conf.get("SMTP_SECURITY", "none") or "none").strip().lower(),
+        user=str(conf.get("SMTP_USER", "") or "").strip(),
+        password=str(conf.get("SMTP_PASSWORD", "") or ""),
+        sender=str(pick("sender", "SMTP_SENDER") or "").strip(),
+        sender_name=str(pick("sender_name", "SMTP_SENDER_NAME") or "").strip(),
+        body_header=str(pick("body_header", "MAIL_BODY_HEADER") or ""),
+        show_sender=flag("show_sender", "MAIL_SHOW_SENDER", True),
+        to=mail_addresses(pick("request_to", "MAIL_REQUEST_TO")),
+        dry_run=flag("dry_run", "SMTP_DRY_RUN", True),
+        max_mb=_mail_int(conf.get("MAIL_MAX_ATTACH_MB", 10), 10, 1, 100),
+    )
+
+
+def mail_problems(s=None):
+    """手順書を送れない理由。空なら送れる（テスト送信モードなら、ホスト名がなくても .eml に残せる）"""
+    s = s or mail_settings()
+    out = []
+    if not s.host and not s.dry_run:
+        out.append("送信サーバーのホスト名が未設定です")
+    if not s.sender:
+        out.append("差出人アドレスが未設定です")
+    elif not EMAIL_RE.match(s.sender):
+        out.append(f"差出人アドレスの形式が正しくありません: {s.sender}")
+    if not s.to:
+        out.append("手順書の送り先が1件も登録されていません")
+    bad = [a for a in s.to if not EMAIL_RE.match(a)]
+    if bad:
+        out.append("送り先の形式が正しくありません: " + "、".join(bad))
+    if s.security not in MAIL_SECURITY_LABELS:
+        out.append(f"config.py の SMTP_SECURITY は none / starttls / ssl のどれかです: {s.security}")
+    if s.user and not s.password:
+        out.append("config.py の SMTP_USER を書いたのに、SMTP_PASSWORD が空です")
+    return out
+
+
+def mail_portal_name():
+    return Setting.get("project_name") or DEFAULT_SETTINGS["project_name"]
+
+
+def mail_body(body, sender_line="", s=None):
+    """実際に送る本文: 冒頭の断り書き → 送信者の行 → 本文（管理画面の見本もこれを使うので、見たものと送られるものがずれない）"""
+    s = s or mail_settings()
+    parts = []
+    if s.body_header.strip():
+        parts.append(s.body_header.replace("{app}", mail_portal_name()).strip("\n"))
+    if s.show_sender and sender_line:
+        parts.append(sender_line)
+    parts.append(body)
+    return "\n\n".join(p for p in parts if p)
+
+
+def build_mail(subject, body, attachments=(), sender_line="", s=None):
+    s = s or mail_settings()
+    msg = EmailMessage()
+    name = s.sender_name or mail_portal_name()
+    msg["From"] = formataddr((str(Header(name, "utf-8")), s.sender)) if name else s.sender
+    msg["To"] = ", ".join(s.to)
+    msg["Subject"] = subject
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid()
+    msg.set_content(mail_body(body, sender_line, s), cte="base64")  # 8bit を通さない古いリレーでも本文が崩れないように
+    for a in attachments:
+        mime = mimetypes.guess_type(a["filename"])[0] or "application/octet-stream"
+        maintype, _, subtype = mime.partition("/")
+        msg.add_attachment(a["data"], maintype=maintype, subtype=subtype or "octet-stream", filename=a["filename"])
+    return msg
+
+
+def _mail_connect(s):
+    if s.security == "ssl":
+        server = smtplib.SMTP_SSL(s.host, s.port, timeout=s.timeout, context=ssl.create_default_context())
+    else:
+        server = smtplib.SMTP(s.host, s.port, timeout=s.timeout)
+        if s.security == "starttls":
+            server.starttls(context=ssl.create_default_context())
+    if s.user:
+        server.login(s.user, s.password)
+    return server
+
+
+def _mail_quit(server):
+    try:
+        server.quit()
+    except Exception:
+        pass
+
+
+def _mail_log(record):
+    with _MAIL_LOCK:
+        _MAIL_LOG.append(record)
+        del _MAIL_LOG[:-100]
+
+
+def mail_log(limit=50):
+    with _MAIL_LOCK:
+        return list(reversed(_MAIL_LOG[-limit:]))
+
+
+def mail_outbox_label():
+    folder = current_app.config["MAIL_OUTBOX_DIR"]
+    try:
+        rel = os.path.relpath(folder, BASE_DIR)
+    except ValueError:  # ドライブが違う
+        return folder
+    return folder if rel.startswith("..") else rel.replace("\\", "/")
+
+
+def _save_outbox(msg):
+    folder = current_app.config["MAIL_OUTBOX_DIR"]
+    name = datetime.now().strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(3) + ".eml"
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, name), "wb") as f:
+            f.write(msg.as_bytes())
+    except OSError as e:
+        raise MailError(f"テスト送信モードの保存先（{mail_outbox_label()}）に書けません: {e}") from e
+    return mail_outbox_label() + "/" + name
+
+
+def send_mail(kind, subject, body, attachments=(), sender_line="", user=""):
+    """送る（テスト送信モードなら .eml に残す）。送れないときは MailError。結果は送信の記録に残す"""
+    s = mail_settings()
+    record = {"at": datetime.now().strftime("%Y/%m/%d %H:%M"), "kind": kind, "subject": subject, "to": list(s.to), "user": user,
+              "attachments": [a["filename"] for a in attachments], "dry_run": s.dry_run, "ok": False, "message": ""}
+    try:
+        problems = mail_problems(s)
+        if problems:
+            raise MailError("／".join(problems))
+        msg = build_mail(subject, body, attachments, sender_line, s)
+        if s.dry_run:
+            record["message"] = "テスト送信モードのため送らず、" + _save_outbox(msg) + " に残しました"
+        else:
+            try:
+                server = _mail_connect(s)
+            except Exception as e:
+                raise MailError(f"送信サーバーに接続できません（{s.host}:{s.port}）: {e}") from e
+            try:
+                server.send_message(msg, from_addr=s.sender, to_addrs=s.to)
+            except Exception as e:
+                raise MailError(f"送信に失敗しました: {e}") from e
+            finally:
+                _mail_quit(server)
+            record["message"] = f"{len(s.to)} 件の送り先に送りました"
+        record["ok"] = True
+        return record
+    except MailError as e:
+        record["message"] = str(e)
+        log.warning("メールを送れませんでした（%s）: %s", kind, e)
+        raise
+    finally:
+        _mail_log(record)
+
+
+def mail_test_connection():
+    """送信サーバーにつながるかだけ確かめる（メールは送らない）"""
+    s = mail_settings()
+    if not s.host:
+        return False, "送信サーバーのホスト名を入れてください"
+    if s.security not in MAIL_SECURITY_LABELS:
+        return False, f"config.py の SMTP_SECURITY は none / starttls / ssl のどれかです: {s.security}"
+    try:
+        server = _mail_connect(s)
+    except Exception as e:
+        return False, f"接続できませんでした（{s.host}:{s.port}）: {e}"
+    try:
+        server.noop()
+        return True, f"{s.host}:{s.port} に接続できました（{mail_security_label(s)}）。メールは送っていません"
+    except Exception as e:
+        return False, f"接続はできましたが、応答がありません（{s.host}:{s.port}）: {e}"
+    finally:
+        _mail_quit(server)
+
+
+def mail_security_label(s):
+    return MAIL_SECURITY_LABELS.get(s.security, s.security) + ("・認証あり" if s.user else "・認証なし")
+
+
+def mail_status_text(s=None):
+    s = s or mail_settings()
+    problems = mail_problems(s)
+    if problems:
+        return "未設定です（" + "／".join(problems) + "）。そろうと、登録画面に「自動化したい業務の手順書を送る」が出ます"
+    if s.dry_run:
+        return f"テスト送信モードです。手順書はメールで送らず、{mail_outbox_label()} に .eml で残します（送り先 {len(s.to)} 件）"
+    return f"手順書は {len(s.to)} 件の送り先にメールで届きます（{s.host}:{s.port}）"
+
+
+def file_size_label(n):
+    return f"{n / 1048576:.1f} MB" if n >= 1048576 else f"{max(1, round(n / 1024))} KB"
+
+
 def ldap_status_text():
     api, server = ldap_auth.api_config()["url"], ldap_auth.ldap_config()["server"]
     if api or server:
@@ -6337,7 +6578,13 @@ def index():
         session["monthly_handoff"] = monthly["id"]
     else:
         session.pop("monthly_handoff", None)
-    return render_template("survey/index.html", state=_state(None), options=_options(), emp=emp, prefill=task, monthly=monthly)
+    return render_template("survey/index.html", state=_state(None), options=_options(), emp=emp, prefill=task, monthly=monthly, doc=_doc_options())
+
+
+def _doc_options():
+    """「自動化したい業務の手順書を送る」を出すときだけ、添付の上限を返す（メールを送れない設定なら None で、ボタンを出さない）"""
+    s = mail_settings()
+    return None if mail_problems(s) else {"max_mb": s.max_mb, "max_files": DOC_MAX_FILES}
 
 @bp_survey.route("/start")
 def start():
@@ -6511,6 +6758,88 @@ def _need_respondent(emp_id=None):
         session.pop("respondent_id", None)
         return None, (jsonify({"success": False, "message": EMP_EXCLUDED, "errors": {"_": "respondent", "emp_id": EMP_EXCLUDED}}), 400)
     return r, None
+
+
+# ----- API: 自動化したい業務の手順書を送る（メールで推進メンバーへ。AI は呼ばない） -----
+def _clean_filename(name):
+    name = os.path.basename(str(name or "").replace("\\", "/")).strip()
+    name = re.sub(r'[\x00-\x1f\x7f"]', "", name)[:150].strip()
+    return name or "手順書"
+
+
+@bp_survey.post("/api/procedure")
+def api_procedure():
+    s = mail_settings()
+    try:
+        request.max_content_length = (s.max_mb + 1) * 1024 * 1024  # 添付の上限に、入力欄の分を足す（ほかの送り口は 2MB のまま）
+    except AttributeError:  # Flask 3.1 より前は1件ごとに変えられない
+        pass
+    if mail_problems(s):
+        return jsonify({"success": False, "message": "いまは手順書を送れません。推進メンバーに知らせてください"}), 400
+    form = request.form
+    r, err = _need_respondent(form.get("emp_id"))
+    if err:
+        return err
+    v = {k: (form.get(k) or "").strip() for k in ("title", "workers", "frequency", "duration", "shift", "wish", "note")}
+    v.update(title=v["title"][:200], workers=v["workers"][:200], note=v["note"][:2000])
+    shift_worker = r.work_pattern == C.SHIFT_PATTERN
+    files = [f for f in request.files.getlist("files") if f and f.filename]
+    errors = {}
+    if not v["title"]:
+        errors["title"] = "業務名を入れてください"
+    if not v["workers"]:
+        errors["workers"] = "作業対象者を入れてください"
+    for key, choices in (("frequency", C.FREQUENCIES), ("duration", C.DURATIONS), ("wish", C.WISHES)):
+        if v[key] not in choices:
+            errors[key] = "選んでください"
+    if shift_worker and v["shift"] not in C.SHIFT_OPTIONS:
+        errors["shift"] = "選んでください"
+    attachments = []
+    if not files:
+        errors["files"] = "手順書のファイルを選んでください"
+    elif len(files) > DOC_MAX_FILES:
+        errors["files"] = f"ファイルは {DOC_MAX_FILES} 個までです"
+    else:
+        attachments = [{"filename": _clean_filename(f.filename), "data": f.read()} for f in files]
+        empty = [a["filename"] for a in attachments if not a["data"]]
+        total = sum(len(a["data"]) for a in attachments)
+        if empty:
+            errors["files"] = "中身が空のファイルがあります: " + "、".join(empty)
+        elif total > s.max_mb * 1024 * 1024:
+            errors["files"] = f"合計 {s.max_mb} MB までです（いま {file_size_label(total)}）"
+    if errors:
+        return jsonify({"success": False, "errors": errors}), 400
+    name = r.name or ""
+    pattern = (r.work_pattern or "") + (f"（{r.shift_team}）" if r.shift_team else "")
+    lines = [
+        "「自動化したい業務の手順書を送る」から依頼が届きました。",
+        "添付の手順書から手順を抜き出して、「自動化したい業務を登録」で登録してください。",
+        "",
+        "■ 依頼した人",
+        f"ユーザーID: {r.emp_id}",
+        f"氏名: {name or '（不明）'}",
+        f"Gr・役割: {r.workplace.name if r.workplace else '（未選択）'}",
+        f"勤務形態: {pattern or '（未選択）'}",
+        "",
+        "■ 業務",
+        f"業務名: {v['title']}",
+        f"作業対象者: {v['workers']}",
+        f"頻度: {C.FREQUENCY_HINTS.get(v['frequency'], v['frequency'])}",
+        f"1回の時間: {v['duration']}",
+    ]
+    if shift_worker:
+        lines.append(f"この業務はいつやりますか: {v['shift']}")
+    lines += [f"この業務をどうしたいですか: {v['wish']}", "補足: " + (v["note"] or "（なし）"), "",
+              f"■ 手順書（{len(attachments)} 個・合計 {file_size_label(sum(len(a['data']) for a in attachments))}）"]
+    lines += [f"・{a['filename']}（{file_size_label(len(a['data']))}）" for a in attachments]
+    lines += ["", "登録する画面（依頼した人のユーザーIDと業務名を入れた状態で開きます）:", url_for("survey.index", emp=r.emp_id, task=v["title"], _external=True),
+              "", "受け付けた日時: " + datetime.now().strftime("%Y/%m/%d %H:%M")]
+    sender_line = f"送信者: {name}（ユーザーID: {r.emp_id}）" if name else f"送信者: ユーザーID {r.emp_id}"
+    try:
+        rec = send_mail("手順書の依頼", f"【手順書の依頼】{v['title']}（{name or r.emp_id}）", "\n".join(lines), attachments, sender_line=sender_line, user=r.emp_id)
+    except MailError as e:
+        return jsonify({"success": False, "message": "送れませんでした。少し時間をおいてもう一度送るか、推進メンバーに知らせてください（" + str(e) + "）"}), 502
+    return jsonify({"success": True, "dry_run": rec["dry_run"]})
 
 
 @bp_survey.post("/api/intake")
@@ -7255,6 +7584,7 @@ def index():
         task_count=Task.query.count(),
         auth_status=auth_status_text(),
         ldap_status=ldap_status_text(),
+        mail_status=mail_status_text(),
     )
 
 @bp_admin.post("/settings")
@@ -7306,6 +7636,64 @@ def test_ai_settings():
     else:
         flash(reply + "／道具の呼び出しは通りませんでした（" + (_LAST_ERROR["text"] or "tools が中継されていない可能性") + "）。聞き取りは道具なしで動きます", "warning")
     return redirect(url_for("admin.index"))
+
+# ----- メール設定（手順書の送り先） -----
+def _save_mail_form():
+    f = request.form
+    Setting.set("mail_host", (f.get("host") or "").strip()[:200])
+    Setting.set("mail_port", str(_mail_int(f.get("port"), 25, 1, 65535)))
+    Setting.set("mail_timeout", str(_mail_int(f.get("timeout"), 20, 1, 300)))
+    Setting.set("mail_sender", (f.get("sender") or "").strip()[:200])
+    Setting.set("mail_sender_name", (f.get("sender_name") or "").strip()[:100])
+    Setting.set("mail_body_header", (f.get("body_header") or "").replace("\r\n", "\n").strip("\n")[:2000])
+    Setting.set("mail_show_sender", "1" if f.get("show_sender") else "0")
+    Setting.set("mail_request_to", "\n".join(mail_addresses(f.get("request_to")))[:2000])
+    Setting.set("mail_dry_run", "1" if f.get("dry_run") else "0")
+    db.session.commit()
+
+
+@bp_admin.route("/mail")
+def mail_page():
+    s = mail_settings()
+    return render_template("admin/mail.html", m=s, problems=mail_problems(s), status=mail_status_text(s), security=mail_security_label(s),
+                           sample=mail_body("（ここに本文が入ります）", "送信者: 氏名（ユーザーID: 000000）", s), records=mail_log(),
+                           portal_name=mail_portal_name(), outbox=mail_outbox_label())
+
+
+@bp_admin.post("/mail")
+def save_mail():
+    _save_mail_form()
+    flash("メール設定を保存しました。", "success")
+    return redirect(url_for("admin.mail_page"))
+
+
+@bp_admin.post("/mail/test")
+def test_mail_connection():
+    _save_mail_form()
+    ok, message = mail_test_connection()
+    flash(message, "success" if ok else "danger")
+    return redirect(url_for("admin.mail_page"))
+
+
+@bp_admin.post("/mail/test-send")
+def mail_test_send():
+    _save_mail_form()
+    s = mail_settings()
+    user = session.get("user") or {}
+    body = "\n".join([
+        "これは 管理 → メール設定 から送ったテストメールです。",
+        "このメールが届けば、「自動化したい業務の手順書を送る」の依頼もここに届きます。",
+        "",
+        f"送信サーバー: {s.host or '（なし）'}:{s.port}（{mail_security_label(s)}）",
+        "送った日時: " + datetime.now().strftime("%Y/%m/%d %H:%M"),
+    ])
+    try:
+        rec = send_mail("テストメール", f"【テスト】{mail_portal_name()} のメール送信", body, sender_line=f"送信者: 管理者（ログインID: {user.get('emp_id', '')}）", user=user.get("emp_id", ""))
+    except MailError as e:
+        flash("送れませんでした: " + str(e), "danger")
+    else:
+        flash(rec["message"] + "。", "success")
+    return redirect(url_for("admin.mail_page"))
 
 # ----- 職場 -----
 def _next_sort(model):
@@ -8671,6 +9059,78 @@ TEMPLATES = {
 </script>
 {% endblock %}
 ''',
+    'admin/mail.html': r'''{% extends "base.html" %}
+{% block title %}メール設定{% endblock %}
+{% block content %}
+<nav aria-label="breadcrumb"><ol class="breadcrumb small mb-2">
+  <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">管理</a></li>
+  <li class="breadcrumb-item active">メール設定</li>
+</ol></nav>
+<h2 class="mb-3">メール設定{{ C.tip("「自動化したい業務の手順書を送る」で送られた手順書を、推進メンバーへメールで届けます。config.py の SMTP_〜・MAIL_〜 が初期値で、ここで保存した値が優先されます。保存するとすぐ効きます（再起動は不要）。") }}</h2>
+<p class="mb-3{% if problems %} text-danger{% endif %}" id="mail-status">{{ status }}</p>
+<form method="post" action="{{ url_for('admin.save_mail') }}" autocomplete="off">
+  <div class="card mb-3"><div class="card-body">
+    <h5 class="card-title">送信サーバー{{ C.tip("社内リレー宛にそのまま送ります。分からないときは情報システム部門に確かめてください。暗号化と認証が要るサーバーのときは、config.py の SMTP_SECURITY・SMTP_USER・SMTP_PASSWORD に書きます（画面には出しません）。") }}</h5>
+    <div class="row g-2">
+      <div class="col-md-6"><label class="form-label small mb-0" for="mail-host">ホスト名</label><input type="text" class="form-control form-control-sm" id="mail-host" name="host" value="{{ m.host }}" placeholder="例: relay.example.co.jp"></div>
+      <div class="col-6 col-md-3"><label class="form-label small mb-0" for="mail-port">ポート</label><input type="number" class="form-control form-control-sm" id="mail-port" name="port" min="1" max="65535" value="{{ m.port }}"></div>
+      <div class="col-6 col-md-3"><label class="form-label small mb-0" for="mail-timeout">タイムアウト（秒）</label><input type="number" class="form-control form-control-sm" id="mail-timeout" name="timeout" min="1" max="300" value="{{ m.timeout }}"></div>
+    </div>
+    <p class="small text-muted mb-0 mt-2">{{ security }}</p>
+  </div></div>
+
+  <div class="card mb-3"><div class="card-body">
+    <h5 class="card-title">差出人{{ C.tip("メールの From になるアドレスです。サーバーによっては、決まったアドレス以外では送れません。表示名が空なら、ポータル名（" ~ portal_name ~ "）になります。") }}</h5>
+    <div class="row g-2">
+      <div class="col-md-6"><label class="form-label small mb-0" for="mail-sender">差出人アドレス</label><input type="text" class="form-control form-control-sm" id="mail-sender" name="sender" value="{{ m.sender }}" placeholder="例: teikei-portal@example.co.jp"></div>
+      <div class="col-md-6"><label class="form-label small mb-0" for="mail-sender-name">差出人の表示名</label><input type="text" class="form-control form-control-sm" id="mail-sender-name" name="sender_name" value="{{ m.sender_name }}" placeholder="{{ portal_name }}"></div>
+    </div>
+  </div></div>
+
+  <div class="card mb-3"><div class="card-body">
+    <h5 class="card-title">文面の決まり{{ C.tip("このアプリから出すメールは、全部この形で送られます。{app} と書くとポータル名に置き換わります。空にすると断り書きを付けません。") }}</h5>
+    <label class="form-label small mb-0" for="mail-body-header">本文の冒頭に必ず入れる断り書き</label>
+    <textarea class="form-control form-control-sm font-monospace" id="mail-body-header" name="body_header" rows="4">{{ m.body_header }}</textarea>
+    <div class="form-check mt-2"><input class="form-check-input" type="checkbox" id="mail-show-sender" name="show_sender" value="1"{% if m.show_sender %} checked{% endif %}><label class="form-check-label small" for="mail-show-sender">本文に「送信者（ユーザーID）」の行を入れる</label></div>
+    <div class="small text-muted mt-2">実際に送られる形</div>
+    <pre class="mail-sample" id="mail-sample">{{ sample }}</pre>
+  </div></div>
+
+  <div class="card mb-3"><div class="card-body">
+    <h5 class="card-title">手順書の送り先{{ C.tip("「自動化したい業務の手順書を送る」の依頼が届くアドレス（推進メンバー）。1行に1件。") }}</h5>
+    <textarea class="form-control form-control-sm" id="mail-request-to" name="request_to" rows="3" placeholder="例: kaizen-team@example.co.jp">{{ m.to|join("\n") }}</textarea>
+  </div></div>
+
+  <div class="card mb-3"><div class="card-body">
+    <h5 class="card-title">送信のしかた</h5>
+    <div class="form-check"><input class="form-check-input" type="checkbox" id="mail-dry-run" name="dry_run" value="1"{% if m.dry_run %} checked{% endif %}><label class="form-check-label" for="mail-dry-run">テスト送信モード（送らずに .eml で残す）</label>{{ C.tip("残す場所: " ~ outbox ~ "。.eml は Outlook で開けます。本番の送信サーバーを入れて、「送り先にテストメールを送る」で届くのを確かめてから外してください。") }}</div>
+  </div></div>
+
+  <div class="d-flex flex-wrap gap-2 mb-3">
+    <button class="btn btn-primary btn-sm">保存</button>
+    <button class="btn btn-outline-secondary btn-sm" formaction="{{ url_for('admin.test_mail_connection') }}">保存して送信サーバーへの接続を確認</button>
+    <button class="btn btn-outline-secondary btn-sm" formaction="{{ url_for('admin.mail_test_send') }}">保存して送り先にテストメールを送る</button>
+  </div>
+</form>
+
+<details class="card mb-3" id="mail-log">
+  <summary class="card-body py-2">送信の記録（{{ records|length }} 件）{{ C.tip("直近 50 件。アプリを起動し直すと消えます。") }}</summary>
+  <div class="card-body pt-0">
+    {% if records %}
+    <div class="table-responsive"><table class="table table-sm align-middle mb-0">
+      <thead><tr><th>日時</th><th>種類</th><th>件名</th><th>添付</th><th>結果</th></tr></thead>
+      <tbody>
+      {% for r in records %}
+        <tr><td class="text-nowrap">{{ r.at }}</td><td class="text-nowrap">{{ r.kind }}</td><td>{{ r.subject }}</td><td>{{ r.attachments|join("、") }}</td>
+          <td class="{{ 'text-success' if r.ok else 'text-danger' }}">{{ r.message }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table></div>
+    {% else %}<p class="small text-muted mb-0">まだありません。</p>{% endif %}
+  </div>
+</details>
+{% endblock %}
+''',
     'admin/map_vocab.html': r'''{% extends "base.html" %}
 {% block title %}業務マップの区分{% endblock %}
 {% block content %}
@@ -8879,6 +9339,12 @@ TEMPLATES = {
       <h5 class="card-title">ログインとユーザーIDの照会</h5>
       <p class="small mb-1">{{ auth_status }}</p>
       <p class="small mb-0">{{ ldap_status }}</p>
+    </div></div>
+
+    <div class="card mb-3"><div class="card-body">
+      <h5 class="card-title">メール（手順書の送り先）{{ C.tip("「自動化したい業務の手順書を送る」で送られた手順書を、推進メンバーへメールで届けます。") }}</h5>
+      <p class="small mb-2">{{ mail_status }}</p>
+      <a class="btn btn-sm btn-outline-primary" href="{{ url_for('admin.mail_page') }}"><i class="bi bi-envelope"></i> メール設定</a>
     </div></div>
 
     <div class="card mb-3"><div class="card-body">
@@ -11347,6 +11813,7 @@ TEMPLATES = {
           <input type="text" class="form-control" id="rq-title" placeholder="分かる範囲で（例：日報の実績を集計表に転記する）" maxlength="200" aria-label="業務名">
         </div>
         <div id="rq-dup-note" class="rq-dup d-none"></div>
+        {% if doc %}<div class="rq-doc-entry"><button type="button" class="btn btn-outline-secondary btn-sm" id="rq-doc-open"><i class="bi bi-paperclip"></i> 自動化したい業務の手順書を送る</button>{{ C.tip("手順書（Word・Excel・PowerPoint・PDF など）がある業務は、AI と話さずに手順書を送って依頼できます。推進メンバーが手順書から流れを登録します。") }}</div>{% endif %}
         {% if not ai_enabled %}<div class="alert alert-warning py-2 small mt-2 mb-0">いまは AI の聞き取りを使えないため、登録できません。改善チームに連絡してください。</div>{% endif %}
       </div>
 
@@ -11405,6 +11872,34 @@ TEMPLATES = {
         <div id="rq-dup" class="rq-dup d-none"></div>
       </div>
 
+      {% if doc %}
+      <div id="rq-doc" class="rq-doc d-none">
+        <div class="rq-doc-head"><i class="bi bi-paperclip" aria-hidden="true"></i><span>自動化したい業務の手順書を送る</span>{{ C.tip("推進メンバーが手順書から手順を抜き出して、この業務を登録します。") }}</div>
+        <div class="rq-field" data-key="title"><div class="rq-label"><span>業務名</span><span class="rq-req">必須</span></div><input type="text" class="form-control" id="rq-doc-title" maxlength="200" placeholder="例：日報の実績を集計表に転記する"><div class="rq-err"></div></div>
+        <div class="rq-field" data-key="workers"><div class="rq-label"><span>作業対象者</span><span class="rq-req">必須</span>{{ C.tip("この業務をやっている人（役割と人数）。") }}</div><input type="text" class="form-control" id="rq-doc-workers" maxlength="200" placeholder="例：自分だけ／各班の班長（4人）"><div class="rq-err"></div></div>
+        <div class="rq-field" data-key="frequency"><div class="rq-label"><span>頻度</span><span class="rq-req">必須</span></div><div class="rq-pills" id="rq-doc-frequency"></div><div class="rq-err"></div></div>
+        <div class="rq-field" data-key="duration"><div class="rq-label"><span>1回の時間</span><span class="rq-req">必須</span></div><div class="rq-pills" id="rq-doc-duration"></div><div class="rq-err"></div></div>
+        <div class="rq-field d-none" data-key="shift" id="rq-doc-shift-field"><div class="rq-label"><span>この業務はいつやりますか</span><span class="rq-req">必須</span></div><div class="rq-pills" id="rq-doc-shift"></div><div class="rq-err"></div></div>
+        <div class="rq-field" data-key="wish"><div class="rq-label"><span>この業務をどうしたいですか</span><span class="rq-req">必須</span></div><div class="rq-pills" id="rq-doc-wish"></div><div class="rq-err"></div></div>
+        <div class="rq-field" data-key="files"><div class="rq-label"><span>手順書</span><span class="rq-req">必須</span>{{ C.tip("Word・Excel・PowerPoint・PDF・写真など、形式は問いません。" ~ doc.max_files ~ " 個まで、合計 " ~ doc.max_mb ~ " MB まで。") }}</div>
+          <label class="rq-drop" id="rq-doc-drop"><input type="file" id="rq-doc-files" multiple class="d-none"><i class="bi bi-cloud-arrow-up" aria-hidden="true"></i><span>ここにファイルをドロップするか、クリックして選ぶ</span></label>
+          <ul class="rq-doc-files" id="rq-doc-list"></ul><div class="rq-err"></div></div>
+        <div class="rq-field" data-key="note"><div class="rq-label"><span>補足</span></div><textarea class="form-control" id="rq-doc-note" rows="3" maxlength="2000" placeholder="手順書に書いていないこと・困っていることなど（なくてもかまいません）"></textarea><div class="rq-err"></div></div>
+        <div class="alert alert-danger py-2 small d-none" id="rq-doc-error"></div>
+        <div class="rq-actions">
+          <button type="button" class="btn btn-outline-secondary" id="rq-doc-cancel">やめる</button>
+          <button type="button" class="btn btn-primary btn-lg" id="rq-doc-send"><i class="bi bi-send"></i> 手順書を送る</button>
+        </div>
+      </div>
+      <div id="rq-doc-done" class="rq-result d-none">
+        <div class="rq-check"><i class="bi bi-check-lg"></i></div>
+        <div class="fw-semibold">手順書を送りました</div>
+        <div class="text-muted small mt-1">推進メンバーが手順書から流れを登録します。</div>
+        <div class="text-muted small d-none" id="rq-doc-done-note"></div>
+        <button type="button" class="btn btn-outline-primary mt-3" id="rq-doc-again">続けてほかの業務を登録する</button>
+      </div>
+      {% endif %}
+
       <div id="rq-result" class="rq-result d-none">
         <div class="rq-check"><i class="bi bi-check-lg"></i></div>
         <div class="fw-semibold" id="rq-result-title"></div>
@@ -11453,6 +11948,7 @@ TEMPLATES = {
     emp: {{ emp|tojson }},
     ai: {{ ai_enabled|tojson }},
     prefill: {{ prefill|tojson }},
+    doc: {{ doc|tojson }},
     monthly: {{ monthly|tojson }},
     api: {
       lookup: "{{ url_for('monthly.api_employee', emp_id='') }}",
@@ -11460,7 +11956,8 @@ TEMPLATES = {
       reset: "{{ url_for('survey.api_reset') }}",
       tasks: "{{ url_for('survey.api_task_create') }}",
       intake: "{{ url_for('survey.api_intake') }}",
-      flow: "{{ url_for('survey.api_flow') }}"
+      flow: "{{ url_for('survey.api_flow') }}",
+      procedure: "{{ url_for('survey.api_procedure') }}"
     }
   };
 </script>
@@ -14134,6 +14631,25 @@ summary { transition: color 0.15s ease; }
 .mq-next-tasks span::before { content: "・"; color: var(--ui-text-2); }
 .rq-pick-row { display: flex; gap: 0.5rem; }
 .rq-pick-row .btn { white-space: nowrap; }
+.rq-doc-entry { display: flex; align-items: center; gap: 0.35rem; margin-top: 0.75rem; }
+.rq-doc-head { display: flex; align-items: center; gap: 0.45rem; font-weight: 700; font-size: 1.05rem; margin-bottom: 1rem; }
+.rq-drop { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.3rem; padding: 1.1rem; margin: 0; border: 2px dashed var(--ui-line); border-radius: var(--ui-radius-sm); background: var(--ui-fill); color: var(--ui-text-2); cursor: pointer; text-align: center; transition: border-color 0.15s, background 0.15s; }
+.rq-drop:hover, .rq-drop.is-over { border-color: var(--ui-accent); background: var(--ui-accent-soft); color: var(--ui-accent-text); }
+.rq-drop > .bi { font-size: 1.6rem; }
+.rq-field.is-invalid .rq-drop { border-color: var(--c-red); }
+.rq-doc-files { list-style: none; padding: 0; margin: 0.5rem 0 0; display: flex; flex-direction: column; gap: 0.3rem; }
+.rq-doc-file { display: flex; align-items: center; gap: 0.5rem; padding: 0.35rem 0.5rem; background: var(--ui-surface); border: 1px solid var(--ui-line); border-radius: 8px; }
+.rq-doc-file > .bi { font-size: 1.15rem; color: var(--ui-text-2); }
+.rq-doc-file > .bi-file-earmark-excel { color: #1d7a3b; }
+.rq-doc-file > .bi-file-earmark-word { color: #2b5797; }
+.rq-doc-file > .bi-file-earmark-ppt { color: #c43e1c; }
+.rq-doc-file > .bi-file-earmark-pdf { color: #c0001f; }
+.rq-doc-fname { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rq-doc-fsize { color: var(--ui-text-2); font-size: 0.85rem; white-space: nowrap; }
+.rq-doc-fdel { padding: 0 0.25rem; color: var(--ui-text-2); }
+.rq-doc-total { color: var(--ui-text-2); font-size: 0.85rem; text-align: right; }
+.rq-doc-total.is-over { color: var(--ui-red-text); font-weight: 600; }
+.mail-sample { white-space: pre-wrap; background: var(--ui-fill); padding: 0.6rem 0.75rem; border-radius: var(--ui-radius-sm); font-size: 0.82rem; margin: 0.25rem 0 0; }
 .rq-intake { display: grid; grid-template-columns: 1.1fr 1fr; gap: 1rem; align-items: start; }
 @media (min-width: 1600px) { .rq-intake { grid-template-columns: 1fr 1.35fr; gap: 1.5rem; } }
 .rq-flowpane { position: sticky; top: 72px; background: var(--ui-fill); border-radius: var(--ui-radius); padding: 0.75rem; min-height: 16rem; transition: box-shadow 0.4s; }
@@ -14467,14 +14983,14 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   function empNow() { return empInput.value.trim(); }
 
   // ---------- 2. 登録する業務（AI の聞き取り） ----------
-  var pickBox = $("rq-pick"), intakeBox = $("rq-intake"), finalBox = $("rq-final"), resultBox = $("rq-result");
+  var pickBox = $("rq-pick"), intakeBox = $("rq-intake"), finalBox = $("rq-final"), resultBox = $("rq-result"), docBox = $("rq-doc"), docDoneBox = $("rq-doc-done");
   var msgBox = $("rq-messages"), chipBox = $("rq-chips"), input = $("rq-input"), flowBox = $("rq-flow"), stepsBox = $("rq-steps");
   var titleInput = $("rq-title"), bulkBox = $("rq-bulk"), bulkText = $("rq-bulk-text");
   var conv = null, busy = false, addedIds = [];
   var INPUT_PH = input.placeholder, AI_OFF = "いまは AI の聞き取りを使えません。改善チームに連絡してください";
 
   function showOnly(box) {
-    [pickBox, intakeBox, finalBox, resultBox].forEach(function (b) { b.classList.toggle("d-none", b !== box); });
+    [pickBox, intakeBox, finalBox, resultBox, docBox, docDoneBox].filter(Boolean).forEach(function (b) { b.classList.toggle("d-none", b !== box); });
   }
   function updateActions() {
     if (!pickBox) return;
@@ -15029,6 +15545,140 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   pills($("rq-wish"), O.wishes, true);
   pills($("rq-shift"), O.shift_options, true);
   $("rq-self-label").textContent = O.self_improve_yes;
+
+  // ---------- 自動化したい業務の手順書を送る（メールで推進メンバーへ。AI は使わない） ----------
+  var docFiles = [];
+  function docField(key) { return docBox.querySelector('.rq-field[data-key="' + key + '"]'); }
+  function sizeLabel(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB"; }
+  function docTotal() { return docFiles.reduce(function (a, f) { return a + f.size; }, 0); }
+  function fileIcon(name) {
+    var ext = (String(name).split(".").pop() || "").toLowerCase();
+    if (/^(xls|xlsx|xlsm|xlsb|csv)$/.test(ext)) return "bi-file-earmark-excel";
+    if (/^(doc|docx|docm|rtf)$/.test(ext)) return "bi-file-earmark-word";
+    if (/^(ppt|pptx|pptm)$/.test(ext)) return "bi-file-earmark-ppt";
+    if (ext === "pdf") return "bi-file-earmark-pdf";
+    if (/^(png|jpe?g|gif|bmp|webp|heic)$/.test(ext)) return "bi-file-earmark-image";
+    return "bi-file-earmark";
+  }
+  function renderDocFiles() {
+    var list = $("rq-doc-list");
+    list.innerHTML = "";
+    docFiles.forEach(function (f, i) {
+      var li = el("li", "rq-doc-file");
+      li.appendChild(el("i", "bi " + fileIcon(f.name))).setAttribute("aria-hidden", "true");
+      li.appendChild(el("span", "rq-doc-fname", f.name));
+      li.appendChild(el("span", "rq-doc-fsize", sizeLabel(f.size)));
+      var del = button("btn btn-link btn-sm rq-doc-fdel", "", function () { docFiles.splice(i, 1); renderDocFiles(); });
+      del.setAttribute("aria-label", f.name + " を外す");
+      del.appendChild(el("i", "bi bi-x-lg"));
+      li.appendChild(del);
+      list.appendChild(li);
+    });
+    if (docFiles.length) {
+      var over = docTotal() > CFG.doc.max_mb * 1048576 || docFiles.length > CFG.doc.max_files;
+      list.appendChild(el("li", "rq-doc-total" + (over ? " is-over" : ""), docFiles.length + " 個・合計 " + sizeLabel(docTotal()) + "（" + CFG.doc.max_files + " 個・" + CFG.doc.max_mb + " MB まで）"));
+    }
+    clearError(docField("files"));
+  }
+  function addDocFiles(files) {
+    Array.prototype.forEach.call(files || [], function (f) {
+      if (!docFiles.some(function (x) { return x.name === f.name && x.size === f.size && x.lastModified === f.lastModified; })) docFiles.push(f);
+    });
+    renderDocFiles();
+  }
+  function showDocErrors(errs) {
+    var first = null;
+    Object.keys(errs || {}).forEach(function (k) {
+      var f = docField(k);
+      if (f) { markError(f, errs[k]); first = first || f; }
+    });
+    if (first) first.scrollIntoView({ behavior: "smooth", block: "center" });
+    return !!first;
+  }
+  function openDoc() {
+    docFiles = [];
+    renderDocFiles();
+    docBox.querySelectorAll(".rq-field").forEach(clearError);
+    $("rq-doc-title").value = titleInput.value.trim();
+    $("rq-doc-workers").value = "";
+    $("rq-doc-note").value = "";
+    ["rq-doc-frequency", "rq-doc-duration", "rq-doc-shift", "rq-doc-wish"].forEach(function (id) { setPill($(id), ""); });
+    $("rq-doc-shift-field").classList.toggle("d-none", !shiftWork());
+    $("rq-doc-error").classList.add("d-none");
+    showOnly(docBox);
+    docBox.scrollIntoView({ behavior: "smooth", block: "start" });
+    ($("rq-doc-title").value ? $("rq-doc-workers") : $("rq-doc-title")).focus({ preventScroll: true });
+  }
+  if (CFG.doc && docBox) {
+    pills($("rq-doc-frequency"), O.frequencies, true);
+    pills($("rq-doc-duration"), O.durations, true);
+    pills($("rq-doc-shift"), O.shift_options, true);
+    pills($("rq-doc-wish"), O.wishes, true);
+    $("rq-doc-open").addEventListener("click", async function () {
+      if (!S.respondent) {
+        var ok = await savePerson(true);
+        if (!ok) { toast("先に「基本情報」を入力してください"); return; }
+      }
+      openDoc();
+    });
+    ["rq-doc-title", "rq-doc-workers"].forEach(function (id) { $(id).addEventListener("input", function () { clearError(this.closest(".rq-field")); }); });
+    var drop = $("rq-doc-drop");
+    $("rq-doc-files").addEventListener("change", function () { addDocFiles(this.files); this.value = ""; });
+    ["dragenter", "dragover"].forEach(function (t) { drop.addEventListener(t, function (e) { e.preventDefault(); drop.classList.add("is-over"); }); });
+    ["dragleave", "drop"].forEach(function (t) { drop.addEventListener(t, function () { drop.classList.remove("is-over"); }); });
+    drop.addEventListener("drop", function (e) { e.preventDefault(); addDocFiles(e.dataTransfer && e.dataTransfer.files); });
+    $("rq-doc-cancel").addEventListener("click", function () {
+      titleInput.value = $("rq-doc-title").value.trim() || titleInput.value;  // 書いた業務名は、入力欄に戻しておく
+      showOnly(pickBox);
+      pickBox.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+    $("rq-doc-again").addEventListener("click", function () { backToPick(); });
+    $("rq-doc-send").addEventListener("click", async function () {
+      var btn = this, box = $("rq-doc-error");
+      var v = {
+        title: $("rq-doc-title").value.trim(), workers: $("rq-doc-workers").value.trim(), frequency: pillValue($("rq-doc-frequency")),
+        duration: pillValue($("rq-doc-duration")), shift: shiftWork() ? pillValue($("rq-doc-shift")) : "", wish: pillValue($("rq-doc-wish")), note: $("rq-doc-note").value.trim()
+      };
+      box.classList.add("d-none");
+      docBox.querySelectorAll(".rq-field").forEach(clearError);
+      $("rq-doc-shift-field").classList.toggle("d-none", !shiftWork());  // 基本情報で勤務形態を変えたあとも、そのときの形態で出し分ける
+      var errs = {};
+      if (!v.title) errs.title = "業務名を入れてください";
+      if (!v.workers) errs.workers = "作業対象者を入れてください";
+      ["frequency", "duration", "wish"].forEach(function (k) { if (!v[k]) errs[k] = "選んでください"; });
+      if (shiftWork() && !v.shift) errs.shift = "選んでください";
+      if (!docFiles.length) errs.files = "手順書のファイルを選んでください";
+      else if (docFiles.length > CFG.doc.max_files) errs.files = "ファイルは " + CFG.doc.max_files + " 個までです";
+      else if (docTotal() > CFG.doc.max_mb * 1048576) errs.files = "合計 " + CFG.doc.max_mb + " MB までです（いま " + sizeLabel(docTotal()) + "）";
+      if (showDocErrors(errs)) return;
+      var fd = new FormData();
+      fd.append("emp_id", empNow());
+      Object.keys(v).forEach(function (k) { fd.append(k, v[k]); });
+      docFiles.forEach(function (f) { fd.append("files", f, f.name); });
+      btn.disabled = true;
+      btn.textContent = "送っています…";
+      var j = {}, ok = false;
+      try {
+        var r = await fetch(CFG.api.procedure, { method: "POST", headers: { Accept: "application/json" }, body: fd });
+        ok = r.ok;
+        j = await r.json();
+      } catch (e) { j = {}; }
+      btn.disabled = false;
+      btn.innerHTML = '<i class="bi bi-send"></i> 手順書を送る';
+      if (!ok) {
+        var shown = showDocErrors(j.errors);
+        if (j.message || !shown) {
+          box.textContent = j.message || "送れませんでした。通信を確かめて、もう一度送ってください";
+          box.classList.remove("d-none");
+        }
+        return;
+      }
+      $("rq-doc-done-note").textContent = j.dry_run ? "（いまはテスト送信モードのため、メールは送らずサーバーに残しました）" : "";
+      $("rq-doc-done-note").classList.toggle("d-none", !j.dry_run);
+      showOnly(docDoneBox);
+      docDoneBox.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }
   $("rq-name").addEventListener("input", function () { clearError($("rq-name-field")); });
   $("rq-save-task").addEventListener("click", async function () {
     if (!conv) return;
@@ -15198,6 +15848,7 @@ def create_app(test_config=None):
         SQLALCHEMY_DATABASE_URI="sqlite:///" + db_path,
         SQLALCHEMY_TRACK_MODIFICATIONS=False,
         MAX_CONTENT_LENGTH=2 * 1024 * 1024,
+        MAIL_OUTBOX_DIR=os.path.join(app.instance_path, "mail_outbox"),
     )
     app.json.ensure_ascii = False
     if test_config:
@@ -15237,7 +15888,12 @@ def create_app(test_config=None):
 
     @app.errorhandler(413)
     def too_large(_error):
-        message = "写真が大きすぎます。もう少し小さい写真にしてください" if request.path.endswith("/api/intake") else f"送った内容が大きすぎます（{app.config['MAX_CONTENT_LENGTH'] // (1024 * 1024)}MB まで）"
+        if request.path.endswith("/api/intake"):
+            message = "写真が大きすぎます。もう少し小さい写真にしてください"
+        elif request.path.endswith("/api/procedure"):
+            message = f"手順書が大きすぎます（合計 {mail_settings().max_mb} MB まで）"
+        else:
+            message = f"送った内容が大きすぎます（{app.config['MAX_CONTENT_LENGTH'] // (1024 * 1024)}MB まで）"
         if _wants_json():
             return jsonify({"success": False, "message": message}), 413
         return message, 413

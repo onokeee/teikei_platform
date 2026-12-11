@@ -31,3 +31,26 @@ LDAP_NAME_ATTR = "displayName"
 OPENAI_REASONING_EFFORT = "low"  # "" なら送らない
 OPENAI_MAX_OUTPUT_TOKENS = 4000
 OPENAI_API_TIMEOUT = 90
+
+# ---- メール送信（SMTP）: 「自動化したい業務の手順書を送る」を推進メンバーへメールで届ける ----
+# ここの値は「初期値」で、管理 → メール設定 で保存すると上書きされる（画面で変えられるのはホスト・ポート・タイムアウト・差出人・文面・送り先・テスト送信モード）。
+# 社内リレー（ポート25・暗号化なし・認証なし）が前提。暗号化と認証が要るサーバーのときだけ、SMTP_SECURITY / SMTP_USER / SMTP_PASSWORD をここに書く（画面には出さない）。
+SMTP_HOST = ""
+SMTP_PORT = 25
+SMTP_SECURITY = "none"  # none / starttls / ssl
+SMTP_USER = ""  # 認証が要るサーバーのときだけ
+SMTP_PASSWORD = ""
+SMTP_SENDER = ""  # 差出人アドレス（From）
+SMTP_SENDER_NAME = ""  # 差出人の表示名。空ならポータル名
+SMTP_TIMEOUT = 20
+# 本文の冒頭に必ず入れる断り書き。{app} はポータル名に置き換わる。空にすると付けない
+MAIL_BODY_HEADER = (
+    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+    "このメールは {app} が自動で作成・送信しています。\n"
+    "このメールに返信しても、送信者には届かないことがあります。\n"
+    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+MAIL_SHOW_SENDER = True  # 本文に「送信者（ユーザーID）」の行を入れるか
+MAIL_REQUEST_TO = ""  # 手順書の送り先（推進メンバー）。複数は ; か , で区切る
+MAIL_MAX_ATTACH_MB = 10  # 手順書（添付）の合計の上限（MB）。メールでは約1.4倍になるので、メールサーバーの上限より小さくする
+# True のあいだは実際には送らず、instance/mail_outbox に .eml で残す（既定）。本番の SMTP を設定して届くのを確かめてから False にする
+SMTP_DRY_RUN = True
