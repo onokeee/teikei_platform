@@ -9039,7 +9039,7 @@ TEMPLATES = {
      data-api="{{ url_for('bizmap.api_graph_get') }}">
   <div class="fe-toolbar">
     <div class="fe-title">
-      <strong>{{ kind_label }}</strong> <span class="text-muted">— {{ scope_label }}</span>{{ C.tip("操作:\nドラッグで移動\n文字をダブルクリックで名前を編集\n🔗 で線を引く（相手をクリック。作業どうしは仕事の流れ、作業と情報は情報の流れ。情報どうしは結べません）\n線をクリックで方法・引き継ぎ方・向き・削除\n🎨 で種類・だれ・媒体・色\nShift+ドラッグで範囲選択\n空白をドラッグで画面移動\nホイールで拡大縮小\nDelete で選択を削除") }}
+      <strong>{{ kind_label }}</strong> <span class="text-muted">— {{ scope_label }}</span>{{ C.tip("操作:\n箱をつまんで動かす（何もない所をつまむと画面が動く。ホイールで拡大・縮小）\n箱のふちの ● から引っぱると線を引く（相手の箱の上で離す。何もない所で離すと、そこに新しい箱ができる）\n線をクリックして、端の ● をつまむと別の箱につなぎ替える\n箱をダブルクリックで名前を直す。何もない所をダブルクリックで箱を足す\n箱や線をクリックして Delete で消す\n箱をクリックして ⚙ で種類・だれ・媒体・色。線をクリックで方法・引き継ぎ方・向き\nShift を押しながらつまむと、まとめて選ぶ\n作業どうしは仕事の流れ、作業と情報は情報の流れ。情報どうしは結べません") }}
       <span id="fe-status" class="fe-status text-muted"></span>
     </div>
     <div class="fe-buttons">
@@ -9058,7 +9058,7 @@ TEMPLATES = {
       </div>
       <span class="fe-sep"></span>
       <button type="button" class="btn btn-sm btn-outline-secondary" id="fe-reload" title="登録された業務を取り込み直します（保存した手修正は残ります）">再生成</button>
-      <button type="button" class="btn btn-sm btn-outline-secondary" id="fe-restore" title="削除（非表示）にした自動生成のノード・矢印を戻します">非表示を戻す</button>
+      <button type="button" class="btn btn-sm btn-outline-secondary" id="fe-restore" title="削除（非表示）にした自動生成の箱・矢印を戻します">非表示を戻す</button>
       <button type="button" class="btn btn-sm btn-outline-danger" id="fe-reset" title="手修正をすべて捨てて自動生成に戻します">自動生成に戻す</button>
       <button type="button" class="btn btn-sm btn-outline-success" id="fe-writeback" title="手で引いた矢印や直した業務名を、業務データ（前後の業務・情報の受け取り元・利用者・関わる人）に反映します">業務データに反映</button>
       <button type="button" class="btn btn-sm btn-outline-dark" id="fe-max" title="図を画面いっぱいに表示（Esc で戻る）"><i class="bi bi-arrows-fullscreen"></i> 最大表示</button>
@@ -9066,22 +9066,31 @@ TEMPLATES = {
     </div>
   </div>
   <div class="map-legend fe-kind-legend" id="fe-kind-legend"></div>
-  <div id="fe-mode" class="fe-mode"></div>
   <div class="fe-container" id="fe-container">
+    <div id="fe-mode" class="fe-mode"></div>
     <div class="fe-canvas" id="fe-canvas">
       <svg class="fe-svg" id="fe-svg">
         <defs>
           <marker id="fe-arrow-info" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#5b8def"/></marker>
           <marker id="fe-arrow-work" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#495057"/></marker>
+          <marker id="fe-arrow-temp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#f08c00"/></marker>
         </defs>
         <g id="fe-edges"></g>
         <g id="fe-temp"></g>
       </svg>
       <div id="fe-nodes"></div>
+      <div id="fe-grips"></div>
     </div>
     <div class="fe-selection" id="fe-selection"></div>
+    <div class="fe-popover fe-popover-new" id="fe-new-popover">
+      <div class="fe-pop-title">ここに置く箱</div>
+      <div class="d-flex gap-1">
+        <button type="button" class="btn btn-sm btn-outline-primary flex-fill" data-type="work"><i class="bi bi-square"></i> 作業</button>
+        <button type="button" class="btn btn-sm btn-outline-primary flex-fill" data-type="info"><i class="bi bi-file-earmark"></i> 情報</button>
+      </div>
+    </div>
     <div class="fe-popover" id="fe-node-popover">
-      <div class="fe-pop-title">ノードの設定</div>
+      <div class="fe-pop-title">箱の設定</div>
       <div class="fe-colors">
         {% for c in ['white','red','orange','yellow','green','blue','purple','pink'] %}<span class="fe-color" data-color="{{ c }}" title="{{ c }}"></span>{% endfor %}
         <span class="fe-color fe-color-reset" data-color="" title="元の色に戻す">×</span>
@@ -11713,6 +11722,8 @@ document.addEventListener("DOMContentLoaded", function () {
     container: document.getElementById("fe-container"),
     canvas: document.getElementById("fe-canvas"),
     nodes: document.getElementById("fe-nodes"),
+    grips: document.getElementById("fe-grips"),
+    newPop: document.getElementById("fe-new-popover"),
     edges: document.getElementById("fe-edges"),
     temp: document.getElementById("fe-temp"),
     selection: document.getElementById("fe-selection"),
@@ -11858,8 +11869,10 @@ document.addEventListener("DOMContentLoaded", function () {
   var view = { x: 40, y: 40, zoom: 1 };
   var history = [], historyIndex = -1, MAX_HISTORY = 60;
   var savedSnapshot = null, dirty = false;
-  var selected = [];
-  var drag = null, pan = null, selecting = null, linkSource = null, editingId = null;
+  var selected = [], selectedEdge = null;
+  // いま続いている操作（move: 箱を動かす / pan: 画面を動かす / select: 範囲で選ぶ / link: 線を引く / reattach: 線の端をつなぎ替える）
+  var gesture = null;
+  var linkSource = null, editingId = null, pendingNew = null;
   var popNodeId = null, popEdgeId = null;
 
   function nodeById(id) { for (var i = 0; i < G.nodes.length; i++) if (G.nodes[i].id === id) return G.nodes[i]; return null; }
@@ -11874,6 +11887,11 @@ document.addEventListener("DOMContentLoaded", function () {
     els.zoomLabel.textContent = Math.round(view.zoom * 100) + "%";
   }
   function setMode(text) { els.mode.textContent = text || ""; els.mode.style.display = text ? "block" : "none"; }
+  // 少しのあいだだけ出す案内
+  function flash(text, ms) {
+    setMode(text);
+    setTimeout(function () { if (els.mode.textContent === text) setMode(""); }, ms || 1800);
+  }
   function setStatus(text) { els.status.textContent = text || ""; }
   function newId(prefix) { return prefix + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 7); }
 
@@ -11890,8 +11908,9 @@ document.addEventListener("DOMContentLoaded", function () {
   function restore(snap) {
     var s = JSON.parse(snap);
     G.nodes = s.nodes; G.edges = s.edges; G.suppressed_nodes = s.suppressed_nodes; G.suppressed_edges = s.suppressed_edges;
-    selected = [];
+    selected = []; selectedEdge = null;
     closePopovers();
+    endGesture();
     if (linkSource) cancelLink();
     renderAll();
     updateDirty();
@@ -11926,13 +11945,26 @@ document.addEventListener("DOMContentLoaded", function () {
     if (selected.indexOf(n.id) !== -1) div.classList.add("fe-selected");
     if (linkSource === n.id) div.classList.add("fe-link-source");
 
+    // 箱を選ぶと上に出るボタン（線は、ふちの ● から引く）
     var btns = uiEl("div", "fe-btns");
     if (n.url) btns.appendChild(btn("↗", "案件詳細を開く", "fe-btn-open", function () { window.open(n.url, "_blank"); }));
-    btns.appendChild(btn("🔗", "この箱から矢印を引く", "fe-btn-link", function () { startLink(n.id); }));
-    btns.appendChild(btn("➕", "つながる箱を追加", "fe-btn-add", function () { addChild(n.id); }));
-    btns.appendChild(btn("🎨", "種類・だれ・媒体・色", "fe-btn-color", function (e) { openNodePopover(n.id, e); }));
-    btns.appendChild(btn("✕", n.source === "manual" ? "削除" : "非表示にする", "fe-btn-del", function () { deleteNodes([n.id]); }));
+    btns.appendChild(btn("✎", "名前を直す（箱をダブルクリックでも）", "fe-btn-edit", function () { startEdit(n.id); }));
+    btns.appendChild(btn("⚙", "種類・だれ・媒体・色", "fe-btn-color", function (e) { openNodePopover(n.id, e); }));
+    btns.appendChild(btn("✕", n.source === "manual" ? "削除（Delete）" : "非表示にする（Delete）", "fe-btn-del", function () { deleteNodes([n.id]); }));
     div.appendChild(btns);
+    ["t", "r", "b", "l"].forEach(function (side) {
+      var port = uiEl("span", "fe-port");
+      port.dataset.side = side;
+      port.title = "ここから引っぱると線を引けます（相手の箱の上で離す）";
+      port.addEventListener("pointerdown", function (e) {
+        if (e.button !== 0 || editingId) return;
+        e.preventDefault();
+        e.stopPropagation();
+        beginLink(n.id, e);
+      });
+      port.addEventListener("click", function (e) { e.stopPropagation(); });
+      div.appendChild(port);
+    });
 
     if (showWho(n)) div.appendChild(uiEl("div", "fe-who", n.who));
     var label = uiEl("div", "fe-label");
@@ -11946,26 +11978,32 @@ document.addEventListener("DOMContentLoaded", function () {
     if (n.group_title) div.appendChild(uiEl("div", "fe-sub", n.group_title));
     if (n.text_edited) div.appendChild(uiEl("span", "fe-edited", "✎")).title = "名前を手で修正";
 
-    text.addEventListener("dblclick", function (e) { e.stopPropagation(); startEdit(n.id); });
-    div.addEventListener("mousedown", function (e) {
+    div.addEventListener("dblclick", function (e) {
+      if (editingId === n.id || e.target.closest(".fe-btns, .fe-port")) return;
+      e.stopPropagation();
+      startEdit(n.id);
+    });
+    div.addEventListener("pointerdown", function (e) {
       if (editingId === n.id) return;
       if (e.button !== 0) return;
       if (linkSource) return;
       e.preventDefault();
       e.stopPropagation();
+      closePopovers();
       if (e.shiftKey) { toggleSelect(n.id); return; }
-      if (selected.indexOf(n.id) === -1) selectOnly(n.id);
+      if (selected.indexOf(n.id) === -1 || selectedEdge) selectOnly(n.id);
       var start = toCanvas(e.clientX, e.clientY);
       var origin = {};
       selected.forEach(function (id) { var m = nodeById(id); if (m) origin[id] = { x: m.x, y: m.y }; });
-      drag = { startX: start.x, startY: start.y, origin: origin, moved: false };
+      gesture = { kind: "move", startX: start.x, startY: start.y, origin: origin, moved: false };
+      els.container.classList.add("fe-moving");
     });
+    // ● をクリックしただけのとき（引っぱらなかったとき）は、相手の箱をクリックして線を引く
     div.addEventListener("click", function (e) {
       e.stopPropagation();
       if (linkSource && linkSource !== n.id) { createLink(linkSource, n.id); }
       else if (linkSource === n.id) { cancelLink(); }
     });
-    div.addEventListener("mouseenter", function () { if (linkSource && linkSource !== n.id) drawTempLine(n.id); });
     return div;
   }
 
@@ -11973,7 +12011,7 @@ document.addEventListener("DOMContentLoaded", function () {
     var b = uiEl("button", "fe-btn " + cls, label);
     b.type = "button";
     b.title = title;
-    b.addEventListener("mousedown", function (e) { e.stopPropagation(); e.preventDefault(); });
+    b.addEventListener("pointerdown", function (e) { e.stopPropagation(); e.preventDefault(); });
     b.addEventListener("click", function (e) { e.stopPropagation(); onClick(e); });
     return b;
   }
@@ -12017,7 +12055,7 @@ document.addEventListener("DOMContentLoaded", function () {
       if (!p) return;
       var c = curve(p);
       var type = e.type === "work" ? "work" : "info";
-      var g = svgEl("g", { "class": "fe-edge-group", "data-id": e.id });
+      var g = svgEl("g", { "class": "fe-edge-group" + (e.id === selectedEdge ? " fe-edge-selected" : ""), "data-id": e.id });
       var hit = svgEl("path", { d: c.d, "class": "fe-hit" });
       var path = svgEl("path", { d: c.d, "class": "fe-edge fe-type-" + type + (e.inferred ? " fe-inferred" : "") + (e.source === "manual" ? " fe-src-manual" : "") });
       path.setAttribute("marker-end", "url(#fe-arrow-" + type + ")");
@@ -12043,8 +12081,32 @@ document.addEventListener("DOMContentLoaded", function () {
         }
         g.appendChild(t);
       }
-      g.addEventListener("click", function (ev) { ev.stopPropagation(); openEdgePopover(e.id, ev); });
+      g.addEventListener("click", function (ev) { ev.stopPropagation(); selectEdge(e.id); openEdgePopover(e.id, ev); });
       els.edges.appendChild(g);
+    });
+    drawGrips();
+  }
+
+  // 選んだ線の両端に出す ●（つまんで別の箱の上で離すと、つなぎ替える）
+  function drawGrips() {
+    els.grips.innerHTML = "";
+    var e = selectedEdge ? edgeById(selectedEdge) : null;
+    if (!e) { selectedEdge = null; return; }
+    var a = e.reversed ? e.to : e.from, b = e.reversed ? e.from : e.to;
+    var p = endpoints(a, b);
+    if (!p) return;
+    [["tail", p.x1, p.y1, "線の出どころ"], ["head", p.x2, p.y2, "線の行き先"]].forEach(function (row) {
+      var grip = uiEl("span", "fe-grip fe-grip-" + row[0]);
+      grip.style.left = row[1] + "px";
+      grip.style.top = row[2] + "px";
+      grip.title = row[3] + "。つまんで別の箱の上で離すと、つなぎ替えます";
+      grip.addEventListener("pointerdown", function (ev) {
+        if (ev.button !== 0) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        beginReattach(e.id, row[0]);
+      });
+      els.grips.appendChild(grip);
     });
   }
 
@@ -12061,6 +12123,13 @@ document.addEventListener("DOMContentLoaded", function () {
   function selectOnly(id) {
     selected = id ? [id] : [];
     paintSelection();
+    if (selectedEdge) { selectedEdge = null; drawEdges(); }
+  }
+  function selectEdge(id) {
+    selected = [];
+    paintSelection();
+    selectedEdge = id;
+    drawEdges();
   }
   function toggleSelect(id) {
     var i = selected.indexOf(id);
@@ -12136,14 +12205,21 @@ document.addEventListener("DOMContentLoaded", function () {
     G.edges.push({ id: from + "->" + to, from: from, to: to, label: "", type: type, method: "", handoff: "", show_method: false, inferred: false, source: "manual", reversed: false, label_edited: false });
   }
 
-  function addChild(parentId) {
-    var p = nodeById(parentId), b = bounds(parentId);
-    if (!p || !b) return;
-    var childType = typeOf(p) === "info" ? "work" : "info";
-    var n = addNode(p.x + b.w + 90, p.y, childType, true);  // 箱と線を1回の「元に戻す」で消せるよう、履歴は線を足してから積む
-    pushManualEdge(parentId, n.id, "info");
+  // 新しい箱を置く。fromId があれば、その箱から線でつなぐ（箱と線を1回の「元に戻す」で消せるよう、履歴は線を足してから積む）
+  function addAt(pt, type, fromId) {
+    var p = fromId ? nodeById(fromId) : null;
+    var n = addNode(Math.round(pt.x - 50), Math.round(pt.y - 18), type, true);
+    if (p) pushManualEdge(fromId, n.id, typeOf(p) === "work" && type === "work" ? "work" : "info");
     drawEdges();
     pushHistory();
+  }
+  // 「何を置きますか」（作業か情報か）を、その場所に出す
+  function openNewPopover(ev, pt, fromId) {
+    closePopovers();
+    pendingNew = { x: pt.x, y: pt.y, from: fromId || null };
+    var A = fromId ? bounds(fromId) : null;
+    if (A) drawTemp({ x1: A.cx, y1: A.cy, x2: pt.x, y2: pt.y });
+    placePopover(els.newPop, ev);
   }
 
   // 箱と、その箱につながる線を図から外す（自動生成の箱は非表示の一覧に入れる）
@@ -12171,6 +12247,7 @@ document.addEventListener("DOMContentLoaded", function () {
     if (!e) return;
     if (e.source !== "manual" && G.suppressed_edges.indexOf(id) === -1) G.suppressed_edges.push(id);
     G.edges = G.edges.filter(function (x) { return x.id !== id; });
+    if (selectedEdge === id) selectedEdge = null;
     closePopovers();
     drawEdges();
     pushHistory();
@@ -12193,19 +12270,82 @@ document.addEventListener("DOMContentLoaded", function () {
     pushHistory();
   }
 
+  // ポインターの下にある箱の id（なければ null）
+  function nodeAt(clientX, clientY) {
+    var el = document.elementFromPoint(clientX, clientY);
+    el = el && el.closest ? el.closest(".fe-node") : null;
+    return el && els.nodes.contains(el) ? el.dataset.id : null;
+  }
+  // 線を結べないときの理由（結べるなら ""）。ignoreId は、つなぎ替えている線
+  function linkError(from, to, ignoreId) {
+    var na = nodeById(from), nb = nodeById(to);
+    if (!na || !nb || from === to) return "同じ箱には結べません";
+    if (typeOf(na) === "info" && typeOf(nb) === "info") return "情報どうしは結べません。間に作業を置いてください";
+    var same = false, opposite = false;
+    G.edges.forEach(function (e) {
+      if (e.id === ignoreId) return;
+      var a = e.reversed ? e.to : e.from, b = e.reversed ? e.from : e.to;
+      if (a === from && b === to) same = true;
+      else if (e.id === from + "->" + to) opposite = true;
+    });
+    if (same) return "この矢印はすでにあります";
+    return opposite ? "逆向きの矢印がすでにあります（線をクリックして「向きを反転」で変えられます）" : "";
+  }
+  // 引いている線の行き先の箱に、結べる・結べないの色を付ける
+  function markTarget(id, bad) {
+    els.nodes.querySelectorAll(".fe-link-ok, .fe-link-bad").forEach(function (el) { el.classList.remove("fe-link-ok", "fe-link-bad"); });
+    var el = id ? nodeEl(id) : null;
+    if (el) el.classList.add(bad ? "fe-link-bad" : "fe-link-ok");
+  }
+
   function startLink(id) {
     if (linkSource === id) { cancelLink(); return; }
     linkSource = id;
     els.canvas.classList.add("fe-linking");
     els.nodes.querySelectorAll(".fe-node").forEach(function (el) { el.classList.toggle("fe-link-source", el.dataset.id === id); });
-    var n = nodeById(id);
-    setMode("🔗 「" + (n ? n.text : "") + "」から矢印を引きます。相手の箱をクリック（Esc で中止）");
+  }
+  // ● を押したところから線を引きはじめる
+  function beginLink(id, ev) {
+    closePopovers();
+    if (linkSource) cancelLink();
+    selectOnly(null);
+    startLink(id);
+    gesture = { kind: "link", x0: ev.clientX, y0: ev.clientY, moved: false };
+    setMode("相手の箱の上で離すと線を引きます。何もない所で離すと、新しい箱ができます（Esc で中止）");
+  }
+  // 線の端の ● をつまんで、つなぎ替えはじめる
+  function beginReattach(edgeId, end) {
+    var e = edgeById(edgeId);
+    if (!e) return;
+    var a = e.reversed ? e.to : e.from, b = e.reversed ? e.from : e.to;
+    closePopovers();
+    gesture = { kind: "reattach", edge: edgeId, end: end, fixed: end === "tail" ? b : a };
+    els.canvas.classList.add("fe-linking");
+    var g = els.edges.querySelector('[data-id="' + CSS.escape(edgeId) + '"]');
+    if (g) g.classList.add("fe-edge-moving");
+    els.grips.innerHTML = "";
+    setMode("つなぎ替える先の箱の上で離してください（Esc で中止）");
+  }
+  // 続いている操作をやめる（線を引く・つなぎ替えるの途中なら、仮の線も消す）
+  function endGesture() {
+    var g = gesture;
+    gesture = null;
+    els.container.classList.remove("fe-panning", "fe-moving");
+    els.selection.style.display = "none";
+    if (g && g.kind === "reattach") {
+      els.canvas.classList.remove("fe-linking");
+      els.temp.innerHTML = "";
+      markTarget(null);
+      setMode("");
+      drawEdges();
+    }
   }
 
   function cancelLink() {
     linkSource = null;
     els.canvas.classList.remove("fe-linking");
     els.nodes.querySelectorAll(".fe-link-source").forEach(function (el) { el.classList.remove("fe-link-source"); });
+    markTarget(null);
     els.temp.innerHTML = "";
     setMode("");
   }
@@ -12213,38 +12353,49 @@ document.addEventListener("DOMContentLoaded", function () {
   // 引いている途中の仮の線（p がなければ消すだけ）
   function drawTemp(p) {
     els.temp.innerHTML = "";
-    if (p) els.temp.appendChild(svgEl("path", { d: curve(p).d, "class": "fe-temp-line" }));
-  }
-
-  function drawTempLine(targetId) {
-    if (!linkSource) return;
-    drawTemp(targetId ? endpoints(linkSource, targetId) : null);
-  }
-
-  function drawTempLineTo(canvasPt) {
-    var A = bounds(linkSource);
-    if (A) drawTemp({ x1: A.cx, y1: A.cy, x2: canvasPt.x, y2: canvasPt.y });
+    if (p) els.temp.appendChild(svgEl("path", { d: curve(p).d, "class": "fe-temp-line", "marker-end": "url(#fe-arrow-temp)" }));
   }
 
   function createLink(from, to) {
     var na = nodeById(from), nb = nodeById(to);
     if (!na || !nb) { cancelLink(); return; }
-    if (typeOf(na) === "info" && typeOf(nb) === "info") {
-      setMode("情報どうしは結べません。間に作業を置いてください");
-      setTimeout(cancelLink, 1800);
-      return;
-    }
+    var why = linkError(from, to);
+    cancelLink();
+    if (why) { flash(why, 2600); return; }
     var id = from + "->" + to;
-    if (edgeById(id)) { setMode("この矢印はすでにあります"); setTimeout(cancelLink, 1200); return; }
     var sup = G.suppressed_edges.indexOf(id);
     if (sup !== -1) G.suppressed_edges.splice(sup, 1);
-    var ltype = na && nb && typeOf(na) === "work" && typeOf(nb) === "work" ? "work" : "info";
-    pushManualEdge(from, to, ltype);
-    cancelLink();
+    pushManualEdge(from, to, typeOf(na) === "work" && typeOf(nb) === "work" ? "work" : "info");
+    selected = [];
+    paintSelection();
+    selectedEdge = id;  // 引いた線を選んだままにする（端の ● ですぐつなぎ替えられ、Delete で消せる）
     drawEdges();
     pushHistory();
-    setMode("✅ 矢印を作成しました");
-    setTimeout(function () { if (!linkSource) setMode(""); }, 1500);
+  }
+
+  // 線の端（tail: 出どころ / head: 行き先）を、別の箱につなぎ替える。自動生成の線は非表示にして、同じ中身の手の線に置き換える
+  function reattachEdge(id, end, target) {
+    var e = edgeById(id);
+    if (!e || !nodeById(target)) return false;
+    var a = e.reversed ? e.to : e.from, b = e.reversed ? e.from : e.to;
+    var from = end === "tail" ? target : a, to = end === "head" ? target : b;
+    if (from === a && to === b) return false;
+    var why = linkError(from, to, id);
+    if (why) { flash(why, 2600); return false; }
+    var work = typeOf(nodeById(from)) === "work" && typeOf(nodeById(to)) === "work";
+    var moved = { id: from + "->" + to, from: from, to: to, label: e.label || "", type: work ? "work" : "info", method: "", handoff: "", show_method: false,
+      inferred: false, source: "manual", reversed: false, label_edited: !!e.label_edited };
+    if ((e.type === "work") === work) {  // 線の種類が変わらなければ、方法・引き継ぎ方もそのまま持っていく
+      moved.method = e.method || ""; moved.show_method = !!e.show_method; moved.method_edited = !!e.method_edited;
+      moved.handoff = e.handoff || ""; moved.handoff_edited = !!e.handoff_edited;
+    }
+    if (e.source !== "manual" && G.suppressed_edges.indexOf(e.id) === -1) G.suppressed_edges.push(e.id);
+    G.edges = G.edges.filter(function (x) { return x !== e; });
+    var sup = G.suppressed_edges.indexOf(moved.id);
+    if (sup !== -1) G.suppressed_edges.splice(sup, 1);
+    G.edges.push(moved);
+    selectedEdge = moved.id;
+    return true;
   }
 
   function placePopover(pop, ev) {
@@ -12260,8 +12411,10 @@ document.addEventListener("DOMContentLoaded", function () {
     if (a && (a === els.whoInput || a === els.edgeLabel)) a.blur();
     els.nodePop.classList.remove("fe-show");
     els.edgePop.classList.remove("fe-show");
+    els.newPop.classList.remove("fe-show");
     wbPop.classList.remove("fe-show");
     popNodeId = null; popEdgeId = null;
+    if (pendingNew) { pendingNew = null; els.temp.innerHTML = ""; }
   }
   function fillSelect(sel, first, rows) {
     sel.innerHTML = "";
@@ -12400,7 +12553,14 @@ document.addEventListener("DOMContentLoaded", function () {
   document.getElementById("fe-edge-close").addEventListener("click", closePopovers);
   els.edgeLabel.addEventListener("change", function () { if (popEdgeId) setEdgeLabel(popEdgeId, els.edgeLabel.value.trim()); });
   els.edgeLabel.addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); setEdgeLabel(popEdgeId, els.edgeLabel.value.trim()); closePopovers(); } });
-  [els.nodePop, els.edgePop].forEach(function (p) { p.addEventListener("mousedown", function (e) { e.stopPropagation(); }); });
+  [els.nodePop, els.edgePop, els.newPop].forEach(function (p) { p.addEventListener("pointerdown", function (e) { e.stopPropagation(); }); });
+  els.newPop.querySelectorAll("[data-type]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      var pn = pendingNew;
+      closePopovers();
+      if (pn) addAt(pn, b.dataset.type, pn.from);
+    });
+  });
 
   function nodeSizes() {
     var sizes = {};
@@ -12474,57 +12634,106 @@ document.addEventListener("DOMContentLoaded", function () {
     applyView();
   }
 
-  els.container.addEventListener("mousedown", function (e) {
+  function isEmpty(target) { return target === els.container || target === els.canvas || target === els.nodes || target === els.grips || target.id === "fe-svg"; }
+  els.container.addEventListener("pointerdown", function (e) {
     if (e.button !== 0) return;
-    var empty = e.target === els.container || e.target === els.canvas || e.target === els.nodes || e.target.id === "fe-svg";
-    if (!empty) return;
+    if (!isEmpty(e.target)) return;
     closePopovers();
     if (linkSource) { cancelLink(); return; }
     var r = els.container.getBoundingClientRect();
     if (e.shiftKey) {
-      selecting = { x0: e.clientX - r.left, y0: e.clientY - r.top };
+      gesture = { kind: "select", x0: e.clientX - r.left, y0: e.clientY - r.top };
       els.selection.style.display = "block";
-      els.selection.style.left = selecting.x0 + "px"; els.selection.style.top = selecting.y0 + "px";
+      els.selection.style.left = gesture.x0 + "px"; els.selection.style.top = gesture.y0 + "px";
       els.selection.style.width = "0px"; els.selection.style.height = "0px";
       e.preventDefault();
     } else {
       selectOnly(null);
-      pan = { startX: e.clientX, startY: e.clientY, vx: view.x, vy: view.y };
+      gesture = { kind: "pan", startX: e.clientX, startY: e.clientY, vx: view.x, vy: view.y };
       els.container.classList.add("fe-panning");
     }
   });
+  // 何もない所をダブルクリックすると、そこに箱を足す
+  els.container.addEventListener("dblclick", function (e) {
+    if (!isEmpty(e.target) || linkSource) return;
+    openNewPopover(e, toCanvas(e.clientX, e.clientY), null);
+  });
 
-  document.addEventListener("mousemove", function (e) {
-    if (drag) {
+  // 引いている線を、ポインターの位置（箱の上ならその箱）まで描く
+  function trackLine(e, from, to, ignoreId) {
+    var t = nodeAt(e.clientX, e.clientY), pt = toCanvas(e.clientX, e.clientY);
+    var fixed = from || to, ok = !!t && t !== fixed;
+    var bad = ok ? linkError(from || t, to || t, ignoreId) : "";
+    markTarget(ok ? t : null, bad);
+    if (ok) { drawTemp(endpoints(from || t, to || t)); return; }
+    var F = bounds(fixed);
+    if (F) drawTemp(from ? { x1: F.cx, y1: F.cy, x2: pt.x, y2: pt.y } : { x1: pt.x, y1: pt.y, x2: F.cx, y2: F.cy });
+  }
+
+  document.addEventListener("pointermove", function (e) {
+    var g = gesture;
+    if (g && g.kind === "move") {
       var p = toCanvas(e.clientX, e.clientY);
-      var dx = p.x - drag.startX, dy = p.y - drag.startY;
-      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) drag.moved = true;
-      Object.keys(drag.origin).forEach(function (id) {
+      var dx = p.x - g.startX, dy = p.y - g.startY;
+      if (Math.abs(dx) > 1 || Math.abs(dy) > 1) g.moved = true;
+      Object.keys(g.origin).forEach(function (id) {
         var n = nodeById(id);
-        if (n) { n.x = Math.round(drag.origin[id].x + dx); n.y = Math.round(drag.origin[id].y + dy); }
+        if (n) { n.x = Math.round(g.origin[id].x + dx); n.y = Math.round(g.origin[id].y + dy); }
       });
-      updateNodePositions(Object.keys(drag.origin));
+      updateNodePositions(Object.keys(g.origin));
       drawEdges();
-    } else if (pan) {
-      view.x = pan.vx + (e.clientX - pan.startX);
-      view.y = pan.vy + (e.clientY - pan.startY);
+    } else if (g && g.kind === "pan") {
+      view.x = g.vx + (e.clientX - g.startX);
+      view.y = g.vy + (e.clientY - g.startY);
       applyView();
-    } else if (selecting) {
+    } else if (g && g.kind === "select") {
       var r = els.container.getBoundingClientRect();
       var x = e.clientX - r.left, y = e.clientY - r.top;
-      var rect = { left: Math.min(selecting.x0, x), top: Math.min(selecting.y0, y), right: Math.max(selecting.x0, x), bottom: Math.max(selecting.y0, y) };
+      var rect = { left: Math.min(g.x0, x), top: Math.min(g.y0, y), right: Math.max(g.x0, x), bottom: Math.max(g.y0, y) };
       els.selection.style.left = rect.left + "px"; els.selection.style.top = rect.top + "px";
       els.selection.style.width = (rect.right - rect.left) + "px"; els.selection.style.height = (rect.bottom - rect.top) + "px";
       selectInRect(rect);
-    } else if (linkSource && !e.target.closest(".fe-node")) {
-      drawTempLineTo(toCanvas(e.clientX, e.clientY));
+    } else if (g && g.kind === "reattach") {
+      trackLine(e, g.end === "head" ? g.fixed : null, g.end === "tail" ? g.fixed : null, g.edge);
+    } else if (linkSource && !pendingNew) {
+      if (g && g.kind === "link" && Math.abs(e.clientX - g.x0) + Math.abs(e.clientY - g.y0) > 4) g.moved = true;
+      trackLine(e, linkSource, null);
     }
   });
 
-  document.addEventListener("mouseup", function () {
-    if (drag) { if (drag.moved) pushHistory(); drag = null; }
-    if (pan) { pan = null; els.container.classList.remove("fe-panning"); }
-    if (selecting) { selecting = null; els.selection.style.display = "none"; }
+  document.addEventListener("pointerup", function (e) {
+    var g = gesture;
+    if (!g) return;
+    if (g.kind === "move") { endGesture(); if (g.moved) pushHistory(); return; }
+    if (g.kind === "pan" || g.kind === "select") { endGesture(); return; }
+    var target = nodeAt(e.clientX, e.clientY), under = document.elementFromPoint(e.clientX, e.clientY);
+    if (g.kind === "reattach") {
+      endGesture();  // 仮の線と案内を消してから、つなぎ替える（結べない理由の案内を残すため）
+      if (target && target !== g.fixed && reattachEdge(g.edge, g.end, target)) { drawEdges(); pushHistory(); }
+      return;
+    }
+    // link: ● から線を引いていた
+    gesture = null;
+    if (!g.moved) {  // ● をクリックしただけ → 相手の箱をクリックして結ぶ
+      setMode("相手の箱をクリックすると線を引きます（Esc で中止）");
+      return;
+    }
+    var src = linkSource;
+    if (target && target !== src) { createLink(src, target); return; }
+    cancelLink();
+    if (target || !under || !els.container.contains(under) || under.closest(".fe-popover")) return;
+    // 何もない所で離した → そこに新しい箱を作ってつなぐ（情報からは作業だけ。作業からは、作業か情報かを選ぶ）
+    var pt = toCanvas(e.clientX, e.clientY), from = nodeById(src);
+    if (!from) return;
+    if (typeOf(from) === "info") addAt(pt, "work", src);
+    else openNewPopover(e, pt, src);
+  });
+  document.addEventListener("pointercancel", function () {
+    if (!gesture) return;
+    var g = gesture;
+    endGesture();
+    if (g.kind === "link") cancelLink();
+    if (g.kind === "move" && g.moved) pushHistory();
   });
 
   els.container.addEventListener("wheel", function (e) {
@@ -12539,10 +12748,13 @@ document.addEventListener("DOMContentLoaded", function () {
     if (typing) return;
     if (ctrl === "z" && !e.shiftKey) { e.preventDefault(); undo(); }
     else if (ctrl === "y" || (ctrl === "z" && e.shiftKey)) { e.preventDefault(); redo(); }
-    else if (e.key === "Delete" || e.key === "Backspace") { if (selected.length) { e.preventDefault(); deleteNodes(selected); } }
+    else if (e.key === "Delete" || e.key === "Backspace") {
+      if (selected.length) { e.preventDefault(); deleteNodes(selected); }
+      else if (selectedEdge) { e.preventDefault(); deleteEdge(selectedEdge); }
+    }
     else if (e.key === "Escape") {
-      if (!linkSource && !app.querySelector(".fe-popover.fe-show") && app.classList.contains("is-max") && !document.fullscreenElement) setMax(false);
-      cancelLink(); closePopovers(); selectOnly(null);
+      if (!linkSource && !gesture && !app.querySelector(".fe-popover.fe-show") && app.classList.contains("is-max") && !document.fullscreenElement) setMax(false);
+      endGesture(); cancelLink(); closePopovers(); selectOnly(null);
     }
   });
 
@@ -12601,7 +12813,8 @@ document.addEventListener("DOMContentLoaded", function () {
     }
     G = { nodes: data.nodes || [], edges: data.edges || [], suppressed_nodes: data.suppressed_nodes || [], suppressed_edges: data.suppressed_edges || [] };
     meta = data.meta || {};
-    selected = [];
+    selected = []; selectedEdge = null;
+    endGesture();
     cancelLink();
     closePopovers();
     G.nodes.forEach(function (n) { if (n.x === null || n.x === undefined) { n.x = 0; n.y = 0; } });
@@ -12720,7 +12933,7 @@ document.addEventListener("DOMContentLoaded", function () {
   document.getElementById("fe-writeback").addEventListener("click", openWriteback);
   wbApply.addEventListener("click", applyWriteback);
   document.getElementById("fe-wb-close").addEventListener("click", function () { wbPop.classList.remove("fe-show"); });
-  wbPop.addEventListener("mousedown", function (e) { e.stopPropagation(); });
+  wbPop.addEventListener("pointerdown", function (e) { e.stopPropagation(); });
 
   document.getElementById("fe-save").addEventListener("click", save);
   els.undo.addEventListener("click", undo);
@@ -13093,10 +13306,11 @@ body.flow-max-open { overflow: hidden; }
 .fe-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; }
 .fe-sep { width: 1px; height: 1.4rem; background: #dee2e6; margin: 0 0.2rem; }
 .fe-status { font-size: 0.8rem; margin-left: 0.6rem; }
-.fe-mode { display: none; font-size: 0.85rem; background: #e7f1ff; color: #052c65; border: 1px solid #b6d4fe; border-radius: 0.4rem; padding: 0.25rem 0.6rem; margin-bottom: 0.3rem; }
+.fe-mode { display: none; position: absolute; left: 50%; top: 10px; z-index: 60; transform: translateX(-50%); max-width: calc(100% - 24px); font-size: 0.85rem; background: #e7f1ff; color: #052c65; border: 1px solid #b6d4fe; border-radius: 999px; padding: 0.25rem 0.9rem; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12); pointer-events: none; }
 .fe-container { position: relative; flex: 1; overflow: hidden; border: 1px solid #dee2e6; border-radius: 0.5rem; background: #fff;
   background-image: linear-gradient(#f1f3f5 1px, transparent 1px), linear-gradient(90deg, #f1f3f5 1px, transparent 1px); background-size: 24px 24px; cursor: grab; }
-.fe-container.fe-panning { cursor: grabbing; }
+.fe-container { touch-action: none; }
+.fe-container.fe-panning, .fe-container.fe-moving, .fe-container.fe-moving .fe-node { cursor: grabbing; }
 .fe-canvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
 .fe-canvas.fe-linking .fe-node { cursor: crosshair; }
 .fe-svg { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
@@ -13104,6 +13318,22 @@ body.flow-max-open { overflow: hidden; }
 .fe-hit { fill: none; stroke: transparent; stroke-width: 16px; }
 .fe-edge { fill: none; stroke: #0d6efd; stroke-width: 2px; }
 .fe-edge-group:hover .fe-edge { stroke-width: 3.5px; }
+.fe-edge-selected .fe-edge { stroke: #f08c00 !important; stroke-width: 3.5px; }
+.fe-edge-moving { opacity: 0.25; }
+#fe-grips { position: absolute; left: 0; top: 0; }
+.fe-grip { position: absolute; z-index: 9; width: 16px; height: 16px; margin: -8px 0 0 -8px; border: 3px solid #f08c00; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3); cursor: grab; touch-action: none; }
+.fe-grip:hover { transform: scale(1.25); }
+.fe-port { display: none; position: absolute; z-index: 8; width: 14px; height: 14px; border: 2px solid #0d6efd; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25); cursor: crosshair; touch-action: none; }
+.fe-port:hover { background: #0d6efd; transform: scale(1.3); }
+.fe-port[data-side="t"] { left: calc(50% - 7px); top: -9px; }
+.fe-port[data-side="b"] { left: calc(50% - 7px); bottom: -9px; }
+.fe-port[data-side="l"] { left: -9px; top: calc(50% - 7px); }
+.fe-port[data-side="r"] { right: -9px; top: calc(50% - 7px); }
+.fe-node:hover .fe-port, .fe-node.fe-selected .fe-port { display: block; }
+.fe-canvas.fe-linking .fe-port, .fe-container.fe-moving .fe-port, .fe-container.fe-panning .fe-port { display: none; }
+.fe-node.fe-link-ok { outline: 3px solid rgba(13, 110, 253, 0.6); outline-offset: 2px; }
+.fe-node.fe-link-bad { outline: 3px solid rgba(220, 53, 69, 0.6); outline-offset: 2px; cursor: not-allowed; }
+.fe-popover-new { width: 190px; }
 .fe-edge.fe-type-info { stroke: #5b8def; stroke-width: 1.6px; }
 .fe-edge.fe-type-work { stroke: #495057; stroke-width: 2.6px; }
 .fe-edge.fe-inferred { stroke-dasharray: 6 4; }
@@ -13121,7 +13351,7 @@ body.flow-max-open { overflow: hidden; }
 .same-table td { vertical-align: middle; }
 .mg, .mg .fl { color: #9aa0a6; }
 .fe-edge-label .fe-edge-guess { fill: #9aa0a6; }
-.fe-temp-line { fill: none; stroke: #60a5fa; stroke-width: 2px; stroke-dasharray: 4 4; }
+.fe-temp-line { fill: none; stroke: #f08c00; stroke-width: 2.5px; stroke-dasharray: 5 4; }
 #fe-nodes { position: absolute; left: 0; top: 0; }
 .fe-node { position: absolute; width: max-content; min-width: 90px; max-width: 150px; padding: 6px 10px; border: 2px solid var(--fe-stroke, #0d6efd); border-radius: 8px; background: var(--fe-fill, #fff);
   font-size: 13px; line-height: 1.3; text-align: center; cursor: move; user-select: none; box-shadow: 0 2px 4px rgba(0,0,0,0.08); isolation: isolate; }
@@ -13141,8 +13371,9 @@ body.flow-max-open { overflow: hidden; }
 .fe-node .fe-text.fe-editing { outline: 1px solid #0d6efd; background: #fff; cursor: text; user-select: text; }
 .fe-node .fe-sub { font-size: 10px; color: #6c757d; margin-top: 2px; }
 .fe-node .fe-edited { position: absolute; right: 3px; bottom: 1px; font-size: 9px; color: #6f42c1; }
-.fe-btns { display: none; position: absolute; top: -26px; left: 50%; transform: translateX(-50%); gap: 3px; white-space: nowrap; z-index: 7; }
-.fe-node:hover .fe-btns, .fe-node.fe-selected .fe-btns { display: flex; }
+.fe-btns { display: none; position: absolute; top: -34px; left: 50%; transform: translateX(-50%); gap: 3px; white-space: nowrap; z-index: 7; }
+.fe-node.fe-selected .fe-btns { display: flex; }
+.fe-canvas.fe-linking .fe-btns, .fe-container.fe-moving .fe-btns { display: none; }
 .fe-btn { width: 22px; height: 22px; border: 1px solid #ced4da; border-radius: 50%; background: #fff; font-size: 11px; line-height: 1; padding: 0; cursor: pointer; box-shadow: 0 1px 2px rgba(0,0,0,0.15); }
 .fe-btn:hover { transform: scale(1.1); }
 .fe-btn-del { color: #dc3545; }
