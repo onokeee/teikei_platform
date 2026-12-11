@@ -128,7 +128,7 @@ ECRS = [
 
 # ---- 活動状況（製造部全体に公開する、案件の進み具合）----
 STAGES = [
-    ("start", "開始", "自動化アイテムの登録を受け付け、活動状況に載せる", ""),
+    ("start", "開始", "自動化したい業務の登録を受け付け、活動状況に載せる", ""),
     ("request", "要求定義", "何に困っていて、何を実現したいかを本人と整理する", "手順1・2（アウトプットの確認・目的の明確化）"),
     ("spec", "要件定義", "ECRSで業務を最適化し、残る作業の仕様を決める", "手順3（ECRSによる最適化）"),
     ("build", "作成", "ツール・仕組みを作る。自主改善の案件は改善チームが伴走する", "手順4・5（自動化・高度化）"),
@@ -199,7 +199,7 @@ MONTHLY_KPI_LABELS = {
     "hours": "推計 月間時間",
     "trend": "減った率・増えた率",
     "wants": "自動化したい率",
-    "wants_tasks": "挙げられた業務（自動化アイテム登録へ誘導）",
+    "wants_tasks": "挙げられた業務（「自動化したい業務を登録」へ誘導）",
     "stance": "依頼したい率・一緒に取り組みたい率・自分で取り組みたい率",
     "new_tasks": "新規業務の件数",
     "task_names": "挙げられた定型・定期業務",
@@ -217,7 +217,7 @@ MONTHLY_KPI = {
 }
 
 
-# ===== 自動化アイテム登録（1画面）のフォーム定義 =====
+# ===== 自動化したい業務を登録（1画面）のフォーム定義 =====
 PERSON_FIELDS = [
     {"key": "emp_id", "type": "text", "label": "ユーザーID", "required": True, "lookup": True, "placeholder": "例：E001"},
     {"key": "workplace_id", "type": "select", "label": "Gr・役割", "required": True, "options": "workplaces"},
@@ -1273,7 +1273,7 @@ def suggest_actions(limit=10):
     quiet = [w["workplace"].name for w in workplace_stats() if not w["ever_answered"]]
     if quiet:
         add("回答促進", f"まだ回答のないGr・役割: {'、'.join(quiet)}",
-            "月次アンケートの回答も自動化アイテムの登録もまだありません。推進メンバーからそのGr・役割の人に声をかけ、回答をお願いしてください。")
+            "月次アンケートの回答も自動化したい業務の登録もまだありません。推進メンバーからそのGr・役割の人に声をかけ、回答をお願いしてください。")
 
     return suggestions[:limit]
 
@@ -1500,7 +1500,7 @@ def _transition(prev_rs, rs, of, order):
     return {"labels": used, "rows": [[counts.get((a, b), 0) for b in used] for a in used]}
 
 def survey_mentioned_tasks(rs, limit=SURVEY_TASK_ROWS):
-    """回答で挙げられた業務名（行っている・なくしたい）。人数・なくしたい人数・挙げた月数・主な Gr・役割・自動化アイテム登録の有無"""
+    """回答で挙げられた業務名（行っている・なくしたい）。人数・なくしたい人数・挙げた月数・主な Gr・役割・登録の有無"""
     vocab = map_vocab()
     registered = {k for t in Task.query.all() for k in task_name_keys(t, vocab)}
     found = {}
@@ -4761,7 +4761,7 @@ def _call_ai(system, user_input, tools=None, handlers=None):
     return _ai_turn(messages)[0]
 
 
-# ----- 自動化アイテム登録: 聞き取りの会話と、その結果からの登録内容・ECRS の案 -----
+# ----- 自動化したい業務を登録: 聞き取りの会話と、その結果からの登録内容・ECRS の案 -----
 # ----- AI の聞き取りの設定（管理メニューで変えられる。指示書はここから組み立てる） -----
 INTAKE_CONFIG_KEY = "intake_config"
 INTAKE_RULE_LIMITS = {"max_questions": (1, 20), "step_limit": (3, 30), "min_steps": (1, 30), "reply_chars": (20, 200), "chips_min": (1, 10), "chips_max": (1, 10)}
@@ -6157,7 +6157,7 @@ def ai_suggest():
         flash(f"AIが {len(result)} 件の提案を生成しました。", "success")
     return redirect(url_for("main.index"))
 
-# ===== 画面: 自動化アイテム登録（1画面・JSON API） =====
+# ===== 画面: 自動化したい業務を登録（1画面・JSON API） =====
 bp_survey = Blueprint("survey", __name__, url_prefix="/survey")
 
 
@@ -7309,7 +7309,7 @@ def add_workplace():
         flash("Gr・役割を追加しました。", "success")
     return redirect(url_for("admin.index"))
 
-_WORKPLACE_USERS = (("業務", "件", Task), ("月次の回答", "件", MonthlyResponse), ("対象者", "人", Employee), ("「自動化アイテム登録」の回答者", "人", Respondent))
+_WORKPLACE_USERS = (("業務", "件", Task), ("月次の回答", "件", MonthlyResponse), ("対象者", "人", Employee), ("「自動化したい業務を登録」の回答者", "人", Respondent))
 
 
 def _workplace_usage():
@@ -7356,10 +7356,10 @@ MEMBER_COLUMNS = [
     ("team", "班", ""),
     ("skills", "使える技術", ""),
     ("learn", "学びたい技術", ""),
-    ("tasks", "自動化アイテム（件）", ""),
-    ("task_names", "自動化アイテム名", "登録した自動化アイテムすべて（登録した順）。名前を押すと案件詳細を開きます。"),
-    ("checked", "一緒にやってみたい（件）", f"「自動化アイテム登録」で「{SELF_IMPROVE_YES}」にチェックした自動化アイテムの数"),
-    ("accompanied", "伴走（件）", "担当区分が「自主改善」の自動化アイテムのうち、開始より先に進んだか、改善チームが手を付けたものの数"),
+    ("tasks", "自動化したい業務（件）", ""),
+    ("task_names", "自動化したい業務名", "登録した業務すべて（登録した順）。名前を押すと案件詳細を開きます。"),
+    ("checked", "一緒にやってみたい（件）", f"「自動化したい業務を登録」で「{SELF_IMPROVE_YES}」にチェックした業務の数"),
+    ("accompanied", "伴走（件）", "担当区分が「自主改善」の業務のうち、開始より先に進んだか、改善チームが手を付けたものの数"),
     ("answers", "月次の回答数", ""),
     ("stance", "月次：改善の進め方（最新）", "月次アンケートの「" + next(q["text"] for q in MONTHLY_CORE_QUESTIONS if q["key"] == "stance") + "」の、空でない直近の答え"),
     ("stance_month", "月次：進め方を答えた月", ""),
@@ -7437,7 +7437,7 @@ def delete_employee(employee_id):
     key = emp_key(e.emp_id)
     has_tasks = any(emp_key(r.emp_id) == key and r.tasks for r in Respondent.query.all())
     if has_tasks or any(emp_key(x) == key for (x,) in db.session.query(MonthlyResponse.emp_id).distinct().all()):
-        flash(f"{e.emp_id} は月次アンケートの回答か自動化アイテムの登録があるため削除できません（削除しても次の起動で一覧に戻ります）。回答率の分母から外すときは「対象外」にチェックしてください。", "warning")
+        flash(f"{e.emp_id} は月次アンケートの回答か自動化したい業務の登録があるため削除できません（削除しても次の起動で一覧に戻ります）。回答率の分母から外すときは「対象外」にチェックしてください。", "warning")
         return redirect(url_for("admin.employees"))
     db.session.delete(e)
     db.session.commit()
@@ -7481,7 +7481,7 @@ def map_vocab_try():
         "handoff": vocab["handoff"][handoff]["label"] if handoff in vocab["handoff"] else "（決まらない）",
     })
 
-# ----- AI の聞き取り（自動化アイテム登録）の設定 -----
+# ----- AI の聞き取り（自動化したい業務を登録）の設定 -----
 def _intake_choices():
     return {"fixed_keys": [k for k, *_rest in INTAKE_ITEMS], "labels": {k: label for k, label, *_rest in INTAKE_ITEMS},
             "fixed_chips": {k: list(v) for k, v in INTAKE_FIXED_CHIPS.items()}, "when": [list(x) for x in INTAKE_WHEN],
@@ -8018,7 +8018,7 @@ MEMBER_STATUS_TEXT = {"yes": "回答", "no": "未回答", "out": "対象外", "b
 
 def export_members():
     rows_m, periods, _stats, _active = _member_payload()
-    header = ["ユーザーID", "氏名", "Gr・役割", "勤務形態", "班", "対象", "対象外にした日", "人財一覧に載った日", "自動化アイテム（件）", "月次の回答数（回）"] + [f"{p[:4]}年{int(p[5:])}月" for p in periods]
+    header = ["ユーザーID", "氏名", "Gr・役割", "勤務形態", "班", "対象", "対象外にした日", "人財一覧に載った日", "自動化したい業務（件）", "月次の回答数（回）"] + [f"{p[:4]}年{int(p[5:])}月" for p in periods]
     rows = []
     for r in rows_m:
         e = r["emp"]
@@ -8032,7 +8032,7 @@ def _target_names(p, label):
     return "・".join(x["task"].name for x in p["target_tasks"] if x["label"] == label)
 
 def export_respondents():
-    header = ["ユーザーID", "氏名", "Gr・役割", "勤務形態", "班", "自分で改善したい", "意欲（自動化アイテム登録）", C.SELF_IMPROVE_LATER_ASK, C.ASSIGNMENT_REVIEW,
+    header = ["ユーザーID", "氏名", "Gr・役割", "勤務形態", "班", "自分で改善したい", "意欲（自動化したい業務を登録）", C.SELF_IMPROVE_LATER_ASK, C.ASSIGNMENT_REVIEW,
               "月次の進め方（空でない直近の答え）", "その月度", f"その月度が{C.STANCE_MONTHS}か月より前", "月次で自分で・一緒にと答えた回数",
               "使える技術", "学びたい技術", "登録業務数", "月間時間(分)", "一緒にやってみたい業務数", f"{C.BUILD_STAGE_SELF}の業務", "希望の業務"]
     mark = lambda v: "○" if v else ""
@@ -8182,7 +8182,7 @@ TEMPLATES = {
 <div class="dropdown-menu member-filter-menu">{% for value, text in options %}<label class="form-check"><input class="form-check-input" type="checkbox" value="{{ value }}"{% if value in selected %} checked{% endif %}><span class="form-check-label">{{ text }}</span></label>{% endfor %}<button type="button" class="btn btn-link btn-sm p-0 member-filter-clear">すべて表示</button></div></div></th>{% endmacro %}
 <div class="d-flex flex-wrap justify-content-between align-items-end gap-2 mb-3">
   <div>
-    <h2 class="mb-1">人財一覧{{ C.tip("月次アンケートか「自動化アイテム登録」に一度でも回答した人が、ユーザーIDごとに1行で自動で載ります。一人ひとりの回答の中身を1列に1つずつ出しているので、列名で並べ替え、見出しの下の欄で絞り込んで、目的に合わせて人を探してください（出す列は「表示する列」で選べます）。退職や他部門への異動で回答率の分母から外す人は「対象外」にチェックします。") }}</h2>
+    <h2 class="mb-1">人財一覧{{ C.tip("月次アンケートか「自動化したい業務を登録」に一度でも回答した人が、ユーザーIDごとに1行で自動で載ります。一人ひとりの回答の中身を1列に1つずつ出しているので、列名で並べ替え、見出しの下の欄で絞り込んで、目的に合わせて人を探してください（出す列は「表示する列」で選べます）。退職や他部門への異動で回答率の分母から外す人は「対象外」にチェックします。") }}</h2>
   </div>
 </div>
 
@@ -8248,14 +8248,14 @@ TEMPLATES = {
     {% endfor %}
     </tbody>
     <tfoot><tr>
-      <th colspan="{{ C.MEMBER_COLUMNS|length }}" class="text-end">回答 ／ 対象（回答率）{{ C.tip("この行の「回答 ／ 対象」は、その月に回答した対象者の数と対象者の数で、アンケート結果分析・ダッシュボードの回答率と同じ数え方です（絞り込んだときは、表示している人だけで数えます）。月末時点で「対象外」にチェックしている人は、その月の分母にも分子にも入りません（今月は今のチェックで数えます）。チェックを外すと外した月から分母に戻り、それより前の月は月末時点の状態のまま残ります。対象外の人は回答できません。削除できるのは、まだ回答も自動化アイテムの登録もない人だけです。") }}<span class="d-block fw-normal text-muted" id="member-stat-note"></span></th>
+      <th colspan="{{ C.MEMBER_COLUMNS|length }}" class="text-end">回答 ／ 対象（回答率）{{ C.tip("この行の「回答 ／ 対象」は、その月に回答した対象者の数と対象者の数で、アンケート結果分析・ダッシュボードの回答率と同じ数え方です（絞り込んだときは、表示している人だけで数えます）。月末時点で「対象外」にチェックしている人は、その月の分母にも分子にも入りません（今月は今のチェックで数えます）。チェックを外すと外した月から分母に戻り、それより前の月は月末時点の状態のまま残ります。対象外の人は回答できません。削除できるのは、まだ回答も自動化したい業務の登録もない人だけです。") }}<span class="d-block fw-normal text-muted" id="member-stat-note"></span></th>
       {% for p in periods %}{% set st = stats[p] %}<td class="text-center member-stat member-mcol{% if loop.index0 < old_n %} member-old{% endif %}" data-period="{{ p }}" data-m="{{ loop.index0 }}">{{ st.answered }}／{{ st.members }}{% if st.rate is not none %}<br>{{ C.fmt_num(st.rate) }}%{% endif %}</td>{% endfor %}
     </tr></tfoot>
   </table>
   </div>
   <div class="member-hscroll" aria-hidden="true"><div></div></div>
   {% else %}
-  <p class="text-muted mb-0">まだ回答した人がいません。月次アンケートか「自動化アイテム登録」に回答すると、ここに載ります。</p>
+  <p class="text-muted mb-0">まだ回答した人がいません。月次アンケートか「自動化したい業務を登録」に回答すると、ここに載ります。</p>
   {% endif %}
 </div></div>
 
@@ -8485,7 +8485,7 @@ TEMPLATES = {
   <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">管理</a></li>
   <li class="breadcrumb-item active">AI の聞き取りの設定</li>
 </ol></nav>
-<h2 class="mb-3">AI の聞き取りの設定{{ C.tip("自動化アイテム登録で AI が本人に聞くときの、項目・順番・聞き方・ルール・道具を決めます。保存するとすぐ効きます（再起動は不要）。ここで変えられないのは、1回に1問だけ聞くこと、答えの形（JSON と state）、推測で手順を作らないこと、返事に氏名を書かないこと、「分からない」を unknowns に入れて先へ進むことです。") }}</h2>
+<h2 class="mb-3">AI の聞き取りの設定{{ C.tip("「自動化したい業務を登録」で AI が本人に聞くときの、項目・順番・聞き方・ルール・道具を決めます。保存するとすぐ効きます（再起動は不要）。ここで変えられないのは、1回に1問だけ聞くこと、答えの形（JSON と state）、推測で手順を作らないこと、返事に氏名を書かないこと、「分からない」を unknowns に入れて先へ進むことです。") }}</h2>
 <div id="iq-app">
   <div class="card mb-3"><div class="card-body">
     <h5 class="card-title">聞き方のルール{{ C.tip("返事の長さは1回の返事の字数の上限。選択肢の数は、答えが選択で済むときに AI が出すボタンの数。「必ず入れる選択肢」は、どの質問の選択肢にも足す語（空なら足さない）。「手順の終わりの選択肢」は、手順を聞いている間に毎回出すボタンの文言。「回数に数える質問の上限」は、手順を聞く質問と必須要素の確認を除いた質問の数。「完了に必要な手順の数」に届き、任意でない項目がそろうと、AI は「この流れで合っていますか？」と確認に入ります。") }}</h5>
@@ -8886,7 +8886,7 @@ TEMPLATES = {
     </div></div>
 
     <div class="card mb-3"><div class="card-body">
-      <h5 class="card-title">AI の聞き取り（自動化アイテム登録）{{ C.tip("AI が本人に聞く項目・順番・聞き方・ルール・使う道具を決めます。保存するとすぐ効きます。") }}</h5>
+      <h5 class="card-title">AI の聞き取り（自動化したい業務を登録）{{ C.tip("AI が本人に聞く項目・順番・聞き方・ルール・使う道具を決めます。保存するとすぐ効きます。") }}</h5>
       <a class="btn btn-sm btn-outline-primary" href="{{ url_for('admin.intake_page') }}"><i class="bi bi-chat-dots"></i> 聞き取りの設定</a>
     </div></div>
 
@@ -8918,7 +8918,7 @@ TEMPLATES = {
 
   <div class="col-lg-6">
     <div class="card mb-3"><div class="card-body">
-      <h5 class="card-title">Gr・役割マスタ{{ C.tip("Gr・役割名は直して保存できます（業務・回答の紐づきはそのまま）。業務・月次の回答・対象者・「自動化アイテム登録」の回答者が使っているGr・役割は削除できません。") }}</h5>
+      <h5 class="card-title">Gr・役割マスタ{{ C.tip("Gr・役割名は直して保存できます（業務・回答の紐づきはそのまま）。業務・月次の回答・対象者・「自動化したい業務を登録」の回答者が使っているGr・役割は削除できません。") }}</h5>
       {% for w in workplaces %}
       {% set used = workplace_usage.get(w.id) %}
       <form method="post" action="{{ url_for('admin.update_workplace', workplace_id=w.id) }}" class="row g-1 align-items-center mb-2">
@@ -8937,7 +8937,7 @@ TEMPLATES = {
     </div></div>
 
     <form method="post" action="{{ url_for('admin.save_skills') }}" class="card mt-3" id="skills"><div class="card-body">
-      <h5 class="card-title">技術の選択肢（自動化アイテム登録）{{ C.tip("「スキルを身につけながら、一緒にやってみたい」にチェックした人が選ぶ「使える技術」「学びたい技術」の選択肢です。上から順に出ます。名前を変えると、すでに選んでいた人の記録も新しい名前になります。消しても、すでに選んでいた人の記録は人財一覧に残ります（次に選び直すときは選べません）。「" ~ C.SKILL_NONE ~ "」はいつも最後に出ます（消せません）。\n並べ替え・削除は「保存」を押すと反映されます。") }}</h5>
+      <h5 class="card-title">技術の選択肢（自動化したい業務を登録）{{ C.tip("「スキルを身につけながら、一緒にやってみたい」にチェックした人が選ぶ「使える技術」「学びたい技術」の選択肢です。上から順に出ます。名前を変えると、すでに選んでいた人の記録も新しい名前になります。消しても、すでに選んでいた人の記録は人財一覧に残ります（次に選び直すときは選べません）。「" ~ C.SKILL_NONE ~ "」はいつも最後に出ます（消せません）。\n並べ替え・削除は「保存」を押すと反映されます。") }}</h5>
       <div id="skill-rows">
       {% for s in skill_rows %}
         <div class="row g-1 align-items-center mb-1 skill-row">
@@ -8987,7 +8987,7 @@ TEMPLATES = {
   <div class="card login-card"><div class="card-body">
     <div class="login-mark"><i class="bi bi-person-lock"></i></div>
     <h1 class="login-title">ログイン</h1>
-    <p class="login-sub">推進メンバー用です。月次アンケート・自動化アイテム登録・活動状況はログインなしで使えます。</p>
+    <p class="login-sub">推進メンバー用です。「月次アンケート」「自動化したい業務を登録」「活動状況」はログインなしで使えます。</p>
     {% if error %}<div class="alert alert-danger py-2 small">{{ error }}</div>{% endif %}
     <form method="post" action="{{ url_for('auth.login') }}">
       <input type="hidden" name="next" value="{{ next }}">
@@ -9032,7 +9032,7 @@ TEMPLATES = {
       {% set bp = request.blueprint %}
       <ul class="navbar-nav me-auto">
         <li class="nav-item"><a class="nav-link {% if bp == 'board' %}active{% endif %}" href="{{ url_for('board.index') }}">活動状況</a></li>
-        <li class="nav-item"><a class="nav-link {% if bp == 'survey' %}active{% endif %}" href="{{ url_for('survey.index') }}">自動化アイテム登録</a></li>
+        <li class="nav-item"><a class="nav-link {% if bp == 'survey' %}active{% endif %}" href="{{ url_for('survey.index') }}">自動化したい業務を登録</a></li>
         <li class="nav-item"><a class="nav-link {% if request.endpoint in ('monthly.form', 'monthly.done') %}active{% endif %}" href="{{ url_for('monthly.form') }}">月次アンケート</a></li>
         {% if current_user %}
         <li class="nav-sep" aria-hidden="true"></li>
@@ -9450,9 +9450,9 @@ TEMPLATES = {
   </div>
   </div>
   <div class="pb-cta">
-    <div class="pb-cta-text">あなたのPCの定型・定期業務も、自動化アイテムとして登録してみませんか</div>
+    <div class="pb-cta-text">あなたのPCの定型・定期業務も、自動化したい業務として登録してみませんか</div>
     <div class="pb-cta-actions">
-      <a class="pb-cta-btn" href="{{ url_for('survey.index') }}">自動化アイテムを登録する</a>
+      <a class="pb-cta-btn" href="{{ url_for('survey.index') }}">自動化したい業務を登録する</a>
       <a class="pb-cta-link" href="{{ url_for('monthly.form') }}">月次アンケートに答える</a>
     </div>
   </div>
@@ -9952,7 +9952,7 @@ TEMPLATES = {
     </div></form>
 
     <form method="post" action="{{ url_for('cases.withdraw_task', task_id=task.id) }}" class="card mt-3" data-confirm="「{{ task.name }}」の登録を取り消しますか？AI の聞き取りの記録・流れ図・段階の記録も消え、元に戻せません。"><div class="card-body">
-      <h5 class="card-title">登録の取り消し（管理者）{{ C.tip("間違えて登録された業務や、同じ業務の二重登録を消します。本人は「自動化アイテム登録」の画面から取り消せません。") }}</h5>
+      <h5 class="card-title">登録の取り消し（管理者）{{ C.tip("間違えて登録された業務や、同じ業務の二重登録を消します。本人は「自動化したい業務を登録」の画面から取り消せません。") }}</h5>
       <p class="small text-muted">取り消すと活動状況・ダッシュボード・業務マップからも消え、元に戻せません。続けるか迷うときは「保留」にしてください。</p>
       <button class="btn btn-outline-danger btn-sm w-100">この登録を取り消す</button>
     </div></form>
@@ -9981,7 +9981,7 @@ TEMPLATES = {
 <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
   <h2 class="mb-0">改善案件一覧{{ C.tip("登録された業務はすべて改善案件です。まだ手を付けていない（受付の）業務のうち、希望が「なくしたい・減らしたい」か、困りごとのある業務を「案件候補」として数えます。") }}</h2>
   <div class="d-flex gap-2">
-    <a class="btn btn-primary btn-sm" href="{{ url_for('survey.index') }}">自動化アイテムを登録する</a>
+    <a class="btn btn-primary btn-sm" href="{{ url_for('survey.index') }}">自動化したい業務を登録する</a>
   </div>
 </div>
 
@@ -10081,7 +10081,7 @@ TEMPLATES = {
 {% block content %}
 {% if k.task_count == 0 %}
 <div class="alert alert-info">
-  まだ業務が登録されていません。<a href="{{ url_for('monthly.form') }}">月次アンケート</a>・<a href="{{ url_for('survey.index') }}">自動化アイテム登録</a>から始めるか、
+  まだ業務が登録されていません。<a href="{{ url_for('monthly.form') }}">月次アンケート</a>・<a href="{{ url_for('survey.index') }}">自動化したい業務を登録</a>から始めるか、
   <a href="{{ url_for('admin.index') }}">管理</a>画面からデモデータを投入すると画面の動きを確認できます。
 </div>
 {% endif %}
@@ -10102,7 +10102,7 @@ TEMPLATES = {
 
 <h2 class="section-title">柱① 業務改革{{ C.tip("業務を棚卸しし、ECRS で最適化してから自動化・高度化する活動の進み具合") }}</h2>
 <div class="row g-3 mb-2">
-  {% call card('bi-kanban', 'tile-blue', '棚卸し（登録業務）', k.task_count, '件', '自動化アイテム登録で登録された業務') %}月間 {{ C.fmt_num(k.total_hours, 1) }} 時間・案件候補 {{ k.candidate_count }} 件{% endcall %}
+  {% call card('bi-kanban', 'tile-blue', '棚卸し（登録業務）', k.task_count, '件', '「自動化したい業務を登録」で登録された業務') %}月間 {{ C.fmt_num(k.total_hours, 1) }} 時間・案件候補 {{ k.candidate_count }} 件{% endcall %}
   {% call card('bi-arrow-repeat', 'tile-purple', '対応中の案件', k.status_counts.get('対応中', 0), '件', '要求定義から確認までの段階にある案件') %}順番待ち {{ k.status_counts.get('受付', 0) }} 件・保留 {{ k.status_counts.get('保留', 0) }} 件{% endcall %}
   {% call card('bi-check2-all', 'tile-green', '案件完了率', num(pr.completion_rate), '%', '完了した案件 ÷ 登録された業務') %}完了 {{ k.completed_count }} 件／全 {{ k.task_count }} 件{% endcall %}
   {% call card('bi-lightning-charge', 'tile-orange', '廃止・統合・簡素化・自動化', pr.done_decisions|sum(attribute=1), '件', '完了した案件のうち、決めた改善の方向（ECRS と自動化・高度化）ごとの件数') %}{% for d, n in pr.done_decisions %}{{ d }} {{ n }}{% if not loop.last %}・{% endif %}{% else %}完了した改善はまだありません{% endfor %}{% endcall %}
@@ -10124,11 +10124,11 @@ TEMPLATES = {
   {% call card('bi-person-workspace', 'tile-indigo', '伴走中の案件', pr.accompanied, '件', '担当区分が「自主改善」で、改善チームが伴走している案件（完了を除く）') %}自主改善を希望した人と一緒に進めています{% endcall %}
   {% call card('bi-award', 'tile-green', '自主改善で完了', pr.self_done, '件', '担当区分が「自主改善」で完了した案件') %}完了した改善のうち {{ pct(pr.independent_rate) }}（改善チームの直接開発によらない割合）{% endcall %}
   {% call card('bi-hand-thumbs-up', 'tile-blue', '自分で・一緒に取り組みたい率', num(sl.self_rate) if sl else '－', '%', '月次アンケートで「自分で取り組みたい」か「学びながら改善チームと一緒に取り組みたい」と答えた人の割合（いちばん新しい月度）') %}{% if sl %}{{ sl.label }}{% if sp %} {{ delta(sl.self_rate, sp.self_rate, 'pt') }}<span class="text-muted"> 前の月度と比べて</span>{% endif %}{% else %}月次アンケートの回答はまだありません{% endif %}{% endcall %}
-  {% call card('bi-mortarboard', 'tile-orange', '学びたい技術', learn_kinds, '種類', '自動化アイテム登録で、学びたい技術として挙げられたもの') %}{% for skill, n in learn[:3] %}{{ skill }} {{ n }} 人{% if not loop.last %}・{% endif %}{% else %}まだありません{% endfor %}{% endcall %}
+  {% call card('bi-mortarboard', 'tile-orange', '学びたい技術', learn_kinds, '種類', '「自動化したい業務を登録」で、学びたい技術として挙げられたもの') %}{% for skill, n in learn[:3] %}{{ skill }} {{ n }} 人{% if not loop.last %}・{% endif %}{% else %}まだありません{% endfor %}{% endcall %}
 </div>
 <h5 class="sub-title mt-3 mb-2"><span>意欲と技術{{ C.tip("回答した人（対象外を除く）で数えます。月次アンケートの改善の進め方は、直近" ~ C.STANCE_MONTHS ~ "か月の答えで数えます。") }}</span></h5>
 <div class="row g-3 mb-4">
-  {{ bar_list('意欲（自動化アイテム登録と直近の月次）', wish_counts, '15rem', empty='') }}
+  {{ bar_list('意欲（「自動化したい業務を登録」と直近の月次）', wish_counts, '15rem', empty='') }}
   {{ bar_list('現在使える技術', have) }}
   {{ bar_list('学びたい技術', learn, bar_cls='bg-success') }}
 </div>
@@ -10137,13 +10137,13 @@ TEMPLATES = {
 <div class="row g-3 mb-2">
   {% call card('bi-envelope-paper', 'tile-pink', '月次アンケート回答率', num(k.response_rate), '%', '人財一覧のいちばん新しい月度の回答率（回答した対象者 ÷ 対象者）') %}{{ k.response_period }} 対象 {{ k.response_members }} 人中 {{ k.response_answered }} 人 {{ delta(k.response_rate, k.response_prev_rate, 'pt') }}{% endcall %}
   {% call card('bi-chat-square-text', 'tile-blue', '月次アンケートの回答', sl.n if sl else 0, '人', 'いちばん新しい月度に回答した人の数（対象外の人の回答も含む）') %}{% if sl %}{{ sl.label }}{% if sl.member_answered != sl.n %}（うち対象者 {{ sl.member_answered }} 人）{% endif %}{% else %}回答はまだありません{% endif %}{% endcall %}
-  {% call card('bi-plus-circle', 'tile-teal', '今月の新しい業務', pr.new_this_month, '件', '今月、自動化アイテム登録で登録された業務') %}登録された業務の合計 {{ k.task_count }} 件{% endcall %}
+  {% call card('bi-plus-circle', 'tile-teal', '今月の新しい業務', pr.new_this_month, '件', '今月、「自動化したい業務を登録」で登録された業務') %}登録された業務の合計 {{ k.task_count }} 件{% endcall %}
   {% call card('bi-diagram-3', 'tile-purple', '参加している Gr・役割', pr.active_workplaces, '', '回答した人か、登録された業務がある Gr・役割') %}全 {{ pr.workplaces|length }} の Gr・役割のうち{% endcall %}
 </div>
 <div class="row g-3 mb-2">
   {% call chart_card('dash-survey', 'col-lg-5') %}アンケートの推移{{ C.tip("月次アンケートの回答率・PCの定型・定期業務あり率・自分で・一緒に取り組みたい率") }}{% endcall %}
   <div class="col-lg-7"><div class="card h-100"><div class="card-body">
-    <h5 class="card-title">Gr・役割別の参加状況{{ C.tip("回答した人は、業務を1件以上登録したか、月次アンケートに回答した人（対象外は除く）を、いまのGr・役割（月次アンケートか「自動化アイテム登録」のいちばん新しい回答で選んだGr・役割）で1人1回数えます。自主改善者はそのうち自ら改善に取り組みたい人です。回答率はいちばん新しい月度のもの（人財一覧のGr・役割で数えます）。業務・完了・年間削減工数は、業務を登録したときのGr・役割で数えます。") }}</h5>
+    <h5 class="card-title">Gr・役割別の参加状況{{ C.tip("回答した人は、業務を1件以上登録したか、月次アンケートに回答した人（対象外は除く）を、いまのGr・役割（月次アンケートか「自動化したい業務を登録」のいちばん新しい回答で選んだGr・役割）で1人1回数えます。自主改善者はそのうち自ら改善に取り組みたい人です。回答率はいちばん新しい月度のもの（人財一覧のGr・役割で数えます）。業務・完了・年間削減工数は、業務を登録したときのGr・役割で数えます。") }}</h5>
     <div class="table-responsive">
     <table class="table table-sm align-middle mb-0">
       <thead><tr><th>Gr・役割</th><th class="text-end">回答した人</th><th class="text-end">回答率</th><th class="text-end">業務</th><th class="text-end">完了</th><th class="text-end">年間削減工数</th><th class="text-end">自主改善者</th></tr></thead>
@@ -10550,8 +10550,8 @@ TEMPLATES = {
     <div class="mq-next">
       <div class="mq-next-title">次は、なくしたい業務の「流れ」を AI と整理してみませんか</div>
       <div class="mq-next-tasks">{% for n in wants_tasks %}<span>{{ n }}</span>{% endfor %}</div>
-      <p class="small text-muted mb-3">基本情報と業務名はアンケートの答えから入力済みです。AI の短い質問に答えると流れ図ができ、自動化アイテムとして登録できます（1件 2〜3分）。</p>
-      <a class="btn btn-primary btn-lg" href="{{ url_for('survey.start', emp=row.emp_id, src='monthly', m=row.id) }}"><i class="bi bi-diagram-3"></i> 自動化アイテムを登録する</a>
+      <p class="small text-muted mb-3">基本情報と業務名はアンケートの答えから入力済みです。AI の短い質問に答えると流れ図ができ、自動化したい業務として登録できます（1件 2〜3分）。</p>
+      <a class="btn btn-primary btn-lg" href="{{ url_for('survey.start', emp=row.emp_id, src='monthly', m=row.id) }}"><i class="bi bi-diagram-3"></i> 自動化したい業務を登録する</a>
     </div>
     {% endif %}
   </div></div>
@@ -10664,8 +10664,8 @@ TEMPLATES = {
     <div class="mq-next d-none" id="mq-next">
       <div class="mq-next-title">次は、なくしたい業務の「流れ」を AI と整理してみませんか</div>
       <div class="mq-next-tasks" id="mq-next-tasks"></div>
-      <p class="small text-muted mb-3">基本情報と業務名はアンケートの答えから入力済みです。AI の短い質問に答えると流れ図ができ、自動化アイテムとして登録できます（1件 2〜3分）。</p>
-      <a class="btn btn-primary btn-lg" id="mq-register"><i class="bi bi-diagram-3"></i> 自動化アイテムを登録する</a>
+      <p class="small text-muted mb-3">基本情報と業務名はアンケートの答えから入力済みです。AI の短い質問に答えると流れ図ができ、自動化したい業務として登録できます（1件 2〜3分）。</p>
+      <a class="btn btn-primary btn-lg" id="mq-register"><i class="bi bi-diagram-3"></i> 自動化したい業務を登録する</a>
     </div>
   </div></div>
   {% endif %}
@@ -10921,7 +10921,7 @@ TEMPLATES = {
 {% macro task_table(t) -%}
 <div class="table-responsive">
 <table class="table table-sm align-middle mb-0">
-  <thead><tr><th>業務名</th><th class="text-end">挙げた人{{ C.tip("行っている業務・なくしたい業務のどちらかに書いた人の数") }}</th><th class="text-end">なくしたい人</th><th class="text-end">挙げた月数</th><th>主な Gr・役割</th><th>自動化アイテム登録{{ C.tip("同じ名前（業務マップでまとめた別名を含む）の業務が、自動化アイテムに登録されているか") }}</th></tr></thead>
+  <thead><tr><th>業務名</th><th class="text-end">挙げた人{{ C.tip("行っている業務・なくしたい業務のどちらかに書いた人の数") }}</th><th class="text-end">なくしたい人</th><th class="text-end">挙げた月数</th><th>主な Gr・役割</th><th>登録の有無{{ C.tip("同じ名前（業務マップでまとめた別名を含む）の業務が、「自動化したい業務を登録」で登録されているか") }}</th></tr></thead>
   <tbody>
   {% for x in t.rows %}
   <tr><td>{{ x.name }}</td><td class="text-end">{{ x.people }}</td><td class="text-end">{{ x.wants or '－' }}</td><td class="text-end">{{ x.months }}</td><td class="small">{{ x.wps }}</td><td>{% if x.registered %}<span class="badge text-bg-success">登録済み</span>{% else %}<span class="text-muted small">未登録</span>{% endif %}</td></tr>
@@ -11024,7 +11024,7 @@ TEMPLATES = {
   <div class="table-responsive"><table class="table table-sm align-middle mb-0 sa-matrix" id="sa-matrix"></table></div>
 </div></div>
 
-<h2 class="section-title">挙げられた業務{{ C.tip("期間中の回答で、行っている業務・なくしたい業務として挙げられた名前。挙げた人の多い順") }}<span class="section-sub">{{ data.tasks.total }} 件{% if data.tasks.total > data.tasks.rows|length %}（上位 {{ data.tasks.rows|length }} 件）{% endif %}・自動化アイテム登録済み {{ data.tasks.registered }} 件</span></h2>
+<h2 class="section-title">挙げられた業務{{ C.tip("期間中の回答で、行っている業務・なくしたい業務として挙げられた名前。挙げた人の多い順") }}<span class="section-sub">{{ data.tasks.total }} 件{% if data.tasks.total > data.tasks.rows|length %}（上位 {{ data.tasks.rows|length }} 件）{% endif %}・自動化したい業務として登録済み {{ data.tasks.registered }} 件</span></h2>
 <div class="card mb-2"><div class="card-body">{{ task_table(data.tasks) }}</div></div>
 
 <h2 class="section-title">設問ごとの推移{{ C.tip("選択式の設問ごとに、選択肢の割合（%）が月度ごとにどう動いたか。追加した設問も出します") }}</h2>
@@ -11124,7 +11124,7 @@ TEMPLATES = {
 </div></div>
 {% endif %}
 
-<h2 class="section-title">挙げられた業務{{ C.tip("この月度の回答で、行っている業務・なくしたい業務として挙げられた名前。挙げた人の多い順") }}<span class="section-sub">{{ month.tasks.total }} 件{% if month.tasks.total > month.tasks.rows|length %}（上位 {{ month.tasks.rows|length }} 件）{% endif %}・自動化アイテム登録済み {{ month.tasks.registered }} 件</span></h2>
+<h2 class="section-title">挙げられた業務{{ C.tip("この月度の回答で、行っている業務・なくしたい業務として挙げられた名前。挙げた人の多い順") }}<span class="section-sub">{{ month.tasks.total }} 件{% if month.tasks.total > month.tasks.rows|length %}（上位 {{ month.tasks.rows|length }} 件）{% endif %}・自動化したい業務として登録済み {{ month.tasks.registered }} 件</span></h2>
 <div class="card mb-2"><div class="card-body">{{ task_table(month.tasks) }}</div></div>
 {% endif %}
 
@@ -11332,12 +11332,12 @@ TEMPLATES = {
 {%- endmacro %}
 ''',
     'survey/index.html': r'''{% extends "base.html" %}
-{% block title %}自動化アイテム登録{% endblock %}
+{% block title %}自動化したい業務を登録{% endblock %}
 {% block content %}
 <div class="rq" id="rq">
   <div class="rq-top">
-    <h1 class="rq-title">自動化アイテム登録</h1>
-    <p class="rq-lead">チャットボットとの対話を通じて業務内容・業務フローを整理します。整理された内容は自動化アイテムとして登録され、今後の自動化・業務改善の検討対象となります。所要時間は1件2〜3分。正確でなくて大丈夫、あとで改善チームが確認します。</p>
+    <h1 class="rq-title">自動化したい業務を登録</h1>
+    <p class="rq-lead">チャットボットとの対話を通じて業務内容・業務フローを整理します。整理された内容は自動化したい業務として登録され、今後の自動化・業務改善の検討対象となります。所要時間は1件2〜3分。正確でなくて大丈夫、あとで改善チームが確認します。</p>
   </div>
 
   <section class="card rq-card rq-sec" id="sec-person">
@@ -13665,7 +13665,7 @@ summary { transition: color 0.15s ease; }
 .qe-orig { grid-column: 1 / -1; font-size: 0.8rem; color: var(--ui-text-2); }
 .qe-orig:empty { display: none; }
 @media (max-width: 575.98px) { .qe-q.qe-sub { margin-left: 0.75rem; } .qe-choice { grid-template-columns: 1fr; } }
-/* ---- 自動化アイテム登録（1画面） ---- */
+/* ---- 自動化したい業務を登録（1画面） ---- */
 .rq { margin: 0 auto; }
 .rq-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem 1.5rem; margin-bottom: 1rem; }
 .rq-title { font-size: 1.6rem; margin: 0; }
@@ -13737,7 +13737,7 @@ summary { transition: color 0.15s ease; }
 .sa-move td.is-same { background: #f2f2f7; }
 .trend-table th, .trend-table td { white-space: nowrap; font-variant-numeric: tabular-nums; font-size: 0.85rem; }
 
-/* ---- 進捗掲示板: 成果と自動化アイテム登録への導線 ---- */
+/* ---- 進捗掲示板: 成果と自動化したい業務を登録への導線 ---- */
 .pb-wins { margin: 0.25rem 0 1rem; display: grid; gap: 0.75rem; animation: ui-fade-up 0.55s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
 .pb-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 0.75rem; align-items: stretch; }
 .pb-stat { min-width: 0; }
@@ -13769,7 +13769,7 @@ summary { transition: color 0.15s ease; }
 .fe-cls-dupout { --fe-fill: #ffe5d0; --fe-stroke: #fd7e14; background: #fff3cd; border-color: #fd7e14; border-style: dashed; color: #664d03; transform: skewX(-6deg); }
 .fe-cls-dupout .fe-text { transform: skewX(6deg); }
 
-/* ---- 自動化アイテム登録: 業務の選択・月次アンケートからの続き・AI との聞き取り ---- */
+/* ---- 自動化したい業務を登録: 業務の選択・月次アンケートからの続き・AI との聞き取り ---- */
 .rq-lead { color: var(--ui-text-2); margin: 0.25rem 0 0; max-width: 46rem; }
 .rq-registered { display: flex; flex-direction: column; gap: 0.25rem; margin-bottom: 0.75rem; }
 .rq-reg { display: flex; align-items: center; gap: 0.5rem; padding: 0.35rem 0.6rem; background: var(--ui-fill); border-radius: var(--ui-radius-sm); }
@@ -13861,7 +13861,7 @@ summary { transition: color 0.15s ease; }
 }
 
 ''',
-    'survey.js': r'''// 自動化アイテム登録: AI と会話しながら手順を聞き取り、流れ図がその場でできていく
+    'survey.js': r'''// 自動化したい業務を登録: AI と会話しながら手順を聞き取り、流れ図がその場でできていく
 (function () {
   var O = JSON.parse(document.getElementById("rq-options").textContent);
   var S = JSON.parse(document.getElementById("rq-state").textContent);
