@@ -12794,7 +12794,7 @@ document.addEventListener("DOMContentLoaded", function () {
   load();
 })();
 ''',
-    'flows.js': r'''// 業務マップ（Mermaid）の描画・拡大縮小
+    'flows.js': r'''// 流れ図（Mermaid）の描画と、つまんで移動・ホイールで拡大縮小・図だけの全画面表示
 (function () {
   if (!window.mermaid) return;
   mermaid.initialize({
@@ -12806,6 +12806,7 @@ document.addEventListener("DOMContentLoaded", function () {
   });
 
   var scales = {}, before = {};
+  var MIN_SCALE = 0.05, MAX_SCALE = 4;
   var iconFont = document.fonts && document.fonts.load ? document.fonts.load('16px "bootstrap-icons"').catch(function () {}) : Promise.resolve();
 
   function keyOf(el) {
@@ -12813,6 +12814,10 @@ document.addEventListener("DOMContentLoaded", function () {
   }
   function flowEl(key) {
     return document.getElementById("flow-" + key);
+  }
+  function canvasOf(key) {
+    var el = flowEl(key);
+    return el ? el.parentElement : null;
   }
 
   function applyScale(el) {
@@ -12825,9 +12830,25 @@ document.addEventListener("DOMContentLoaded", function () {
     svg.style.maxWidth = "none";
     svg.style.width = Math.round(vb.width * s) + "px";
     svg.style.height = Math.round(vb.height * s) + "px";
-    var tb = document.querySelector('.flow-toolbar[data-target="' + key + '"]');
-    var pct = tb && tb.querySelector("[data-zoom='reset']");
-    if (pct) pct.textContent = Math.round(s * 100) + "%";
+    document.querySelectorAll('[data-target="' + key + '"] [data-zoom="reset"]').forEach(function (pct) {
+      pct.textContent = Math.round(s * 100) + "%";
+    });
+  }
+
+  // 拡大縮小。画面上の点 (cx, cy) の下にある図の場所が動かないようにする（指定がなければ図の欄の中央）
+  function setScale(key, s, cx, cy) {
+    var el = flowEl(key), canvas = canvasOf(key);
+    var svg = el && el.querySelector("svg");
+    if (!svg || !canvas) return;
+    var box = canvas.getBoundingClientRect();
+    if (cx == null) { cx = box.left + canvas.clientWidth / 2; cy = box.top + canvas.clientHeight / 2; }
+    var b = svg.getBoundingClientRect();
+    var fx = b.width ? (cx - b.left) / b.width : 0, fy = b.height ? (cy - b.top) / b.height : 0;
+    scales[key] = Math.max(MIN_SCALE, Math.min(MAX_SCALE, s));
+    applyScale(el);
+    var a = svg.getBoundingClientRect();
+    canvas.scrollLeft += a.left + fx * a.width - cx;
+    canvas.scrollTop += a.top + fy * a.height - cy;
   }
 
   async function render(el) {
@@ -12868,77 +12889,156 @@ document.addEventListener("DOMContentLoaded", function () {
     var vb = svg && svg.viewBox && svg.viewBox.baseVal;
     var canvas = el && el.parentElement;
     if (!vb || !vb.width || !canvas) return null;
-    return Math.max(0.2, Math.min(1.5, (canvas.clientWidth - 32) / vb.width, (canvas.clientHeight - 32) / vb.height));
+    return Math.max(MIN_SCALE, Math.min(1.5, (canvas.clientWidth - 32) / vb.width, (canvas.clientHeight - 32) / vb.height));
   }
 
+  // 図の全体が欄に収まる大きさにする
   function refit(key) {
-    var el = flowEl(key);
+    var el = flowEl(key), canvas = canvasOf(key);
     var s = fitScale(el);
-    if (s) { scales[key] = s; applyScale(el); }
+    if (!s) return;
+    scales[key] = s;
+    applyScale(el);
+    canvas.scrollLeft = 0;
+    canvas.scrollTop = 0;
   }
 
-  function setMax(tb, on) {
-    var key = tb.dataset.target;
-    var card = tb.closest(".card");
-    var btn = tb.querySelector("[data-max]");
-    if (!card || card.classList.contains("flow-max") === on) return;
-    card.classList.toggle("flow-max", on);
+  // ---------- 図だけの全画面表示 ----------
+  function fullBar(canvas, key) {
+    if (canvas.querySelector(".flow-fullbar")) return;
+    var bar = document.createElement("div");
+    bar.className = "flow-fullbar";
+    bar.dataset.target = key;
+    bar.setAttribute("role", "group");
+    bar.setAttribute("aria-label", "表示操作");
+    bar.innerHTML =
+      '<button type="button" data-zoom="out" title="縮小">－</button>' +
+      '<button type="button" data-zoom="reset" title="元の大きさ（100%）">100%</button>' +
+      '<button type="button" data-zoom="in" title="拡大">＋</button>' +
+      '<button type="button" data-zoom="fit" title="図の全体を表示"><i class="bi bi-aspect-ratio"></i> 全体</button>' +
+      '<button type="button" data-max="1" title="元の画面に戻る（Esc）"><i class="bi bi-fullscreen-exit"></i> 閉じる</button>';
+    canvas.appendChild(bar);
+  }
+
+  function setMax(key, on) {
+    var canvas = canvasOf(key);
+    if (!canvas || canvas.classList.contains("flow-max") === on) return;
+    canvas.classList.toggle("flow-max", on);
     document.body.classList.toggle("flow-max-open", on);
-    if (btn) {
-      btn.innerHTML = on ? '<i class="bi bi-fullscreen-exit"></i> 戻す' : '<i class="bi bi-arrows-fullscreen"></i> 最大表示';
-      btn.title = on ? "元の表示に戻す（Esc）" : "図を画面いっぱいに表示";
-    }
     if (on) {
-      before[key] = scales[key] || 1;
-      if (card.requestFullscreen) card.requestFullscreen().then(function () { card.dataset.fs = "1"; }).catch(function () {});
+      before[key] = { s: scales[key] || 1, x: canvas.scrollLeft, y: canvas.scrollTop };
+      fullBar(canvas, key);
+      var host = canvas.closest(".card");
+      if (host) host.classList.add("flow-max-host");  // カードが現れるときの動き（transform）が残っていると、図の欄を画面いっぱいに固定できない
+      if (canvas.requestFullscreen) canvas.requestFullscreen().then(function () { canvas.dataset.fs = "1"; }).catch(function () {});
       setTimeout(function () { refit(key); }, 80);
     } else {
-      if (document.fullscreenElement === card && document.exitFullscreen) document.exitFullscreen().catch(function () {});
-      card.dataset.fs = "";
-      scales[key] = before[key] || scales[key] || 1;
+      if (document.fullscreenElement === canvas && document.exitFullscreen) document.exitFullscreen().catch(function () {});
+      canvas.dataset.fs = "";
+      var b = before[key] || {};
+      scales[key] = b.s || scales[key] || 1;
       applyScale(flowEl(key));
+      canvas.scrollLeft = b.x || 0;
+      canvas.scrollTop = b.y || 0;
     }
+  }
+
+  function maxCanvases() {
+    return Array.prototype.slice.call(document.querySelectorAll(".flow-canvas.flow-max"));
+  }
+  function keyOfCanvas(canvas) {
+    var el = canvas.querySelector(".flow-inner");
+    return el ? keyOf(el) : "";
   }
 
   document.addEventListener("fullscreenchange", function () {
-    document.querySelectorAll(".card.flow-max").forEach(function (card) {
-      var tb = card.querySelector(".flow-toolbar");
-      if (!tb) return;
-      if (document.fullscreenElement === card) setTimeout(function () { refit(tb.dataset.target); }, 80);
-      else if (card.dataset.fs === "1") setMax(tb, false);
+    maxCanvases().forEach(function (canvas) {
+      var key = keyOfCanvas(canvas);
+      if (document.fullscreenElement === canvas) setTimeout(function () { refit(key); }, 80);
+      else if (canvas.dataset.fs === "1") setMax(key, false);
     });
   });
   document.addEventListener("keydown", function (e) {
     if (e.key !== "Escape") return;
-    document.querySelectorAll(".card.flow-max .flow-toolbar").forEach(function (tb) { setMax(tb, false); });
+    maxCanvases().forEach(function (canvas) { setMax(keyOfCanvas(canvas), false); });
   });
   window.addEventListener("resize", function () {
-    document.querySelectorAll(".card.flow-max .flow-toolbar").forEach(function (tb) { refit(tb.dataset.target); });
+    maxCanvases().forEach(function (canvas) { refit(keyOfCanvas(canvas)); });
   });
 
+  // ---------- ボタン（図の上の － ％ ＋ 全画面 と、全画面のときの浮いたボタン） ----------
   document.querySelectorAll(".flow-toolbar").forEach(function (tb) {
-    var key = tb.dataset.target;
     var maxBtn = document.createElement("button");
     maxBtn.type = "button";
     maxBtn.className = "btn btn-outline-secondary flow-max-btn";
     maxBtn.dataset.max = "1";
-    maxBtn.title = "図を画面いっぱいに表示";
-    maxBtn.innerHTML = '<i class="bi bi-arrows-fullscreen"></i> 最大表示';
+    maxBtn.title = "図だけを画面いっぱいに表示（ホイールで拡大・縮小、つまんで移動、Esc で戻る）";
+    maxBtn.innerHTML = '<i class="bi bi-arrows-fullscreen"></i> 全画面';
     tb.appendChild(maxBtn);
-    tb.addEventListener("click", function (e) {
-      var b = e.target.closest("button");
-      if (!b) return;
-      var el = flowEl(key);
-      if (b.dataset.max) { setMax(tb, !tb.closest(".card").classList.contains("flow-max")); return; }
-      if (b.dataset.zoom && el) {
-        var s = scales[key] || 1;
-        if (b.dataset.zoom === "in") s = Math.min(s * 1.25, 4);
-        else if (b.dataset.zoom === "out") s = Math.max(s / 1.25, 0.2);
-        else s = 1;
-        scales[key] = s;
-        applyScale(el);
-      }
-    });
+  });
+  document.addEventListener("click", function (e) {
+    var b = e.target.closest ? e.target.closest(".flow-toolbar button, .flow-fullbar button") : null;
+    if (!b) return;
+    var key = b.parentNode.dataset.target;
+    var canvas = canvasOf(key);
+    if (!canvas) return;
+    if (b.dataset.max) { setMax(key, !canvas.classList.contains("flow-max")); return; }
+    var s = scales[key] || 1;
+    if (b.dataset.zoom === "in") setScale(key, s * 1.25);
+    else if (b.dataset.zoom === "out") setScale(key, s / 1.25);
+    else if (b.dataset.zoom === "fit") refit(key);
+    else if (b.dataset.zoom === "reset") setScale(key, 1);
+  });
+
+  // ---------- ホイールで拡大縮小（全画面ではそのまま、ふつうの表示では Ctrl を押しながら。ページのスクロールを止めないため） ----------
+  document.addEventListener("wheel", function (e) {
+    var canvas = e.target.closest ? e.target.closest(".flow-canvas") : null;
+    if (!canvas || (e.target.closest(".flow-fullbar"))) return;
+    if (!canvas.classList.contains("flow-max") && !e.ctrlKey) return;
+    var el = canvas.querySelector(".flow-inner");
+    if (!el || !el.querySelector("svg")) return;
+    e.preventDefault();
+    var key = keyOf(el);
+    var dy = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
+    setScale(key, (scales[key] || 1) * Math.exp(-dy * 0.0015), e.clientX, e.clientY);
+  }, { passive: false });
+
+  // ---------- つまんで移動（マウスの左ボタンで図を引っぱる。指での操作は、もとのスクロールに任せる） ----------
+  var drag = null, skipClick = false;
+  document.addEventListener("pointerdown", function (e) {
+    if (e.button !== 0 || e.pointerType === "touch" || !e.target.closest) return;
+    var canvas = e.target.closest(".flow-canvas");
+    if (!canvas || e.target.closest(".flow-fullbar")) return;
+    if (e.target === canvas && (e.offsetX > canvas.clientWidth || e.offsetY > canvas.clientHeight)) return;  // スクロールバーの上
+    drag = { canvas: canvas, x: e.clientX, y: e.clientY, left: canvas.scrollLeft, top: canvas.scrollTop, moved: false };
+  });
+  document.addEventListener("pointermove", function (e) {
+    if (!drag) return;
+    var dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 5) return;
+    if (!drag.moved) { drag.moved = true; drag.canvas.classList.add("is-panning"); }
+    drag.canvas.scrollLeft = drag.left - dx;
+    drag.canvas.scrollTop = drag.top - dy;
+  });
+  function endDrag() {
+    if (!drag) return;
+    drag.canvas.classList.remove("is-panning");
+    if (drag.moved) {  // 引っぱったあとに箱の上で離しても、案件詳細を開かない
+      skipClick = true;
+      setTimeout(function () { skipClick = false; }, 0);
+    }
+    drag = null;
+  }
+  document.addEventListener("pointerup", endDrag);
+  document.addEventListener("pointercancel", endDrag);
+  document.addEventListener("click", function (e) {
+    if (!skipClick || !e.target.closest || !e.target.closest(".flow-canvas")) return;
+    skipClick = false;
+    e.stopPropagation();
+    e.preventDefault();
+  }, true);
+  document.addEventListener("dragstart", function (e) {
+    if (e.target.closest && e.target.closest(".flow-canvas")) e.preventDefault();
   });
 })();
 ''',
@@ -13022,9 +13122,17 @@ document.addEventListener("DOMContentLoaded", function () {
 .lg-source { background: #fff3cd; border-color: #e0a800; }
 .lg-output { background: #fff; border-color: #0d6efd; border-style: solid; }
 .flow-max-btn { white-space: nowrap; }
-.card.flow-max { position: fixed; inset: 0; z-index: 1050; margin: 0; border-radius: 0; background: #fff; }
-.card.flow-max > .card-body { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.card.flow-max .flow-canvas { flex: 1 1 auto; max-height: none; min-height: 0; }
+.flow-canvas { cursor: grab; }
+.flow-canvas.is-panning, .flow-canvas.is-panning * { cursor: grabbing !important; }
+.flow-inner { -webkit-user-select: none; user-select: none; }
+.flow-canvas.flow-max { position: fixed; inset: 0; z-index: 1055; display: flex; margin: 0; max-height: none; border: 0; border-radius: 0; scrollbar-width: none; }
+.flow-canvas.flow-max::-webkit-scrollbar { display: none; }
+.flow-canvas.flow-max .flow-inner { flex: 0 0 auto; margin: auto; }
+.flow-max-host { animation: none !important; transform: none !important; }
+.flow-fullbar { display: none; }
+.flow-canvas.flow-max .flow-fullbar { position: fixed; top: 12px; right: 16px; z-index: 2; display: flex; gap: 2px; padding: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.94); box-shadow: 0 2px 14px rgba(0, 0, 0, 0.18); cursor: default; }
+.flow-fullbar button { border: 0; border-radius: 999px; background: transparent; padding: 0.3rem 0.75rem; font-size: 0.85rem; color: #343a40; white-space: nowrap; }
+.flow-fullbar button:hover { background: #eef1f4; }
 body.flow-max-open { overflow: hidden; }
 /* ---- 業務マップ 編集エディタ ---- */
 .fe-wrap { display: flex; flex-direction: column; height: calc(100vh - 150px); min-height: 520px; }
@@ -13494,9 +13602,10 @@ main > .alert-warning, main > .alert-danger { animation: ui-nudge 0.5s cubic-bez
 @keyframes ui-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
 .flow-inner > .text-muted.small:only-child { display: flex; align-items: center; justify-content: center; min-height: 160px; border-radius: 12px; background: linear-gradient(90deg, #f2f2f5 0%, #fbfbfd 40%, #f2f2f5 80%); background-size: 200% 100%; animation: ui-shimmer 1.6s linear infinite; }
 
-/* 最大表示は、ふわっと広がる */
+/* 全画面表示・最大表示は、ふわっと広がる */
 @keyframes ui-max-in { from { opacity: 0.35; transform: scale(0.985); } }
-.card.flow-max, .fe-wrap.is-max { animation: ui-max-in 0.28s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
+.fe-wrap.is-max { animation: ui-max-in 0.28s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
+.flow-canvas.flow-max { animation: ui-max-in 0.28s cubic-bezier(0.2, 0.7, 0.2, 1); }
 
 /* 開閉（詳細の記録など）を滑らかに */
 :root { interpolate-size: allow-keywords; }
