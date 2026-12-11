@@ -4931,13 +4931,13 @@ def build_intake_prompt(cfg, work_pattern=None, methods=None):
         "- 聞く順番:",
         *order,
         "- すでに state に入っていることは聞き直さない。相手がまとめて書いたり、手順書や画面の写真を送ったりしたら、読み取れることをすべて state に入れ、足りないことだけ聞く。",
-        f"- 手順を聞いている間は、毎回「次に何をしますか？」と聞き、chips に「{cfg['chip_done']}」を入れる。相手が「{done_short}」「以上」「終わり」「最後」などと答えたら手順は確定とし、それまでは別のことを聞かない。",
+        f"- 手順が1つ以上入ったら、手順を聞いている間は毎回「次に何をしますか？」と聞き、chips に「{cfg['chip_done']}」を入れる。手順がまだ1つもないとき（最初に何をするかを聞くとき）は、「{done_short}」の選択肢も「全部なら」の添え書きも出さない。相手が「{done_short}」「以上」「終わり」「最後」などと答えたら手順は確定とし、それまでは別のことを聞かない。",
         "- 特定の手順について聞くときは、必ず番号と手順名を添える（例:「①の『装置のトラブル状況を確認する』は、何を見て確認しますか？」）。「確認には何を使いますか？」のように、どの手順の話か分からない聞き方はしない。",
         "- 手順ごとに、流れ図の必須要素をそろえる:",
         *elements,
         "- 本人の答えから読み取れる要素は聞き直さず、自分で整理して state に入れる。「情報を集める」「資料を作る」「確認する」のように、必須要素が足りない・あいまいなときは、その手順の番号と名前を添えて短く確かめる（例:「①で、PMKからは何で受け取りますか？」「②の『原因を調べる』は、何を見て調べますか？」）。同じ手順の足りない要素は1回の質問にまとめてよい。手順を聞いている途中でもよい。",
         "- 本人が「分からない」と答えた要素は unknowns に入れて先へ進む。",
-        f"- 初めて「次に何をしますか？」と聞くときは「全部なら『{done_short}』を押してください」と添える。",
+        f"- 手順が1つ入って、初めて「次に何をしますか？」と聞くときは「全部なら『{done_short}』を押してください」と添える。",
         "- 相手が「意味が分からない」「おかしい」と言ったら、謝らずに言い換えて、同じことを聞き直す。",
     ]
     if extra:
@@ -5156,13 +5156,20 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
         remaining = max(0, int(data.get("remaining")))
     except (TypeError, ValueError):
         remaining = 0
-    return {
-        "reply": str(data.get("reply") or "").strip()[:400] or "続けてください。",
-        "chips": [str(c).strip()[:40] for c in _as_list(data.get("chips")) if str(c).strip()][:6],
-        "done": _truthy(data.get("done")),
-        "remaining": remaining,
-        "state": _clean_state(data.get("state") if isinstance(data.get("state"), dict) and data.get("state") else state, mask=False),
-    }
+    new_state = _clean_state(data.get("state") if isinstance(data.get("state"), dict) and data.get("state") else state, mask=False)
+    reply = str(data.get("reply") or "").strip()[:400]
+    chips = [str(c).strip()[:40] for c in _as_list(data.get("chips")) if str(c).strip()][:6]
+    if not new_state["steps"]:
+        reply, chips = _drop_done_chip(reply, chips, cfg["chip_done"])
+    return {"reply": reply or "続けてください。", "chips": chips, "done": _truthy(data.get("done")), "remaining": remaining, "state": new_state}
+
+
+def _drop_done_chip(reply, chips, chip_done):
+    """手順がまだ1つもないうちは「ここまで（手順はこれで全部）」を出さない（選択肢と「全部なら『ここまで』を押して」の添え書きを外す）"""
+    short = chip_done.split("（")[0].strip() or chip_done
+    chips = [c for c in chips if c != chip_done and c.split("（")[0].strip() != short]
+    reply = re.sub(r"[^。？?！!\n]*[「『]" + re.escape(short) + r"[」』][^。？?！!\n]*押[^。？?！!\n]*[。！!]?", "", reply).strip()
+    return reply, chips
 
 
 def ai_finalize(state, messages, wish, candidates, shift="", handlers=None, current=None):
