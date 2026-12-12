@@ -10529,7 +10529,7 @@ TEMPLATES = {
 {% macro zoom_toolbar(target) -%}
 <div class="btn-group btn-group-sm flow-toolbar" data-target="{{ target }}" role="group" aria-label="表示操作">
   <button type="button" class="btn btn-outline-secondary" data-zoom="out" title="縮小">－</button>
-  <button type="button" class="btn btn-outline-secondary" data-zoom="reset" title="元の大きさ">100%</button>
+  <button type="button" class="btn btn-outline-secondary flow-pct" data-zoom="fit" title="画面の幅に合わせる">100%</button>
   <button type="button" class="btn btn-outline-secondary" data-zoom="in" title="拡大">＋</button>
 </div>
 {%- endmacro %}
@@ -13602,7 +13602,8 @@ document.addEventListener("DOMContentLoaded", function () {
     flowchart: { htmlLabels: true, curve: "basis", nodeSpacing: 28, rankSpacing: 48, padding: 8, wrappingWidth: 1000 }
   });
 
-  var scales = {}, before = {};
+  // 図の欄の中にはスクロールバーを出さない。ふつうの表示では図を欄の幅に合わせ、欄は図の高さまで伸ばして、縦はページのスクロールで見る
+  var scales = {}, before = {}, fitted = {};  // fitted: ふつうの表示で、欄の幅に合わせたままか（手で拡大縮小したら外す）
   var MIN_SCALE = 0.05, MAX_SCALE = 4;
   var iconFont = document.fonts && document.fonts.load ? document.fonts.load('16px "bootstrap-icons"').catch(function () {}) : Promise.resolve();
 
@@ -13627,25 +13628,38 @@ document.addEventListener("DOMContentLoaded", function () {
     svg.style.maxWidth = "none";
     svg.style.width = Math.round(vb.width * s) + "px";
     svg.style.height = Math.round(vb.height * s) + "px";
-    document.querySelectorAll('[data-target="' + key + '"] [data-zoom="reset"]').forEach(function (pct) {
+    document.querySelectorAll('[data-target="' + key + '"] .flow-pct').forEach(function (pct) {
       pct.textContent = Math.round(s * 100) + "%";
     });
   }
 
-  // 拡大縮小。画面上の点 (cx, cy) の下にある図の場所が動かないようにする（指定がなければ図の欄の中央）
+  function isMax(canvas) {
+    return canvas.classList.contains("flow-max");
+  }
+  // 縦の位置。全画面では図の欄の中、ふつうの表示ではページ（欄は図の高さまで伸びていて、欄の中では縦に動かないため）
+  function topOf(canvas) {
+    return isMax(canvas) ? canvas.scrollTop : window.scrollY;
+  }
+  function setTop(canvas, y) {
+    if (isMax(canvas)) canvas.scrollTop = y;
+    else window.scrollTo({ top: y, behavior: "instant" });  // html の scroll-behavior: smooth に引きずられないよう、すぐ動かす
+  }
+
+  // 拡大縮小。画面上の点 (cx, cy) の下にある図の場所が動かないようにする（指定がなければ、図の欄の見えているところの中央）
   function setScale(key, s, cx, cy) {
     var el = flowEl(key), canvas = canvasOf(key);
     var svg = el && el.querySelector("svg");
     if (!svg || !canvas) return;
     var box = canvas.getBoundingClientRect();
-    if (cx == null) { cx = box.left + canvas.clientWidth / 2; cy = box.top + canvas.clientHeight / 2; }
+    if (cx == null) { cx = box.left + canvas.clientWidth / 2; cy = (Math.max(box.top, 0) + Math.min(box.bottom, window.innerHeight)) / 2; }
     var b = svg.getBoundingClientRect();
     var fx = b.width ? (cx - b.left) / b.width : 0, fy = b.height ? (cy - b.top) / b.height : 0;
     scales[key] = Math.max(MIN_SCALE, Math.min(MAX_SCALE, s));
+    if (!isMax(canvas)) fitted[key] = false;
     applyScale(el);
     var a = svg.getBoundingClientRect();
     canvas.scrollLeft += a.left + fx * a.width - cx;
-    canvas.scrollTop += a.top + fy * a.height - cy;
+    setTop(canvas, topOf(canvas) + a.top + fy * a.height - cy);
   }
 
   async function render(el) {
@@ -13659,14 +13673,7 @@ document.addEventListener("DOMContentLoaded", function () {
       var out = await mermaid.render("svg-" + el.id, def);
       el.innerHTML = out.svg;
       if (out.bindFunctions) out.bindFunctions(el);
-      var svg = el.querySelector("svg");
-      var vb = svg && svg.viewBox && svg.viewBox.baseVal;
-      var canvas = el.parentElement;
-      if (vb && vb.width && canvas) {
-        var fit = (canvas.clientWidth - 32) / vb.width;
-        scales[keyOf(el)] = Math.max(0.25, Math.min(1, fit));
-      }
-      applyScale(el);
+      refit(keyOf(el));
     } catch (e) {
       el.innerHTML = '<div class="text-danger small">図の描画に失敗しました: ' + (e && e.message ? e.message : e) + "</div>" +
         '<pre class="small text-muted">' + def.replace(/</g, "&lt;") + "</pre>";
@@ -13681,21 +13688,26 @@ document.addEventListener("DOMContentLoaded", function () {
     if (visible(el)) render(el);
   });
 
+  // 図が欄に収まる大きさ。ふつうの表示は幅だけ合わせ（小さい図を 100% より大きくはしない）、全画面は幅と高さの両方を合わせる
   function fitScale(el) {
     var svg = el && el.querySelector("svg");
     var vb = svg && svg.viewBox && svg.viewBox.baseVal;
     var canvas = el && el.parentElement;
     if (!vb || !vb.width || !canvas) return null;
-    return Math.max(MIN_SCALE, Math.min(1.5, (canvas.clientWidth - 32) / vb.width, (canvas.clientHeight - 32) / vb.height));
+    var w = (canvas.clientWidth - 32) / vb.width;
+    return Math.max(MIN_SCALE, isMax(canvas) ? Math.min(1.5, w, (canvas.clientHeight - 32) / vb.height) : Math.min(1, w));
   }
 
-  // 図の全体が欄に収まる大きさにする
+  // 図を欄に収める（描いたとき、「画面の幅に合わせる」、画面の大きさが変わったとき、全画面にしたとき）
   function refit(key) {
     var el = flowEl(key), canvas = canvasOf(key);
     var s = fitScale(el);
     if (!s) return;
     scales[key] = s;
     applyScale(el);
+    var again = fitScale(el);  // 図の高さでページにスクロールバーが出て、欄が狭くなったときは、もう一度だけ合わせる
+    if (again < s) { scales[key] = again; applyScale(el); }
+    if (!isMax(canvas)) fitted[key] = true;
     canvas.scrollLeft = 0;
     canvas.scrollTop = 0;
   }
@@ -13710,33 +13722,44 @@ document.addEventListener("DOMContentLoaded", function () {
     bar.setAttribute("aria-label", "表示操作");
     bar.innerHTML =
       '<button type="button" data-zoom="out" title="縮小">－</button>' +
-      '<button type="button" data-zoom="reset" title="元の大きさ（100%）">100%</button>' +
+      '<button type="button" class="flow-pct" data-zoom="reset" title="元の大きさ（100%）">100%</button>' +
       '<button type="button" data-zoom="in" title="拡大">＋</button>' +
       '<button type="button" data-zoom="fit" title="図の全体を表示"><i class="bi bi-aspect-ratio"></i> 全体</button>' +
       '<button type="button" data-max="1" title="元の画面に戻る（Esc）"><i class="bi bi-fullscreen-exit"></i> 閉じる</button>';
     canvas.appendChild(bar);
   }
 
+  var leaving = null;  // ブラウザーの全画面を終えている途中の図
+
+  // 全画面から戻ったときに、図の大きさとページの位置を元に戻す
+  function restore(key) {
+    var b = before[key], canvas = canvasOf(key);
+    if (!b || !canvas || isMax(canvas)) return;
+    if (b.fit) refit(key);  // 幅に合わせていた図は、いまの欄の幅に合わせ直す
+    else { scales[key] = b.s; applyScale(flowEl(key)); canvas.scrollLeft = b.x; }
+    canvas.scrollTop = 0;
+    setTop(canvas, b.y);
+  }
+
   function setMax(key, on) {
     var canvas = canvasOf(key);
-    if (!canvas || canvas.classList.contains("flow-max") === on) return;
+    if (!canvas || isMax(canvas) === on) return;
+    if (on) before[key] = { s: scales[key] || 1, fit: fitted[key], x: canvas.scrollLeft, y: topOf(canvas) };  // 欄を画面に固定するとページが短くなるので、先に控える
     canvas.classList.toggle("flow-max", on);
     document.body.classList.toggle("flow-max-open", on);
     if (on) {
-      before[key] = { s: scales[key] || 1, x: canvas.scrollLeft, y: canvas.scrollTop };
       fullBar(canvas, key);
       var host = canvas.closest(".card");
       if (host) host.classList.add("flow-max-host");  // カードが現れるときの動き（transform）が残っていると、図の欄を画面いっぱいに固定できない
       if (canvas.requestFullscreen) canvas.requestFullscreen().then(function () { canvas.dataset.fs = "1"; }).catch(function () {});
       setTimeout(function () { refit(key); }, 80);
     } else {
-      if (document.fullscreenElement === canvas && document.exitFullscreen) document.exitFullscreen().catch(function () {});
+      if (document.fullscreenElement === canvas && document.exitFullscreen) {
+        leaving = key;  // 終わるまでは欄がまだ画面いっぱいなので、終わったらもう一度元に戻す
+        document.exitFullscreen().catch(function () {});
+      }
       canvas.dataset.fs = "";
-      var b = before[key] || {};
-      scales[key] = b.s || scales[key] || 1;
-      applyScale(flowEl(key));
-      canvas.scrollLeft = b.x || 0;
-      canvas.scrollTop = b.y || 0;
+      restore(key);
     }
   }
 
@@ -13754,13 +13777,18 @@ document.addEventListener("DOMContentLoaded", function () {
       if (document.fullscreenElement === canvas) setTimeout(function () { refit(key); }, 80);
       else if (canvas.dataset.fs === "1") setMax(key, false);
     });
+    if (leaving && !document.fullscreenElement) { restore(leaving); leaving = null; }
   });
   document.addEventListener("keydown", function (e) {
     if (e.key !== "Escape") return;
     maxCanvases().forEach(function (canvas) { setMax(keyOfCanvas(canvas), false); });
   });
+  // 画面の大きさが変わったら、全画面の図と、幅に合わせたままの図を合わせ直す
   window.addEventListener("resize", function () {
-    maxCanvases().forEach(function (canvas) { refit(keyOfCanvas(canvas)); });
+    document.querySelectorAll(".flow-canvas").forEach(function (canvas) {
+      var key = keyOfCanvas(canvas);
+      if (isMax(canvas) || fitted[key]) refit(key);
+    });
   });
 
   // ---------- ボタン（図の上の － ％ ＋ 全画面 と、全画面のときの浮いたボタン） ----------
@@ -13779,7 +13807,7 @@ document.addEventListener("DOMContentLoaded", function () {
     var key = b.parentNode.dataset.target;
     var canvas = canvasOf(key);
     if (!canvas) return;
-    if (b.dataset.max) { setMax(key, !canvas.classList.contains("flow-max")); return; }
+    if (b.dataset.max) { setMax(key, !isMax(canvas)); return; }
     var s = scales[key] || 1;
     if (b.dataset.zoom === "in") setScale(key, s * 1.25);
     else if (b.dataset.zoom === "out") setScale(key, s / 1.25);
@@ -13791,7 +13819,7 @@ document.addEventListener("DOMContentLoaded", function () {
   document.addEventListener("wheel", function (e) {
     var canvas = e.target.closest ? e.target.closest(".flow-canvas") : null;
     if (!canvas || e.target.closest(".flow-fullbar")) return;
-    if (!canvas.classList.contains("flow-max") && !e.ctrlKey) return;
+    if (!isMax(canvas) && !e.ctrlKey) return;
     var el = canvas.querySelector(".flow-inner");
     if (!el || !el.querySelector("svg")) return;
     e.preventDefault();
@@ -13800,14 +13828,13 @@ document.addEventListener("DOMContentLoaded", function () {
     setScale(key, (scales[key] || 1) * Math.exp(-dy * 0.0015), e.clientX, e.clientY);
   }, { passive: false });
 
-  // ---------- つまんで移動（マウスの左ボタンで図を引っぱる。指での操作は、もとのスクロールに任せる） ----------
+  // ---------- つまんで移動（マウスの左ボタンで図を引っぱる。ふつうの表示では、縦はページが動く。指での操作は、もとのスクロールに任せる） ----------
   var drag = null, skipClick = false;
   document.addEventListener("pointerdown", function (e) {
     if (e.button !== 0 || e.pointerType === "touch" || !e.target.closest) return;
     var canvas = e.target.closest(".flow-canvas");
     if (!canvas || e.target.closest(".flow-fullbar")) return;
-    if (e.target === canvas && (e.offsetX > canvas.clientWidth || e.offsetY > canvas.clientHeight)) return;  // スクロールバーの上
-    drag = { canvas: canvas, x: e.clientX, y: e.clientY, left: canvas.scrollLeft, top: canvas.scrollTop, moved: false };
+    drag = { canvas: canvas, x: e.clientX, y: e.clientY, left: canvas.scrollLeft, top: topOf(canvas), moved: false };
   });
   document.addEventListener("pointermove", function (e) {
     if (!drag) return;
@@ -13815,7 +13842,7 @@ document.addEventListener("DOMContentLoaded", function () {
     if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 5) return;
     if (!drag.moved) { drag.moved = true; drag.canvas.classList.add("is-panning"); }
     drag.canvas.scrollLeft = drag.left - dx;
-    drag.canvas.scrollTop = drag.top - dy;
+    setTop(drag.canvas, drag.top - dy);
   });
   function endDrag() {
     if (!drag) return;
@@ -13851,14 +13878,16 @@ document.addEventListener("DOMContentLoaded", function () {
   vertical-align: middle;
 }
 .flow-canvas {
-  overflow: auto;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
   border: 1px solid var(--ui-line);
   border-radius: var(--ui-radius-sm);
   background: #fff;
   min-height: 240px;
-  max-height: 72vh;
   margin-top: 0.75rem;
 }
+.flow-canvas::-webkit-scrollbar { display: none; }
 .flow-inner {
   display: inline-block;
   padding: 12px;
@@ -13922,8 +13951,7 @@ document.addEventListener("DOMContentLoaded", function () {
 .flow-canvas { cursor: grab; }
 .flow-canvas.is-panning, .flow-canvas.is-panning * { cursor: grabbing !important; }
 .flow-inner { -webkit-user-select: none; user-select: none; }
-.flow-canvas.flow-max { position: fixed; inset: 0; z-index: 1055; display: flex; margin: 0; max-height: none; border: 0; border-radius: 0; scrollbar-width: none; }
-.flow-canvas.flow-max::-webkit-scrollbar { display: none; }
+.flow-canvas.flow-max { position: fixed; inset: 0; z-index: 1055; display: flex; margin: 0; overflow: auto; border: 0; border-radius: 0; }
 .flow-canvas.flow-max .flow-inner { flex: 0 0 auto; margin: auto; }
 .flow-max-host { animation: none !important; transform: none !important; }
 .flow-fullbar { display: none; }
