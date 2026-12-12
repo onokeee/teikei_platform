@@ -6605,7 +6605,7 @@ def _options():
     }
 
 def _doc_options():
-    """「自動化したい業務の手順書を送る」を出すときだけ、添付の上限を返す（メールを送れない設定なら None で、ボタンを出さない）"""
+    """「自動化したい業務の手順書を送る」を使えるときだけ、添付の上限を返す（メールを送れない設定なら None）"""
     s = mail_settings()
     return None if mail_problems(s) else {"max_mb": s.max_mb, "max_files": DOC_MAX_FILES}
 
@@ -6613,22 +6613,44 @@ def _entry_args():
     args = request.args
     return norm_emp_id(args.get("emp")), (args.get("task") or "").strip()[:200], (args.get("src") or "").strip(), args.get("m", type=int)
 
+def _entry_query():
+    """月次アンケートの続き・手順書のメールのリンクで渡された値（空のものは付けない）"""
+    return {k: v for k, v in zip(("emp", "task", "src", "m"), _entry_args()) if v}
+
 @bp_survey.route("/")
 def index():
+    """入口: 「AI と対話して登録する」と「自動化したい業務の手順書を送る」を大きく出して選んでもらう"""
+    q = _entry_query()
+    if q:  # 月次アンケートの続き・前に送った手順書のメールのリンクは、そのまま AI と対話して登録する画面へ
+        return redirect(url_for("survey.ai_page", **q))
+    return render_template("survey/choose.html", doc=_doc_options())
+
+def _render_form(mode):
+    """mode: ai（AI と対話して登録する）／doc（自動化したい業務の手順書を送る）。基本情報は同じ欄を使う"""
     emp, task, src, m = _entry_args()
     session.pop("respondent_id", None)
-    monthly = _monthly_context(emp, src, m)
+    monthly = _monthly_context(emp, src, m) if mode == "ai" else None
     if monthly is not None:
         session.pop("monthly_last", None)
         session["monthly_handoff"] = monthly["id"]
     else:
         session.pop("monthly_handoff", None)
-    return render_template("survey/index.html", state=_state(None), options=_options(), emp=emp, prefill=task, monthly=monthly, doc=_doc_options())
+    return render_template("survey/index.html", mode=mode, state=_state(None), options=_options(), emp=emp, prefill=task if mode == "ai" else "", monthly=monthly,
+                           doc=_doc_options() if mode == "doc" else None)
+
+@bp_survey.route("/ai")
+def ai_page():
+    return _render_form("ai")
+
+@bp_survey.route("/doc")
+def doc_page():
+    if _doc_options() is None:  # メールを送れない設定のうちは、入口に戻す（入口で「いまは使えません」と出す）
+        return redirect(url_for("survey.index"))
+    return _render_form("doc")
 
 @bp_survey.route("/start")
 def start():
-    emp, task, src, m = _entry_args()
-    return redirect(url_for("survey.index", emp=emp or None, task=task or None, src=src or None, m=m or None))
+    return redirect(url_for("survey.ai_page", **_entry_query()))
 
 # ----- API: 基本情報 -----
 @bp_survey.post("/api/respondent")
@@ -7090,7 +7112,7 @@ def api_procedure():
     lines += [f"この業務をどうしたいですか: {v['wish']}", "補足: " + (v["note"] or "（なし）"), "",
               f"■ 手順書（{len(attachments)} 個・合計 {file_size_label(total)}）"]
     lines += [f"・{a['filename']}（{file_size_label(len(a['data']))}）" for a in attachments]
-    lines += ["", "登録する画面（依頼した人のユーザーIDと業務名を入れた状態で開きます）:", url_for("survey.index", emp=r.emp_id, task=v["title"], _external=True),
+    lines += ["", "登録する画面（依頼した人のユーザーIDと業務名を入れた状態で開きます）:", url_for("survey.ai_page", emp=r.emp_id, task=v["title"], _external=True),
               "", "受け付けた日時: " + datetime.now().strftime("%Y/%m/%d %H:%M")]
     sender_line = f"送信者: {name}（ユーザーID: {r.emp_id}）" if name else f"送信者: ユーザーID {r.emp_id}"
     try:
@@ -11783,7 +11805,8 @@ TEMPLATES = {
 {%- endmacro %}
 ''',
     'survey/index.html': r'''{% extends "base.html" %}
-{% block title %}自動化したい業務を登録{% endblock %}
+{# mode: ai（AI と対話して登録する）／doc（自動化したい業務の手順書を送る）。基本情報の欄と survey.js は同じものを使う #}
+{% block title %}{{ "自動化したい業務の手順書を送る" if mode == "doc" else "自動化したい業務を登録" }}{% endblock %}
 {% macro pill_fields(prefix) -%}
 <div class="rq-field" data-key="frequency"><div class="rq-label"><span>頻度</span><span class="rq-req">必須</span></div><div class="rq-pills" id="{{ prefix }}frequency"></div><div class="rq-err"></div></div>
         <div class="rq-field" data-key="duration"><div class="rq-label"><span>1回の時間</span><span class="rq-req">必須</span></div><div class="rq-pills" id="{{ prefix }}duration"></div><div class="rq-err"></div></div>
@@ -11793,11 +11816,15 @@ TEMPLATES = {
 {% block content %}
 <div class="rq" id="rq">
   <div class="rq-top">
+    {% if mode == "doc" %}
+    <h1 class="rq-title">自動化したい業務の手順書を送る{{ C.tip("手順書（Word・Excel・PowerPoint・PDF・写真など）を送ると、受け取った推進メンバーが手順書から手順を抜き出して、この業務を登録します。AI とは話しません。") }}</h1>
+    {% else %}
     <h1 class="rq-title">自動化したい業務を登録</h1>
     <div class="rq-intro">
       <p class="rq-lead">AI と対話して、現在の業務の流れを登録しよう</p>
       <p class="rq-sub">なるべく正確に、詳細に書けば書くほど、自動化の着手優先度を AI が高く判定します。</p>
     </div>
+    {% endif %}
   </div>
 
   <section class="card rq-card rq-sec" id="sec-person">
@@ -11807,6 +11834,33 @@ TEMPLATES = {
     </div>
   </section>
 
+  {% if mode == "doc" %}
+  <section class="card rq-card rq-sec" id="sec-task">
+    <div class="card-body">
+      <div class="rq-sec-head"><span class="rq-no">2</span><span class="rq-sec-title">登録する業務と手順書</span></div>
+      <div id="rq-doc" class="rq-doc">
+        <div class="rq-field" data-key="title"><div class="rq-label"><span>業務名</span><span class="rq-req">必須</span></div><input type="text" class="form-control" id="rq-doc-title" maxlength="200" placeholder="例：日報の実績を集計表に転記する"><div class="rq-err"></div></div>
+        <div class="rq-field" data-key="workers"><div class="rq-label"><span>作業対象者</span><span class="rq-req">必須</span>{{ C.tip("この業務をやっている人（役割と人数）。") }}</div><input type="text" class="form-control" id="rq-doc-workers" maxlength="200" placeholder="例：自分だけ／各班の班長（4人）"><div class="rq-err"></div></div>
+        {{ pill_fields('rq-doc-') }}
+        <div class="rq-field" data-key="files"><div class="rq-label"><span>手順書</span><span class="rq-req">必須</span>{{ C.tip("Word・Excel・PowerPoint・PDF・写真など、形式は問いません。" ~ doc.max_files ~ " 個まで、合計 " ~ doc.max_mb ~ " MB まで。") }}</div>
+          <label class="rq-drop" id="rq-doc-drop"><input type="file" id="rq-doc-files" multiple class="d-none"><i class="bi bi-cloud-arrow-up" aria-hidden="true"></i><span>ここにファイルをドロップするか、クリックして選ぶ</span></label>
+          <ul class="rq-doc-files" id="rq-doc-list"></ul><div class="rq-err"></div></div>
+        <div class="rq-field" data-key="note"><div class="rq-label"><span>補足</span></div><textarea class="form-control" id="rq-doc-note" rows="3" maxlength="2000" placeholder="手順書に書いていないこと・困っていることなど（なくてもかまいません）"></textarea><div class="rq-err"></div></div>
+        <div class="alert alert-danger py-2 small d-none" id="rq-doc-error"></div>
+        <div class="rq-actions">
+          <button type="button" class="btn btn-primary btn-lg" id="rq-doc-send"><i class="bi bi-send"></i> 手順書を送る</button>
+        </div>
+      </div>
+      <div id="rq-doc-done" class="rq-result d-none">
+        <div class="rq-check"><i class="bi bi-check-lg"></i></div>
+        <div class="fw-semibold">手順書を送りました</div>
+        <div class="text-muted small mt-1">推進メンバーが手順書から流れを登録します。</div>
+        <div class="text-muted small d-none" id="rq-doc-done-note"></div>
+        <button type="button" class="btn btn-outline-primary mt-3" id="rq-doc-again"><i class="bi bi-plus-lg"></i> 続けてほかの業務の手順書を送る</button>
+      </div>
+    </div>
+  </section>
+  {% else %}
   <section class="card rq-card rq-sec" id="sec-task">
     <div class="card-body">
       <div class="rq-sec-head"><span class="rq-no">2</span><span class="rq-sec-title">登録する業務</span></div>
@@ -11819,7 +11873,6 @@ TEMPLATES = {
           <input type="text" class="form-control" id="rq-title" placeholder="分かる範囲で（例：日報の実績を集計表に転記する）" maxlength="200" aria-label="業務名">
         </div>
         <div id="rq-dup-note" class="rq-dup d-none"></div>
-        {% if doc %}<div class="rq-doc-entry"><button type="button" class="btn btn-outline-secondary btn-sm" id="rq-doc-open"><i class="bi bi-paperclip"></i> 自動化したい業務の手順書を送る</button>{{ C.tip("手順書（Word・Excel・PowerPoint・PDF など）がある業務は、AI と話さずに手順書を送って依頼できます。推進メンバーが手順書から流れを登録します。") }}</div>{% endif %}
         {% if not ai_enabled %}<div class="alert alert-warning py-2 small mt-2 mb-0">いまは AI の聞き取りを使えないため、登録できません。改善チームに連絡してください。</div>{% endif %}
       </div>
 
@@ -11875,31 +11928,6 @@ TEMPLATES = {
         <div id="rq-dup" class="rq-dup d-none"></div>
       </div>
 
-      {% if doc %}
-      <div id="rq-doc" class="rq-doc d-none">
-        <div class="rq-doc-head"><i class="bi bi-paperclip" aria-hidden="true"></i><span>自動化したい業務の手順書を送る</span>{{ C.tip("推進メンバーが手順書から手順を抜き出して、この業務を登録します。") }}</div>
-        <div class="rq-field" data-key="title"><div class="rq-label"><span>業務名</span><span class="rq-req">必須</span></div><input type="text" class="form-control" id="rq-doc-title" maxlength="200" placeholder="例：日報の実績を集計表に転記する"><div class="rq-err"></div></div>
-        <div class="rq-field" data-key="workers"><div class="rq-label"><span>作業対象者</span><span class="rq-req">必須</span>{{ C.tip("この業務をやっている人（役割と人数）。") }}</div><input type="text" class="form-control" id="rq-doc-workers" maxlength="200" placeholder="例：自分だけ／各班の班長（4人）"><div class="rq-err"></div></div>
-        {{ pill_fields('rq-doc-') }}
-        <div class="rq-field" data-key="files"><div class="rq-label"><span>手順書</span><span class="rq-req">必須</span>{{ C.tip("Word・Excel・PowerPoint・PDF・写真など、形式は問いません。" ~ doc.max_files ~ " 個まで、合計 " ~ doc.max_mb ~ " MB まで。") }}</div>
-          <label class="rq-drop" id="rq-doc-drop"><input type="file" id="rq-doc-files" multiple class="d-none"><i class="bi bi-cloud-arrow-up" aria-hidden="true"></i><span>ここにファイルをドロップするか、クリックして選ぶ</span></label>
-          <ul class="rq-doc-files" id="rq-doc-list"></ul><div class="rq-err"></div></div>
-        <div class="rq-field" data-key="note"><div class="rq-label"><span>補足</span></div><textarea class="form-control" id="rq-doc-note" rows="3" maxlength="2000" placeholder="手順書に書いていないこと・困っていることなど（なくてもかまいません）"></textarea><div class="rq-err"></div></div>
-        <div class="alert alert-danger py-2 small d-none" id="rq-doc-error"></div>
-        <div class="rq-actions">
-          <button type="button" class="btn btn-outline-secondary" id="rq-doc-cancel">やめる</button>
-          <button type="button" class="btn btn-primary btn-lg" id="rq-doc-send"><i class="bi bi-send"></i> 手順書を送る</button>
-        </div>
-      </div>
-      <div id="rq-doc-done" class="rq-result d-none">
-        <div class="rq-check"><i class="bi bi-check-lg"></i></div>
-        <div class="fw-semibold">手順書を送りました</div>
-        <div class="text-muted small mt-1">推進メンバーが手順書から流れを登録します。</div>
-        <div class="text-muted small d-none" id="rq-doc-done-note"></div>
-        <button type="button" class="btn btn-outline-primary mt-3" id="rq-doc-again">続けてほかの業務を登録する</button>
-      </div>
-      {% endif %}
-
       <div id="rq-result" class="rq-result d-none">
         <div class="rq-check"><i class="bi bi-check-lg"></i></div>
         <div class="fw-semibold" id="rq-result-title"></div>
@@ -11937,6 +11965,7 @@ TEMPLATES = {
       <a class="btn btn-primary" href="{{ url_for('board.index') }}">活動状況を見る</a>
     </div>
   </section>
+  {% endif %}
 </div>
 <div class="rq-toast" id="rq-toast"></div>
 {% endblock %}
@@ -11945,6 +11974,7 @@ TEMPLATES = {
 <script id="rq-state" type="application/json">{{ state|tojson }}</script>
 <script>
   window.RQ_CONFIG = {
+    mode: {{ mode|tojson }},
     emp: {{ emp|tojson }},
     ai: {{ ai_enabled|tojson }},
     prefill: {{ prefill|tojson }},
@@ -11961,8 +11991,33 @@ TEMPLATES = {
     }
   };
 </script>
-<script src="{{ C.MERMAID_JS }}"></script>
+{% if mode != "doc" %}<script src="{{ C.MERMAID_JS }}"></script>{% endif %}
 <script src="{{ url_for('static', filename='survey.js') }}"></script>
+{% endblock %}
+''',
+    'survey/choose.html': r'''{% extends "base.html" %}
+{% block title %}自動化したい業務を登録{% endblock %}
+{# 大きなボタン1つ分。off（使えない理由）があれば押せない形で出し、管理者には直す画面へのリンク（fix）を添える #}
+{% macro way(kind, icon, title, text, href, off="", fix=none) -%}
+{% if off %}<div class="rq-way is-{{ kind }} is-off" aria-disabled="true">{% else %}<a class="rq-way is-{{ kind }}" href="{{ href }}">{% endif %}
+  <span class="rq-way-icon" aria-hidden="true"><i class="bi {{ icon }}"></i></span>
+  <span class="rq-way-title">{{ title }}</span>
+  <span class="rq-way-text">{{ text }}</span>
+  {% if off %}<span class="rq-way-off">{{ off }}{% if fix %} <a href="{{ fix[1] }}">{{ fix[0] }}</a>{% endif %}</span>{% else %}<span class="rq-way-go" aria-hidden="true"><i class="bi bi-arrow-right"></i></span>{% endif %}
+{% if off %}</div>{% else %}</a>{% endif %}
+{%- endmacro %}
+{% block content %}
+<div class="rq rq-choose">
+  <div class="rq-top"><h1 class="rq-title">自動化したい業務を登録</h1></div>
+  <div class="rq-ways">
+    {{ way("ai", "bi-chat-dots", "AI と対話して登録する", "手順書がなくても、AI と対話すると、自動化に必要な情報がまとまり登録できます", url_for("survey.ai_page"),
+           "" if ai_enabled else ("AI の設定がまだのため、いまは使えません。" if current_user else "いまは AI の聞き取りを使えません。改善チームに連絡してください"),
+           ("管理を開く", url_for("admin.index")) if current_user else none) }}
+    {{ way("doc", "bi-file-earmark-arrow-up", "自動化したい業務の手順書を送る", "手順書がある方は、こちらで簡単に登録できます。受け取った推進メンバーが登録します", url_for("survey.doc_page"),
+           "" if doc else ("メールの設定がまだのため、いまは使えません。" if current_user else "いまは手順書を送れません。推進メンバーに知らせてください"),
+           ("メール設定を開く", url_for("admin.mail_page")) if current_user else none) }}
+  </div>
+</div>
 {% endblock %}
 ''',
 }
@@ -14494,7 +14549,7 @@ summary { transition: color 0.15s ease; }
 .qe-orig { grid-column: 1 / -1; font-size: 0.8rem; color: var(--ui-text-2); }
 .qe-orig:empty { display: none; }
 @media (max-width: 575.98px) { .qe-q.qe-sub { margin-left: 0.75rem; } .qe-choice { grid-template-columns: 1fr; } }
-/* ---- 自動化したい業務を登録（1画面） ---- */
+/* ---- 自動化したい業務を登録（入口・AI と対話して登録する・手順書を送る） ---- */
 .rq { margin: 0 auto; }
 .rq-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem 1.5rem; margin-bottom: 1rem; }
 .rq-title { font-size: 1.6rem; margin: 0; }
@@ -14634,8 +14689,30 @@ summary { transition: color 0.15s ease; }
 .mq-next-tasks { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.15rem 0.9rem; margin-bottom: 0.6rem; font-size: 0.92rem; }
 .mq-next-tasks span::before { content: "・"; color: var(--ui-text-2); }
 .rq-pick-row { display: flex; gap: 0.5rem; }
-.rq-doc-entry { display: flex; align-items: center; gap: 0.35rem; margin-top: 0.75rem; }
-.rq-doc-head { display: flex; align-items: center; gap: 0.45rem; font-weight: 700; font-size: 1.05rem; margin-bottom: 1rem; }
+/* 入口: 「AI と対話して登録する」と「自動化したい業務の手順書を送る」の大きなボタン */
+.rq-ways { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.25rem; }
+.rq-way { position: relative; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 0.85rem; min-height: clamp(16rem, 46vh, 26rem); padding: 2.5rem 2.5rem 2.25rem; border-radius: var(--ui-radius); background: var(--ui-surface); box-shadow: var(--ui-shadow), inset 0 0 0 1px rgba(0, 0, 0, 0.025); color: var(--ui-text); text-decoration: none; transition: transform 0.15s ease, box-shadow 0.15s ease; }
+a.rq-way:hover { transform: translateY(-3px); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.1), inset 0 0 0 2px var(--ui-accent); color: var(--ui-text); text-decoration: none; }
+a.rq-way.is-doc:hover { box-shadow: 0 10px 30px rgba(0, 0, 0, 0.1), inset 0 0 0 2px var(--ui-green); }
+a.rq-way:focus-visible { outline: none; box-shadow: var(--ui-shadow), 0 0 0 4px rgba(0, 113, 227, 0.3); }
+.rq-way-icon { display: inline-flex; align-items: center; justify-content: center; width: 5rem; height: 5rem; border-radius: 1.35rem; color: #fff; font-size: 2.5rem; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12); }
+.rq-way.is-ai .rq-way-icon { background: linear-gradient(135deg, #0a84ff, #4da3ff); }
+.rq-way.is-doc .rq-way-icon { background: linear-gradient(135deg, #28b24a, #34c759); }
+.rq-way-title { font-size: 1.85rem; font-weight: 700; letter-spacing: -0.02em; line-height: 1.3; }
+.rq-way-text { color: var(--ui-text-2); font-size: 1.1rem; line-height: 1.65; }
+.rq-way-go { position: absolute; top: 2rem; right: 2rem; display: inline-flex; align-items: center; justify-content: center; width: 3rem; height: 3rem; border-radius: 50%; background: var(--ui-fill); color: var(--ui-text-2); font-size: 1.4rem; transition: background 0.15s, color 0.15s, transform 0.15s; }
+a.rq-way.is-ai:hover .rq-way-go { background: var(--ui-accent); color: #fff; transform: translateX(3px); }
+a.rq-way.is-doc:hover .rq-way-go { background: var(--ui-green); color: #fff; transform: translateX(3px); }
+.rq-way.is-off .rq-way-icon { filter: grayscale(1); opacity: 0.45; }
+.rq-way.is-off .rq-way-title, .rq-way.is-off .rq-way-text { opacity: 0.55; }
+.rq-way-off { margin-top: 0.35rem; font-size: 0.9rem; color: var(--ui-yellow-text); background: var(--ui-yellow-soft); border-radius: var(--ui-radius-sm); padding: 0.45rem 0.75rem; }
+@media (max-width: 767.98px) {
+  .rq-ways { grid-template-columns: 1fr; gap: 1rem; }
+  .rq-way { min-height: 0; padding: 1.5rem 1.35rem; }
+  .rq-way-icon { width: 3.25rem; height: 3.25rem; font-size: 1.6rem; }
+  .rq-way-title { font-size: 1.3rem; }
+  .rq-way-go { top: 1.4rem; right: 1.25rem; }
+}
 .rq-drop { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.3rem; padding: 1.1rem; margin: 0; border: 2px dashed var(--ui-line); border-radius: var(--ui-radius-sm); background: var(--ui-fill); color: var(--ui-text-2); cursor: pointer; text-align: center; transition: border-color 0.15s, background 0.15s; }
 .rq-drop:hover, .rq-drop.is-over { border-color: var(--ui-accent); background: var(--ui-accent-soft); color: var(--ui-accent-text); }
 .rq-drop > .bi { font-size: 1.6rem; }
@@ -14746,6 +14823,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   var O = JSON.parse(document.getElementById("rq-options").textContent);
   var S = JSON.parse(document.getElementById("rq-state").textContent);
   var CFG = window.RQ_CONFIG || { api: {} };
+  var AI = CFG.mode !== "doc";  // 手順書を送る画面（doc）には、AI の聞き取りの部品がない
   var toastTimer = null, timers = {}, renderSeq = 0;
   if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: "loose", theme: "neutral", fontFamily: "inherit", flowchart: { htmlLabels: true, curve: "basis", nodeSpacing: 22, rankSpacing: 36, padding: 6, wrappingWidth: 1000 } });
 
@@ -14877,6 +14955,8 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     var on = patWrap.querySelector("select").value === O.shift_pattern;
     teamWrap.classList.toggle("d-none", !on);
     if (!on) { teamWrap.querySelector("select").value = ""; clearError(teamWrap); }
+    var docShift = $("rq-doc-shift-field");  // 手順書を送る画面の「いつやりますか」も、選んでいる勤務形態で出し分ける
+    if (docShift) docShift.classList.toggle("d-none", !on);
   }
   patWrap.querySelector("select").addEventListener("change", syncTeam);
   syncTeam();
@@ -14947,7 +15027,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       setIdentity(idProblem, true);
     }
   }
-  empInput.addEventListener("input", function () { $("rq-done").classList.add("d-none"); debounce("lookup", lookupEmp, 500); });
+  empInput.addEventListener("input", function () { if (AI) $("rq-done").classList.add("d-none"); debounce("lookup", lookupEmp, 500); });
   empInput.addEventListener("change", lookupEmp);
   var personSaving = null, personSent = "", personAgain = false;
   function savePerson(showErr) {
@@ -14990,18 +15070,141 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     return personSaving;
   }
   function empNow() { return empInput.value.trim(); }
+  function shiftWork() { return !!(S.respondent && S.respondent.work_pattern === O.shift_pattern); }
+
+  // ---------- 自動化したい業務の手順書を送る（別の画面。メールで推進メンバーへ。AI は使わない） ----------
+  function initDoc() {
+    var docBox = $("rq-doc"), docDoneBox = $("rq-doc-done"), docFiles = [];
+    function docField(key) { return docBox.querySelector('.rq-field[data-key="' + key + '"]'); }
+    function sizeLabel(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB"; }
+    function docTotal() { return docFiles.reduce(function (a, f) { return a + f.size; }, 0); }
+    function fileIcon(name) {
+      var ext = (String(name).split(".").pop() || "").toLowerCase();
+      if (/^(xls|xlsx|xlsm|xlsb|csv)$/.test(ext)) return "bi-file-earmark-excel";
+      if (/^(doc|docx|docm|rtf)$/.test(ext)) return "bi-file-earmark-word";
+      if (/^(ppt|pptx|pptm)$/.test(ext)) return "bi-file-earmark-ppt";
+      if (ext === "pdf") return "bi-file-earmark-pdf";
+      if (/^(png|jpe?g|gif|bmp|webp|heic)$/.test(ext)) return "bi-file-earmark-image";
+      return "bi-file-earmark";
+    }
+    function renderDocFiles() {
+      var list = $("rq-doc-list");
+      list.innerHTML = "";
+      docFiles.forEach(function (f, i) {
+        var li = el("li", "rq-doc-file");
+        li.appendChild(el("i", "bi " + fileIcon(f.name))).setAttribute("aria-hidden", "true");
+        li.appendChild(el("span", "rq-doc-fname", f.name));
+        li.appendChild(el("span", "rq-doc-fsize", sizeLabel(f.size)));
+        var del = button("btn btn-link btn-sm rq-doc-fdel", "", function () { docFiles.splice(i, 1); renderDocFiles(); });
+        del.setAttribute("aria-label", f.name + " を外す");
+        del.appendChild(el("i", "bi bi-x-lg"));
+        li.appendChild(del);
+        list.appendChild(li);
+      });
+      if (docFiles.length) {
+        var over = docTotal() > CFG.doc.max_mb * 1048576 || docFiles.length > CFG.doc.max_files;
+        list.appendChild(el("li", "rq-doc-total" + (over ? " is-over" : ""), docFiles.length + " 個・合計 " + sizeLabel(docTotal()) + "（" + CFG.doc.max_files + " 個・" + CFG.doc.max_mb + " MB まで）"));
+      }
+      clearError(docField("files"));
+    }
+    function addDocFiles(files) {
+      Array.prototype.forEach.call(files || [], function (f) {
+        if (!docFiles.some(function (x) { return x.name === f.name && x.size === f.size && x.lastModified === f.lastModified; })) docFiles.push(f);
+      });
+      renderDocFiles();
+    }
+    // 手順書の欄を空にする（基本情報はそのまま。続けて別の業務の手順書を送れるように）
+    function resetDoc() {
+      docFiles = [];
+      renderDocFiles();
+      docBox.querySelectorAll(".rq-field").forEach(clearError);
+      ["rq-doc-title", "rq-doc-workers", "rq-doc-note"].forEach(function (id) { $(id).value = ""; });
+      ["rq-doc-frequency", "rq-doc-duration", "rq-doc-shift", "rq-doc-wish"].forEach(function (id) { setPill($(id), ""); });
+      $("rq-doc-error").classList.add("d-none");
+      docDoneBox.classList.add("d-none");
+      docBox.classList.remove("d-none");
+    }
+    pills($("rq-doc-frequency"), O.frequencies);
+    pills($("rq-doc-duration"), O.durations);
+    pills($("rq-doc-shift"), O.shift_options);
+    pills($("rq-doc-wish"), O.wishes);
+    ["rq-doc-title", "rq-doc-workers"].forEach(function (id) { $(id).addEventListener("input", function () { clearError(this.closest(".rq-field")); }); });
+    var drop = $("rq-doc-drop");
+    $("rq-doc-files").addEventListener("change", function () { addDocFiles(this.files); this.value = ""; });
+    ["dragenter", "dragover"].forEach(function (t) { drop.addEventListener(t, function (e) { e.preventDefault(); drop.classList.add("is-over"); }); });
+    ["dragleave", "drop"].forEach(function (t) { drop.addEventListener(t, function () { drop.classList.remove("is-over"); }); });
+    drop.addEventListener("drop", function (e) { e.preventDefault(); addDocFiles(e.dataTransfer && e.dataTransfer.files); });
+    $("rq-doc-again").addEventListener("click", function () {
+      resetDoc();
+      $("sec-task").scrollIntoView({ behavior: "smooth", block: "start" });  // 上の固定の帯に業務名の欄が隠れないように、見出しの位置まで
+      $("rq-doc-title").focus({ preventScroll: true });
+    });
+    $("rq-doc-send").addEventListener("click", async function () {
+      var btn = this, box = $("rq-doc-error");
+      box.classList.add("d-none");
+      // 基本情報を、いま選んでいる値で保存してから送る（勤務形態を変えた直後でも、その形態で「いつやりますか」を確かめる）
+      if (!(await savePerson(true))) { toast("先に「基本情報」を入力してください"); return; }
+      var v = {
+        title: $("rq-doc-title").value.trim(), workers: $("rq-doc-workers").value.trim(), frequency: pillValue($("rq-doc-frequency")),
+        duration: pillValue($("rq-doc-duration")), shift: shiftWork() ? pillValue($("rq-doc-shift")) : "", wish: pillValue($("rq-doc-wish")), note: $("rq-doc-note").value.trim()
+      };
+      docBox.querySelectorAll(".rq-field").forEach(clearError);
+      $("rq-doc-shift-field").classList.toggle("d-none", !shiftWork());
+      var errs = {};
+      if (!v.title) errs.title = "業務名を入れてください";
+      if (!v.workers) errs.workers = "作業対象者を入れてください";
+      ["frequency", "duration", "wish"].forEach(function (k) { if (!v[k]) errs[k] = "選んでください"; });
+      if (shiftWork() && !v.shift) errs.shift = "選んでください";
+      if (!docFiles.length) errs.files = "手順書のファイルを選んでください";
+      else if (docFiles.length > CFG.doc.max_files) errs.files = "ファイルは " + CFG.doc.max_files + " 個までです";
+      else if (docTotal() > CFG.doc.max_mb * 1048576) errs.files = "合計 " + CFG.doc.max_mb + " MB までです（いま " + sizeLabel(docTotal()) + "）";
+      if (showErrors(docBox, errs)) return;
+      var fd = new FormData();
+      fd.append("emp_id", empNow());
+      Object.keys(v).forEach(function (k) { fd.append(k, v[k]); });
+      docFiles.forEach(function (f) { fd.append("files", f, f.name); });
+      btn.disabled = true;
+      btn.textContent = "送っています…";
+      var j = {}, ok = false;
+      try {
+        var r = await fetch(CFG.api.procedure, { method: "POST", headers: { Accept: "application/json" }, body: fd });
+        ok = r.ok;
+        j = await r.json();
+      } catch (e) { j = {}; }
+      btn.disabled = false;
+      btn.innerHTML = '<i class="bi bi-send"></i> 手順書を送る';
+      if (!ok) {
+        if (respondentLost(j)) return;
+        var shown = showErrors(docBox, j.errors);
+        if (j.message || !shown) {
+          box.textContent = j.message || "送れませんでした。通信を確かめて、もう一度送ってください";
+          box.classList.remove("d-none");
+        }
+        return;
+      }
+      $("rq-doc-done-note").textContent = j.dry_run ? "（いまはテスト送信モードのため、メールは送らずサーバーに残しました）" : "";
+      $("rq-doc-done-note").classList.toggle("d-none", !j.dry_run);
+      docBox.classList.add("d-none");
+      docDoneBox.classList.remove("d-none");
+      docDoneBox.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+    resetDoc();
+    if (CFG.emp) { empInput.value = CFG.emp; lookupEmp(); }
+  }
+  if (!AI) { initDoc(); return; }  // ここから下は「AI と対話して登録する」画面だけ
 
   // ---------- 2. 登録する業務（AI の聞き取り） ----------
-  var pickBox = $("rq-pick"), intakeBox = $("rq-intake"), finalBox = $("rq-final"), resultBox = $("rq-result"), docBox = $("rq-doc"), docDoneBox = $("rq-doc-done");
+  var pickBox = $("rq-pick"), intakeBox = $("rq-intake"), finalBox = $("rq-final"), resultBox = $("rq-result");
   var msgBox = $("rq-messages"), chipBox = $("rq-chips"), input = $("rq-input"), flowBox = $("rq-flow"), stepsBox = $("rq-steps");
   var titleInput = $("rq-title"), bulkBox = $("rq-bulk"), bulkText = $("rq-bulk-text");
   var conv = null, busy = false, addedIds = [];
   var INPUT_PH = input.placeholder, AI_OFF = "いまは AI の聞き取りを使えません。改善チームに連絡してください";
 
   function showOnly(box) {
-    [pickBox, intakeBox, finalBox, resultBox, docBox, docDoneBox].filter(Boolean).forEach(function (b) { b.classList.toggle("d-none", b !== box); });
+    [pickBox, intakeBox, finalBox, resultBox].forEach(function (b) { b.classList.toggle("d-none", b !== box); });
   }
   function updateActions() {
+    if (!AI) return;  // 手順書を送る画面には、下のボタン（聞き取りを始める・送信して完了）がない
     var picking = !pickBox.classList.contains("d-none"), done = !resultBox.classList.contains("d-none"), finishBtn = $("rq-finish");
     $("rq-start").classList.toggle("d-none", !picking);
     finishBtn.classList.toggle("d-none", !addedIds.length || !(picking || done));
@@ -15014,6 +15217,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     S.tasks = j.tasks || [];
     S.suggested = j.suggested || []; S.suggested_wants = j.suggested_wants || [];
     S.stance = j.stance || null;
+    if (!AI) return;  // 手順書を送る画面には、登録した業務・候補の欄がない
     renderRegistered();
     renderSuggest();
   }
@@ -15523,7 +15727,6 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     input.placeholder = "例：2番は違う。先に課長に確認する";
     input.focus();
   });
-  function shiftWork() { return !!(S.respondent && S.respondent.work_pattern === O.shift_pattern); }
   $("rq-confirm-yes").addEventListener("click", function () {
     if (!conv) return;
     this.disabled = true;
@@ -15553,131 +15756,6 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   pills($("rq-wish"), O.wishes);
   pills($("rq-shift"), O.shift_options);
   $("rq-self-label").textContent = O.self_improve_yes;
-
-  // ---------- 自動化したい業務の手順書を送る（メールで推進メンバーへ。AI は使わない） ----------
-  var docFiles = [];
-  function docField(key) { return docBox.querySelector('.rq-field[data-key="' + key + '"]'); }
-  function sizeLabel(n) { return n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(n / 1024)) + " KB"; }
-  function docTotal() { return docFiles.reduce(function (a, f) { return a + f.size; }, 0); }
-  function fileIcon(name) {
-    var ext = (String(name).split(".").pop() || "").toLowerCase();
-    if (/^(xls|xlsx|xlsm|xlsb|csv)$/.test(ext)) return "bi-file-earmark-excel";
-    if (/^(doc|docx|docm|rtf)$/.test(ext)) return "bi-file-earmark-word";
-    if (/^(ppt|pptx|pptm)$/.test(ext)) return "bi-file-earmark-ppt";
-    if (ext === "pdf") return "bi-file-earmark-pdf";
-    if (/^(png|jpe?g|gif|bmp|webp|heic)$/.test(ext)) return "bi-file-earmark-image";
-    return "bi-file-earmark";
-  }
-  function renderDocFiles() {
-    var list = $("rq-doc-list");
-    list.innerHTML = "";
-    docFiles.forEach(function (f, i) {
-      var li = el("li", "rq-doc-file");
-      li.appendChild(el("i", "bi " + fileIcon(f.name))).setAttribute("aria-hidden", "true");
-      li.appendChild(el("span", "rq-doc-fname", f.name));
-      li.appendChild(el("span", "rq-doc-fsize", sizeLabel(f.size)));
-      var del = button("btn btn-link btn-sm rq-doc-fdel", "", function () { docFiles.splice(i, 1); renderDocFiles(); });
-      del.setAttribute("aria-label", f.name + " を外す");
-      del.appendChild(el("i", "bi bi-x-lg"));
-      li.appendChild(del);
-      list.appendChild(li);
-    });
-    if (docFiles.length) {
-      var over = docTotal() > CFG.doc.max_mb * 1048576 || docFiles.length > CFG.doc.max_files;
-      list.appendChild(el("li", "rq-doc-total" + (over ? " is-over" : ""), docFiles.length + " 個・合計 " + sizeLabel(docTotal()) + "（" + CFG.doc.max_files + " 個・" + CFG.doc.max_mb + " MB まで）"));
-    }
-    clearError(docField("files"));
-  }
-  function addDocFiles(files) {
-    Array.prototype.forEach.call(files || [], function (f) {
-      if (!docFiles.some(function (x) { return x.name === f.name && x.size === f.size && x.lastModified === f.lastModified; })) docFiles.push(f);
-    });
-    renderDocFiles();
-  }
-  function openDoc() {
-    docFiles = [];
-    renderDocFiles();
-    docBox.querySelectorAll(".rq-field").forEach(clearError);
-    $("rq-doc-title").value = titleInput.value.trim();
-    $("rq-doc-workers").value = "";
-    $("rq-doc-note").value = "";
-    ["rq-doc-frequency", "rq-doc-duration", "rq-doc-shift", "rq-doc-wish"].forEach(function (id) { setPill($(id), ""); });
-    $("rq-doc-shift-field").classList.toggle("d-none", !shiftWork());
-    $("rq-doc-error").classList.add("d-none");
-    showOnly(docBox);
-    docBox.scrollIntoView({ behavior: "smooth", block: "start" });
-    ($("rq-doc-title").value ? $("rq-doc-workers") : $("rq-doc-title")).focus({ preventScroll: true });
-  }
-  if (CFG.doc && docBox) {
-    pills($("rq-doc-frequency"), O.frequencies);
-    pills($("rq-doc-duration"), O.durations);
-    pills($("rq-doc-shift"), O.shift_options);
-    pills($("rq-doc-wish"), O.wishes);
-    $("rq-doc-open").addEventListener("click", async function () {
-      if (!S.respondent) {
-        var ok = await savePerson(true);
-        if (!ok) { toast("先に「基本情報」を入力してください"); return; }
-      }
-      openDoc();
-    });
-    ["rq-doc-title", "rq-doc-workers"].forEach(function (id) { $(id).addEventListener("input", function () { clearError(this.closest(".rq-field")); }); });
-    var drop = $("rq-doc-drop");
-    $("rq-doc-files").addEventListener("change", function () { addDocFiles(this.files); this.value = ""; });
-    ["dragenter", "dragover"].forEach(function (t) { drop.addEventListener(t, function (e) { e.preventDefault(); drop.classList.add("is-over"); }); });
-    ["dragleave", "drop"].forEach(function (t) { drop.addEventListener(t, function () { drop.classList.remove("is-over"); }); });
-    drop.addEventListener("drop", function (e) { e.preventDefault(); addDocFiles(e.dataTransfer && e.dataTransfer.files); });
-    $("rq-doc-cancel").addEventListener("click", function () {
-      titleInput.value = $("rq-doc-title").value.trim() || titleInput.value;  // 書いた業務名は、入力欄に戻しておく
-      showOnly(pickBox);
-      pickBox.scrollIntoView({ behavior: "smooth", block: "start" });
-    });
-    $("rq-doc-again").addEventListener("click", function () { backToPick(); });
-    $("rq-doc-send").addEventListener("click", async function () {
-      var btn = this, box = $("rq-doc-error");
-      var v = {
-        title: $("rq-doc-title").value.trim(), workers: $("rq-doc-workers").value.trim(), frequency: pillValue($("rq-doc-frequency")),
-        duration: pillValue($("rq-doc-duration")), shift: shiftWork() ? pillValue($("rq-doc-shift")) : "", wish: pillValue($("rq-doc-wish")), note: $("rq-doc-note").value.trim()
-      };
-      box.classList.add("d-none");
-      docBox.querySelectorAll(".rq-field").forEach(clearError);
-      $("rq-doc-shift-field").classList.toggle("d-none", !shiftWork());  // 基本情報で勤務形態を変えたあとも、そのときの形態で出し分ける
-      var errs = {};
-      if (!v.title) errs.title = "業務名を入れてください";
-      if (!v.workers) errs.workers = "作業対象者を入れてください";
-      ["frequency", "duration", "wish"].forEach(function (k) { if (!v[k]) errs[k] = "選んでください"; });
-      if (shiftWork() && !v.shift) errs.shift = "選んでください";
-      if (!docFiles.length) errs.files = "手順書のファイルを選んでください";
-      else if (docFiles.length > CFG.doc.max_files) errs.files = "ファイルは " + CFG.doc.max_files + " 個までです";
-      else if (docTotal() > CFG.doc.max_mb * 1048576) errs.files = "合計 " + CFG.doc.max_mb + " MB までです（いま " + sizeLabel(docTotal()) + "）";
-      if (showErrors(docBox, errs)) return;
-      var fd = new FormData();
-      fd.append("emp_id", empNow());
-      Object.keys(v).forEach(function (k) { fd.append(k, v[k]); });
-      docFiles.forEach(function (f) { fd.append("files", f, f.name); });
-      btn.disabled = true;
-      btn.textContent = "送っています…";
-      var j = {}, ok = false;
-      try {
-        var r = await fetch(CFG.api.procedure, { method: "POST", headers: { Accept: "application/json" }, body: fd });
-        ok = r.ok;
-        j = await r.json();
-      } catch (e) { j = {}; }
-      btn.disabled = false;
-      btn.innerHTML = '<i class="bi bi-send"></i> 手順書を送る';
-      if (!ok) {
-        var shown = showErrors(docBox, j.errors);
-        if (j.message || !shown) {
-          box.textContent = j.message || "送れませんでした。通信を確かめて、もう一度送ってください";
-          box.classList.remove("d-none");
-        }
-        return;
-      }
-      $("rq-doc-done-note").textContent = j.dry_run ? "（いまはテスト送信モードのため、メールは送らずサーバーに残しました）" : "";
-      $("rq-doc-done-note").classList.toggle("d-none", !j.dry_run);
-      showOnly(docDoneBox);
-      docDoneBox.scrollIntoView({ behavior: "smooth", block: "center" });
-    });
-  }
   $("rq-name").addEventListener("input", function () { clearError($("rq-name-field")); });
   $("rq-save-task").addEventListener("click", async function () {
     if (!conv) return;
