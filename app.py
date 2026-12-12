@@ -2276,8 +2276,12 @@ def task_doer(t, with_name=True):
         name = (e.name or "").strip() if e is not None else ""
     return who_label(_own_wp(t), [(name, r.work_pattern, r.shift_team)], extra=(t.headcount or 1) - 1, with_name=with_name)
 
-NODE_COLORS = {"white": "#ffffff", "red": "#fee2e2", "orange": "#fed7aa", "yellow": "#fef3c7", "green": "#d1fae5", "blue": "#dbeafe", "purple": "#e9d5ff", "pink": "#fce7f3"}
 PERSON_ACTORS = ("external", "dept", "boss", "team")
+
+
+def node_color(color, ntype):
+    """編集画面で選んだ箱の色。凡例に定義した色（役割の色）のうち、箱の種類（作業・情報）に合うものだけ使い、ほかは元の色"""
+    return color if isinstance(color, str) and CLS_TYPE.get(color) == ntype else None
 
 
 def person_source_actor(n):
@@ -2358,7 +2362,7 @@ class Diagram:
                 w = who or {"actor": "", "label": "", "state": "unconfirmed"}
                 n.update(actor=w.get("actor") or "", who=w.get("label") or "", who_state=w.get("state") or "unconfirmed")
             self.nodes[node_id] = n
-        if color in NODE_COLORS:
+        if node_color(color, self.nodes[node_id]["type"]):
             self.nodes[node_id]["color"] = color
         if subgraph is not None:
             key, title = subgraph
@@ -2420,11 +2424,12 @@ class Diagram:
     def _node_line(self, node_id):
         n = self.nodes[node_id]
         label = node_label(n)
+        look = n.get("color") or n["cls"]  # 手で選んだ凡例の色で描く（「（保留）」などの印は元の役割のまま）
         shape = ("stadium" if person_source_actor(n) else info_shape(n["medium"])) if n["type"] == "info" else "rect"
         if shape == "doc":
-            return f'{node_id}:::{n["cls"]}@{{ shape: doc, label: "{label}" }}'
+            return f'{node_id}:::{look}@{{ shape: doc, label: "{label}" }}'
         open_, close = SHAPES[shape]
-        return f"{node_id}{open_}{label}{close}:::{n['cls']}"
+        return f"{node_id}{open_}{label}{close}:::{look}"
 
     def render(self):
         lines = [f"flowchart {self.direction}"]
@@ -2441,9 +2446,6 @@ class Diagram:
         for i, n in self.nodes.items():
             if not n.get("group"):
                 lines.append("  " + self._node_line(i))
-        for i, n in self.nodes.items():
-            if n.get("color") in NODE_COLORS:
-                lines.append(f"  style {i} fill:{NODE_COLORS[n['color']]}")
         work_links = []
         for idx, ((a, b), e) in enumerate(self.edges.items()):
             e = self.shown(a, b, e)
@@ -2566,7 +2568,7 @@ def merge_graph(auto, saved):
         m = dict(n)
         sn = s_nodes.get(n["id"])
         if sn:
-            m["x"], m["y"], m["color"] = sn.get("x"), sn.get("y"), sn.get("color")
+            m["x"], m["y"], m["color"] = sn.get("x"), sn.get("y"), node_color(sn.get("color"), m["type"])
             if sn.get("text_edited") and sn.get("text") and sn["text"].strip() != (m.get("text") or "").strip():
                 m["text"] = sn["text"]
                 m["text_edited"] = True
@@ -2603,6 +2605,7 @@ def merge_graph(auto, saved):
         m = dict(sn)
         m.setdefault("type", "work")
         m["cls"] = _cls_for(m.get("cls"), m["type"])
+        m["color"] = node_color(m.get("color"), m["type"])
         if m["type"] == "info":
             m["medium"] = m.get("medium") if m.get("medium_edited") and vocab_row("media", m.get("medium")) else medium_of(m.get("text"), m.get("hint"))
         elif not m.get("who_edited") and m.get("source") == "manual":
@@ -2703,7 +2706,7 @@ def sanitize_graph(data):
                 "who_state": n.get("who_state") if n.get("who_state") in ("ok", "unconfirmed", "unknown") else "",
                 "hint": _key(n.get("hint")) or None, "group": n.get("group"), "group_title": n.get("group_title"),
                 "url": n.get("url"), "source": "manual" if n.get("source") == "manual" else "auto",
-                "x": _num(n.get("x")), "y": _num(n.get("y")), "color": (str(n.get("color"))[:20] if n.get("color") else None),
+                "x": _num(n.get("x")), "y": _num(n.get("y")), "color": node_color(n.get("color"), ntype),
                 "text_edited": bool(n.get("text_edited")), "medium_edited": bool(n.get("medium_edited")), "who_edited": bool(n.get("who_edited")),
                 "actor_locked": bool(n.get("actor_locked")),
             }
@@ -4247,7 +4250,7 @@ def map_legend_html(d):
     if any(n.get("same") for n in nodes):
         parts.append('<span class="lg-item"><i class="bi bi-exclamation-circle-fill same-mark"></i>同じものかもしれない' + str(tip(SAME_TIP)) + "</span>")
     parts.append("</div>")
-    roles = [c for c in CLS_LABELS if any(n["cls"] == c for n in nodes)]
+    roles = [c for c in CLS_LABELS if any((n.get("color") or n["cls"]) == c for n in nodes)]
     if roles:
         parts.append('<div class="legend-row"><span class="legend-title">色</span>' + "".join(f'<span class="legend-chip lg-{c}">{CLS_LABELS[c]}</span>' for c in roles) + "</div>")
     media = [r for r in vocab["media"] if any(n["type"] == "info" and n["medium"] == r["key"] and not person_source_actor(n) for n in nodes)]
@@ -9616,14 +9619,12 @@ TEMPLATES = {
     </div>
     <div class="fe-popover" id="fe-node-popover">
       <div class="fe-pop-title">箱の設定</div>
-      <div class="fe-colors">
-        {% for c in ['white','red','orange','yellow','green','blue','purple','pink'] %}<span class="fe-color" data-color="{{ c }}" title="{{ c }}"></span>{% endfor %}
-        <span class="fe-color fe-color-reset" data-color="" title="元の色に戻す">×</span>
-      </div>
-      <div class="mt-2 fe-type-row" id="fe-type-row">
+      <div class="mb-2 fe-type-row" id="fe-type-row">
         <span class="small me-2">種類</span>
         <div class="btn-group btn-group-sm" role="group"><button type="button" class="btn btn-outline-secondary" data-type="work"><i class="bi bi-square"></i> 作業</button><button type="button" class="btn btn-outline-secondary" data-type="info"><i class="bi bi-file-earmark"></i> 情報</button></div>
       </div>
+      <div class="small mb-1">色{{ C.tip("凡例と同じ色（役割の色）から選びます。作業の箱は作業の色、情報の箱は情報の色だけです") }}</div>
+      <div class="fe-colors" id="fe-colors"></div>
       <div class="mt-2" id="fe-who-row">
         <label class="small mb-0" for="fe-who-input">だれ（Gr・役割・役職・部署・氏名・班）</label>
         <input type="text" class="form-control form-control-sm mb-1" id="fe-who-input" placeholder="例: 製造1課 課長、生産管理課">
@@ -12338,6 +12339,11 @@ document.addEventListener("DOMContentLoaded", function () {
   var STATUS_MARKS = KC.status_marks || {};
   function vrow(group, key) { var rows = KC.vocab[group] || []; for (var i = 0; i < rows.length; i++) if (rows[i].key === key) return rows[i]; return null; }
   function typeOf(n) { return n.type === "info" || n.type === "work" ? n.type : (KC.cls_type[n.cls] || "work"); }
+  // 箱の色（役割）。手で凡例の色を選んでいればその色、なければ元の役割の色
+  function lookOf(n) {
+    var t = typeOf(n);
+    return n.color && KC.cls_type[n.color] === t ? n.color : (n.cls || (t === "info" ? "source" : "work"));
+  }
   function shapeOf(n) {
     if (typeOf(n) !== "info") return "rect";
     var r = vrow("media", n.medium || "unknown");
@@ -12403,7 +12409,7 @@ document.addEventListener("DOMContentLoaded", function () {
     });
     if (G.nodes.some(function (n) { return n.same; })) lines += '<span class="lg-item"><i class="bi bi-exclamation-circle-fill same-mark"></i>同じものかもしれない' + tipHtml(KC.tips.same) + "</span>";
     var html = '<div class="legend-row lg-grammar"><span class="legend-title">箱と線' + tipHtml(KC.tips.lines) + '</span><span class="lg-item">' + glyph("rect") + '作業</span><span class="lg-item">' + glyph("doc") + "情報</span>" + lines + "</div>";
-    var roles = Object.keys(KC.cls_labels).filter(function (c) { return G.nodes.some(function (n) { return n.cls === c; }); });
+    var roles = Object.keys(KC.cls_labels).filter(function (c) { return G.nodes.some(function (n) { return lookOf(n) === c; }); });
     if (roles.length) html += '<div class="legend-row"><span class="legend-title">色</span>' + roles.map(function (c) { return '<span class="legend-chip lg-' + c + '">' + escHtml(KC.cls_labels[c]) + "</span>"; }).join("") + "</div>";
     var media = (KC.vocab.media || []).filter(function (r) { return G.nodes.some(function (n) { return typeOf(n) === "info" && (n.medium || "unknown") === r.key; }); });
     if (media.length) html += '<div class="kind-legend"><span class="legend-title">媒体</span>' + media.map(function (r) {
@@ -12520,10 +12526,9 @@ document.addEventListener("DOMContentLoaded", function () {
   function createNodeEl(n) {
     var div = document.createElement("div");
     var type = typeOf(n), shape = shapeOf(n), ic = iconOf(n);
-    div.className = "fe-node fe-type-" + type + " fe-cls-" + (n.cls || (type === "info" ? "source" : "work")) + " fe-shape-" + shape + (n.source === "manual" ? " fe-manual" : "");
+    div.className = "fe-node fe-type-" + type + " fe-cls-" + lookOf(n) + " fe-shape-" + shape + (n.source === "manual" ? " fe-manual" : "");
     div.dataset.id = n.id;
     if (SHAPE_PATHS[shape]) div.appendChild(shapeBg(shape));
-    if (n.color) div.dataset.color = n.color;
     div.style.left = (n.x || 0) + "px";
     div.style.top = (n.y || 0) + "px";
     if (selected.indexOf(n.id) !== -1) div.classList.add("fe-selected");
@@ -12604,25 +12609,44 @@ document.addEventListener("DOMContentLoaded", function () {
     var n = nodeById(id), el = nodeEl(id);
     if (!n || !el) return null;
     var w = el.offsetWidth, h = el.offsetHeight;
-    return { cx: n.x + w / 2, cy: n.y + h / 2, rx: w / 2, ry: h / 2, w: w, h: h };
+    return { cx: n.x + w / 2, cy: n.y + h / 2, rx: w / 2, ry: h / 2, w: w, h: h, doc: shapeOf(n) === "doc" };
   }
+  function pointBox(pt) { return { cx: pt.x, cy: pt.y, rx: 0, ry: 0, w: 0, h: 0 }; }  // 引いている途中の線の先（ポインター）
 
-  function endpoints(aId, bId) {
-    var A = bounds(aId), B = bounds(bId);
-    if (!A || !B) return null;
-    var ang = Math.atan2(B.cy - A.cy, B.cx - A.cx);
-    return {
-      x1: A.cx + A.rx * Math.cos(ang), y1: A.cy + A.ry * Math.sin(ang),
-      x2: B.cx - B.rx * Math.cos(ang), y2: B.cy - B.ry * Math.sin(ang)
-    };
+  // 線は箱のふちから出入りさせる（箱は線より上に重なるので、ふちより内側で止めると矢印の先が隠れる）。
+  // 左右に離れた箱どうしは左右のふち、上下に並ぶ箱どうしは上下のふちを使い、ふちに直角に出入りさせる
+  var TIP_GAP = 2;  // 矢印の先は、ふちの少し手前で止める
+  function clampAbs(v, m) { return v > m ? m : v < -m ? -m : v; }
+  function rim(A, B, gap) {
+    var dx = B.cx - A.cx, dy = B.cy - A.cy;
+    var gapX = Math.abs(dx) - A.rx - B.rx, gapY = Math.abs(dy) - A.ry - B.ry, p;
+    if (gapX >= 0 || gapX >= gapY) {
+      var sx = dx < 0 ? -1 : 1;
+      p = { x: A.cx + sx * A.rx, y: A.cy + (dx ? clampAbs(dy * A.rx / Math.abs(dx), 0.6 * A.ry) : 0), nx: sx, ny: 0 };
+    } else {
+      var sy = dy < 0 ? -1 : 1;
+      p = { x: A.cx + (dy ? clampAbs(dx * A.ry / Math.abs(dy), 0.6 * A.rx) : 0), y: A.cy + sy * A.ry, nx: 0, ny: sy };
+      // 書類の形は下が波なので、下のふちは波の上にする（SHAPE_PATHS.doc の波を正弦波で近似）
+      if (sy > 0 && A.doc) p.y = A.cy - A.ry + A.h * (0.84 + 0.105 * Math.sin(Math.PI * (1 - 2 * (p.x - A.cx + A.rx) / A.w)));
+    }
+    p.x += p.nx * gap;
+    p.y += p.ny * gap;
+    return p;
   }
+  function link(A, B) {
+    if (!A || !B) return null;
+    var s = rim(A, B, 0), e = rim(B, A, TIP_GAP);
+    return { x1: s.x, y1: s.y, x2: e.x, y2: e.y, n1: [s.nx, s.ny], n2: [e.nx, e.ny] };
+  }
+  function endpoints(aId, bId) { return link(bounds(aId), bounds(bId)); }
 
   function curve(p) {
-    var k = Math.max(30, Math.abs(p.x2 - p.x1) / 2);
-    var c1x = p.x1 + k, c2x = p.x2 - k;
-    return { d: "M " + p.x1 + " " + p.y1 + " C " + c1x + " " + p.y1 + ", " + c2x + " " + p.y2 + ", " + p.x2 + " " + p.y2,
+    var k1 = Math.max(30, Math.abs(p.n1[0] ? p.x2 - p.x1 : p.y2 - p.y1) / 2);
+    var k2 = Math.max(30, Math.abs(p.n2[0] ? p.x2 - p.x1 : p.y2 - p.y1) / 2);
+    var c1x = p.x1 + p.n1[0] * k1, c1y = p.y1 + p.n1[1] * k1, c2x = p.x2 + p.n2[0] * k2, c2y = p.y2 + p.n2[1] * k2;
+    return { d: "M " + p.x1 + " " + p.y1 + " C " + c1x + " " + c1y + ", " + c2x + " " + c2y + ", " + p.x2 + " " + p.y2,
       mx: 0.125 * p.x1 + 0.375 * c1x + 0.375 * c2x + 0.125 * p.x2,
-      my: 0.125 * p.y1 + 0.375 * p.y1 + 0.375 * p.y2 + 0.125 * p.y2 };
+      my: 0.125 * p.y1 + 0.375 * c1y + 0.375 * c2y + 0.125 * p.y2 };
   }
 
   function svgEl(tag, attrs) {
@@ -12808,7 +12832,7 @@ document.addEventListener("DOMContentLoaded", function () {
     closePopovers();
     pendingNew = { x: pt.x, y: pt.y, from: fromId || null };
     var A = fromId ? bounds(fromId) : null;
-    if (A) drawTemp({ x1: A.cx, y1: A.cy, x2: pt.x, y2: pt.y });
+    if (A) drawTemp(link(A, pointBox(pt)));
     placePopover(els.newPop, ev);
   }
 
@@ -13005,12 +13029,27 @@ document.addEventListener("DOMContentLoaded", function () {
   fillSelect(els.mediumSelect, [["", "自動（名前から）"]], (KC.vocab.media || []).map(function (r) { return [r.key, r.label]; }));
   fillSelect(els.methodSelect, [["", "自動"], ["-", "なし（書かない）"]], (KC.vocab.methods || []).map(function (r) { return [r.key, r.label]; }));
   fillSelect(els.handoffSelect, [["", "自動"], ["-", "未設定"]], [["push", KC.vocab.handoff.push.label], ["pull", KC.vocab.handoff.pull.label], ["none", "引き継ぎなし（同じ人）"]]);
+  // 箱の色は凡例の色（役割の色）からだけ選べる。箱の種類（作業・情報）に合う色だけを出す
+  var colorBox = document.getElementById("fe-colors");
+  Object.keys(KC.cls_labels).forEach(function (c) {
+    var b = colorBox.appendChild(uiEl("button", "legend-chip lg-" + c + " fe-color", KC.cls_labels[c]));
+    b.type = "button";
+    b.dataset.color = c;
+  });
+  var colorReset = colorBox.appendChild(uiEl("button", "btn btn-link btn-sm fe-color-reset", "元の色に戻す"));
+  colorReset.type = "button";
+  colorReset.dataset.color = "";
   function refreshNodePopover() {
     var n = nodeById(popNodeId);
     if (!n) return;
-    var type = typeOf(n);
+    var type = typeOf(n), look = lookOf(n);
     els.typeRow.style.display = n.source === "manual" ? "flex" : "none";
     els.typeRow.querySelectorAll("[data-type]").forEach(function (b) { b.classList.toggle("active", b.dataset.type === type); });
+    colorBox.querySelectorAll(".fe-color").forEach(function (b) {
+      b.hidden = KC.cls_type[b.dataset.color] !== type;
+      b.classList.toggle("active", b.dataset.color === look);
+    });
+    colorReset.hidden = look === (n.cls || (type === "info" ? "source" : "work"));
     els.whoRow.style.display = type === "work" && ["task", "done", "hold", "abolished", "pending"].indexOf(n.cls) === -1 ? "block" : "none";
     if (document.activeElement !== els.whoInput) els.whoInput.value = n.who || "";
     els.actorSelect.value = n.actor_locked ? (n.actor || "") : "";
@@ -13039,15 +13078,19 @@ document.addEventListener("DOMContentLoaded", function () {
     placePopover(els.edgePop, ev);
   }
 
-  els.nodePop.querySelectorAll(".fe-color").forEach(function (sw) {
-    sw.addEventListener("click", function () {
-      var n = nodeById(popNodeId);
-      if (!n) return;
-      n.color = sw.dataset.color || null;
-      var el = nodeEl(n.id);
-      if (el) { if (n.color) el.dataset.color = n.color; else delete el.dataset.color; }
-      pushHistory();
-    });
+  colorBox.addEventListener("click", function (ev) {
+    var b = ev.target.closest("button"), n = nodeById(popNodeId);
+    if (!b || !n) return;
+    var c = b.dataset.color || null;
+    if (c && KC.cls_type[c] !== typeOf(n)) return;
+    if (c === n.cls) c = null;  // 元の役割と同じ色なら、手で選んだ色はなくす（業務が完了したときなどに元の色が変わるように）
+    if ((n.color || null) === c) return;
+    n.color = c;
+    var el = nodeEl(n.id);
+    if (el) el.replaceWith(createNodeEl(n));
+    renderLegend();
+    refreshNodePopover();
+    pushHistory();
   });
   els.typeRow.querySelectorAll("[data-type]").forEach(function (b) {
     b.addEventListener("click", function () {
@@ -13056,6 +13099,7 @@ document.addEventListener("DOMContentLoaded", function () {
       if (!n || n.source !== "manual" || typeOf(n) === t) return;
       n.type = t;
       n.cls = t === "info" ? "source" : "work";
+      n.color = null;  // 色は種類ごとに違うので、元の色に戻す
       n.medium = t === "info" ? "unknown" : "";
       n.medium_edited = false;
       n.actor = ""; n.who = ""; n.who_state = t === "work" ? "unconfirmed" : ""; n.who_edited = false; n.actor_locked = false;
@@ -13248,7 +13292,7 @@ document.addEventListener("DOMContentLoaded", function () {
     markTarget(ok ? t : null, bad);
     if (ok) { drawTemp(endpoints(from || t, to || t)); return; }
     var F = bounds(fixed);
-    if (F) drawTemp(from ? { x1: F.cx, y1: F.cy, x2: pt.x, y2: pt.y } : { x1: pt.x, y1: pt.y, x2: F.cx, y2: F.cy });
+    if (F) drawTemp(from ? link(F, pointBox(pt)) : link(pointBox(pt), F));
   }
 
   document.addEventListener("pointermove", function (e) {
@@ -13930,7 +13974,6 @@ body.flow-max-open { overflow: hidden; }
 .fe-cls-work { --fe-fill: #fff; --fe-stroke: #6c757d; color: #343a40; }
 .fe-type-row { display: flex; align-items: center; }
 .fe-type-row .btn.active { background: #e7f1ff; border-color: #0d6efd; color: #052c65; }
-.fe-node.fe-manual { border-style: solid; }
 .fe-node.fe-manual::after { content: "手"; position: absolute; left: -7px; top: -8px; font-size: 9px; line-height: 1.4; padding: 0 4px; border-radius: 6px; background: #6f42c1; color: #fff; }
 .fe-shape-rect { border-radius: 2px; }
 .fe-edge-label { font-size: 11px; fill: #343a40; paint-order: stroke; stroke: #fff; stroke-width: 3px; pointer-events: none; }
@@ -13975,14 +14018,6 @@ body.flow-max-open { overflow: hidden; }
 .fe-cls-hold { --fe-fill: #e7f1ff; --fe-stroke: #0d6efd; border-style: dashed; color: #052c65; }
 .fe-cls-abolished { --fe-fill: #f1f3f5; --fe-stroke: #ced4da; color: #adb5bd; }
 .fe-node .fe-state { font-size: 11px; white-space: nowrap; }
-.fe-node[data-color="white"] { --fe-fill: #fff; }
-.fe-node[data-color="red"] { --fe-fill: #fee2e2; }
-.fe-node[data-color="orange"] { --fe-fill: #fed7aa; }
-.fe-node[data-color="yellow"] { --fe-fill: #fef3c7; }
-.fe-node[data-color="green"] { --fe-fill: #d1fae5; }
-.fe-node[data-color="blue"] { --fe-fill: #dbeafe; }
-.fe-node[data-color="purple"] { --fe-fill: #e9d5ff; }
-.fe-node[data-color="pink"] { --fe-fill: #fce7f3; }
 .fe-selection { display: none; position: absolute; border: 2px dashed #0d6efd; background: rgba(13,110,253,0.08); pointer-events: none; z-index: 50; }
 .fe-popover { display: none; position: absolute; z-index: 100; background: #fff; border: 1px solid #ced4da; border-radius: 0.5rem; padding: 0.6rem; width: 230px; box-shadow: 0 6px 16px rgba(0,0,0,0.18); font-size: 0.85rem; }
 .fe-popover.fe-show { display: block; }
@@ -13990,17 +14025,11 @@ body.flow-max-open { overflow: hidden; }
 .fe-wb-list { max-height: 50vh; overflow: auto; }
 .fe-wb-item { display: block; padding: 0.25rem 0; border-bottom: 1px solid #f1f3f5; cursor: pointer; }
 .fe-pop-title { font-weight: 600; margin-bottom: 0.4rem; }
-.fe-colors { display: flex; flex-wrap: wrap; gap: 5px; }
-.fe-color { width: 24px; height: 24px; border-radius: 50%; border: 2px solid #dee2e6; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; color: #6c757d; }
-.fe-color:hover { border-color: #0d6efd; transform: scale(1.1); }
-.fe-color[data-color="white"] { background: #fff; }
-.fe-color[data-color="red"] { background: #fee2e2; }
-.fe-color[data-color="orange"] { background: #fed7aa; }
-.fe-color[data-color="yellow"] { background: #fef3c7; }
-.fe-color[data-color="green"] { background: #d1fae5; }
-.fe-color[data-color="blue"] { background: #dbeafe; }
-.fe-color[data-color="purple"] { background: #e9d5ff; }
-.fe-color[data-color="pink"] { background: #fce7f3; }
+.fe-colors { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.fe-colors .legend-chip { margin: 0; cursor: pointer; }
+.fe-color:hover { box-shadow: 0 0 0 2px rgba(13, 110, 253, 0.35); }
+.fe-color.active { box-shadow: 0 0 0 2px #0d6efd; font-weight: 600; }
+.fe-color-reset { padding: 0 0.25rem; font-size: 0.78rem; }
 /* ---- 管理: 業務マップの区分・AI の聞き取りの設定・メール設定・人財一覧 ---- */
 .mv-move { display: flex; gap: 2px; }
 .mv-move .btn { padding: 0 0.4rem; line-height: 1.3; font-size: 0.7rem; }
