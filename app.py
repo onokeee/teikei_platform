@@ -1196,11 +1196,13 @@ def dx_people(include_excluded=False):
         later_ask = newest_ask and last_check is not None
         review = newest_ask and any(asked_at > (t.created_at or datetime.min) for t in accompanied)
         want_row = next((m for m in monthly if m.answer("wants") == "ある" and task_names(m.answer("wants_tasks"))), None)
+        # 勤務形態と班は同じ回答から取る（別々に取ると、交代勤務から普通勤務に変えた人が「普通勤務・2班」になる）
+        pattern_row = r if r is not None and r.work_pattern else next((m for m in monthly if m.work_pattern), None)
         p.update(
             name=(r.name if r is not None else "") or (latest.name if latest else "") or p["name"] or names.get(p["key"][1], ""),
             workplace=places.get(p["workplace_id"]) or (r.workplace if r is not None else None),
-            work_pattern=(r.work_pattern if r is not None else "") or next((m.work_pattern for m in monthly if m.work_pattern), ""),
-            shift_team=(clean_team(r.work_pattern, r.shift_team) if r is not None else "") or next((clean_team(m.work_pattern, m.shift_team) for m in monthly if clean_team(m.work_pattern, m.shift_team)), ""),
+            work_pattern=pattern_row.work_pattern if pattern_row is not None else "",
+            shift_team=clean_team(pattern_row.work_pattern, pattern_row.shift_team) if pattern_row is not None else "",
             wish=C.SELF_IMPROVE_YES if checked else (C.SELF_IMPROVE_UNCHECKED if tasks else ""),
             wish_note=C.SELF_IMPROVE_LATER_ASK if later_ask or review else "",
             wish_hint=C.ASSIGNMENT_REVIEW if review else "",
@@ -2617,7 +2619,7 @@ def merge_graph(auto, saved):
     manual_ends = {x for se in saved_edges if se.get("source") == "manual" for x in (se.get("from"), se.get("to"))}
     for sn in saved.get("nodes", []):
         sid = sn.get("id")
-        if sid in manual_ends and sid not in by_id and sid not in redirect and sid not in sup_n and not re.match(r"^[to]\d+$", sid) and not take_twin(sn):
+        if sid and sid in manual_ends and sid not in by_id and sid not in redirect and sid not in sup_n and not re.match(r"^[to]\d+$", sid) and not take_twin(sn):
             keep_ghost(sn)
     node_ids = set(by_id)
 
@@ -4549,6 +4551,8 @@ def _llm_dispatch(model, attempt):
     if _api_for(model) != "responses":
         return _llm_client().chat.completions.create(**attempt)
     resp = _llm_client().responses.create(**_responses_request(attempt))
+    if isinstance(resp, str):  # JSON でない応答（中継の HTML など）は、chat/completions と同じく文字のまま返す（_ai_turn が URL の確認を促す）
+        return resp
     err = getattr(resp, "error", None)
     if err:
         raise AIResponseError(getattr(err, "message", None) or str(err))
@@ -4656,6 +4660,12 @@ def _extract_json(text, brackets="{}"):
     return None
 
 
+def _tools_refused(e):
+    """400 のエラー文が道具（tools・function calling）に触れているか。文章が長すぎるときの 400 も functions に触れるので除く"""
+    low = str(e).lower()
+    return ("tool" in low or "function" in low) and "context length" not in low and "context_length" not in low
+
+
 def _ai_turn(messages, tools=None):
     """AI に1回聞く。戻り値は (文章, 道具の呼び出しの一覧)。失敗したら (None, []) で、理由は _LAST_ERROR に残す"""
     base, model = _api_base(), _model()
@@ -4676,7 +4686,8 @@ def _ai_turn(messages, tools=None):
                 raise
             log.warning("ChatGPT API: 道具（tools）つきの呼び出しが拒否されたため、道具なしで再試行します: %s", e)
             resp = _create(model=model, messages=[{"role": m["role"], "content": m["content"]} for m in messages if m["role"] != "tool" and m.get("content")])
-            _NO_TOOLS.add(key)
+            if _tools_refused(e):  # 道具と関係ない 400（文章が長すぎるなど）では、以後も道具なしにはしない
+                _NO_TOOLS.add(key)
     except Exception as e:
         log.warning("ChatGPT API: 呼び出しに失敗しました: %s", e)
         _LAST_ERROR["text"] = _ai_error_text(e)
@@ -4876,7 +4887,7 @@ def _clean_intake_config(data):
         items.append({"key": key, "label": label,
                       "ask": (str(raw["ask"]).strip()[:300] if raw.get("ask") is not None else d["ask"]) or d["ask"],
                       "chips": str(raw["chips"]).strip()[:200] if raw.get("chips") is not None else d["chips"],
-                      "when": str(raw.get("when")) if str(raw.get("when")) in {w for w, _l in INTAKE_WHEN} else d["when"],
+                      "when": "all" if key == "steps" else (str(raw.get("when")) if str(raw.get("when")) in {w for w, _l in INTAKE_WHEN} else d["when"]),  # 手順は全員に聞く
                       "counted": bool(raw.get("counted", d["counted"])), "optional": bool(raw.get("optional", d["optional"])),
                       "on": True if key == "steps" else bool(raw.get("on", d["on"]))})
     items += [dict(d) for key, d in defaults.items() if key not in seen]
@@ -5170,10 +5181,24 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
     remaining = max(0, _int_or(data.get("remaining"), 0))
     new_state = _clean_state(data.get("state") if isinstance(data.get("state"), dict) and data.get("state") else state, mask=False)
     reply = str(data.get("reply") or "").strip()[:400]
-    chips = [str(c).strip()[:40] for c in _as_list(data.get("chips")) if str(c).strip()][:6]
+    chips = _limit_chips([str(c).strip()[:40] for c in _as_list(data.get("chips")) if str(c).strip()], cfg)
     if not new_state["steps"]:
         reply, chips = _drop_done_chip(reply, chips, cfg["chip_done"])
     return {"reply": reply or "続けてください。", "chips": chips, "done": _truthy(data.get("done")), "remaining": remaining, "state": new_state}
+
+
+def _limit_chips(chips, cfg):
+    """選択肢は設定の「最多」の数まで。必ず入れる選択肢（分からない・特にない）と手順の終わりの選択肢は数えずに残す"""
+    keep = set(_split_choices(cfg["unknown_chips"]))
+    short = _done_word(cfg["chip_done"])
+    out, n = [], 0
+    for c in chips:
+        if c in keep or c == cfg["chip_done"] or c.split("（")[0].strip() == short:
+            out.append(c)
+        elif n < cfg["chips_max"]:
+            out.append(c)
+            n += 1
+    return out
 
 
 def _drop_done_chip(reply, chips, chip_done):
@@ -7014,7 +7039,7 @@ def api_procedure():
     if err:
         return err
     v = {k: (form.get(k) or "").strip() for k in ("title", "workers", "frequency", "duration", "shift", "wish", "note")}
-    v.update(title=v["title"][:200], workers=v["workers"][:200], note=v["note"][:2000])
+    v.update(title=" ".join(v["title"].splitlines())[:200], workers=v["workers"][:200], note=v["note"][:2000])  # 業務名はメールの件名に入るので、改行は空白にする
     shift_worker = r.work_pattern == C.SHIFT_PATTERN
     files = [f for f in request.files.getlist("files") if f and f.filename]
     errors = {}
@@ -7220,17 +7245,21 @@ def update(task_id):
     for key, _label, _q in C.ECRS:
         setattr(task, "ecrs_" + key, (f.get("ecrs_" + key) or "").strip())
     after = (f.get("after_minutes") or "").strip()
+    after_ok = True
     if after == "":
         task.after_minutes = None
     else:
         try:
             task.after_minutes = max(float(after), 0.0)
         except ValueError:
-            flash("改善後の月間時間は数値で入力してください。", "danger")
+            after_ok = False
     task.result_note = (f.get("result_note") or "").strip()
     refreshed = _after_info_edit(task) if info_changed else ""
     db.session.commit()
-    flash("案件を更新しました（業務情報を直したので、ルールベースの分析もやり直しました）。" if refreshed == "rules" else "案件を更新しました。", "success")
+    if not after_ok:
+        flash("改善後の月間時間は数値で入力してください（ほかの項目は保存しました）。", "danger")
+    else:
+        flash("案件を更新しました（業務情報を直したので、ルールベースの分析もやり直しました）。" if refreshed == "rules" else "案件を更新しました。", "success")
     if refreshed == "ai":
         flash("業務情報を直しました。AI 分析を新しくするには「再分析」を押してください", "warning")
     return redirect(url_for("cases.detail", task_id=task.id))
@@ -8028,7 +8057,7 @@ def submit():
     data = _json_body() if request.is_json else request.form
     period, closed = _requested_period(data.get("period"))
     if closed:
-        if request.is_json:
+        if _wants_json():
             return _json_error(CLOSED_PERIOD_MSG, errors={"period": CLOSED_PERIOD_MSG})
         flash(CLOSED_PERIOD_MSG, "danger")
         return redirect(url_for("monthly.form"))
@@ -8164,7 +8193,8 @@ def results():
         chart = {"months": data["months"], "questions": [{"key": t["key"], "labels": t["labels"], "options": [x["option"] for x in t["series"]], "percents": [x["percents"] for x in t["series"]]} for t in data["questions"]],
                  "matrix": data["matrix"], "metrics": C.SURVEY_METRICS}
         return render_template("monthly/results.html", **base, start=start, to=to, data=data,
-                               ranges=[(label, periods[-n] if n and len(periods) >= n else (periods[0] if periods else start)) for n, label in C.SURVEY_RANGES],
+                               # 月度が少なくて「すべて」と同じ範囲になる「直近◯か月」は出さない（同じ範囲のボタンがいくつも選ばれた表示にならないように）
+                               ranges=[(label, periods[-n] if n else (periods[0] if periods else start)) for n, label in C.SURVEY_RANGES if not n or len(periods) > n],
                                chart_json=_script_json(chart))
     surveys = MonthlySurvey.query.order_by(MonthlySurvey.period.desc()).all()
     default_period = periods[-1] if periods else (surveys[0].period if surveys else current_period())
@@ -8210,6 +8240,7 @@ def survey_admin():
         counts=counts,
         response_count=counts.get(period, 0),
         prev_period=shift_period(period, -1),
+        prev_label=period_label(shift_period(period, -1)),
         current_period=cur,
         locked=survey_locked(period),
         can_toggle=period > cur or period in answerable,
@@ -8935,8 +8966,8 @@ TEMPLATES = {
     c.addEventListener("change", function () { onChange(c.checked); touch(); });
     return c;
   }
-  function select(pairs, value, onChange) {
-    var s = el("select", "form-select form-select-sm");
+  function select(pairs, value, onChange, disabled, title) {
+    var s = el("select", "form-select form-select-sm"); s.disabled = !!disabled; if (title) s.title = title;
     pairs.forEach(function (p) { var o = el("option", null, p[1]); o.value = p[0]; if (p[0] === value) o.selected = true; s.appendChild(o); });
     s.addEventListener("change", function () { onChange(s.value); touch(); });
     return s;
@@ -8977,7 +9008,7 @@ TEMPLATES = {
       cell(tr, input(it.ask, "AI にどう聞かせるか", function (v) { it.ask = v; }, 300, "iq-ask"));
       if (CH.fixed_chips[it.key]) cell(tr, el("span", "small text-muted", CH.fixed_chips[it.key].join("／") + "（固定）"), "iq-chips");
       else cell(tr, input(it.chips, it.key === "steps" ? "（手順の終わりの選択肢を使います）" : "「、」区切り", function (v) { it.chips = v; }, 200, "iq-chips"));
-      cell(tr, select(CH.when, it.when, function (v) { it.when = v; }));
+      cell(tr, select(CH.when, it.when, function (v) { it.when = v; }, it.key === "steps", it.key === "steps" ? "手順は全員に聞きます" : ""));
       cell(tr, check(it.counted, function (v) { it.counted = v; }, it.key === "steps", it.key === "steps" ? "手順を聞く質問は数えません" : ""), "text-center");
       cell(tr, check(it.optional, function (v) { it.optional = v; }, it.key === "steps"), "text-center");
       var del = el("button", "btn btn-sm btn-outline-danger", "削除"); del.type = "button";
@@ -10067,7 +10098,7 @@ TEMPLATES = {
     <div class="text-muted">
       {{ task.workplace.name if task.workplace else '' }}／{{ task.respondent.name if task.respondent else '' }}
       ・ 登録 {{ task.created_at|jpdate }}
-      ・ 月間 <strong>{{ task.monthly_minutes|hours }} 時間</strong>（{{ C.FREQUENCY_HINTS.get(task.frequency, task.frequency) if task.frequency == '不定期' else task.frequency }}／{{ task.duration }}／{{ task.headcount }}人{% if task.shift %}／{{ task.shift }}{% endif %}）
+      ・ 月間 <strong>{{ task.monthly_minutes|hours }} 時間</strong>（{{ C.FREQUENCY_HINTS.get(task.frequency, task.frequency) if task.frequency == '不定期' else task.frequency }}／{{ task.duration }}／{{ task.headcount or 1 }}人{% if task.shift %}／{{ task.shift }}{% endif %}）
     </div>
   </div>
   <div>
@@ -10556,7 +10587,7 @@ TEMPLATES = {
 
 <h2 class="section-title">活動定着{{ C.tip("アンケートへの参加と、Gr・役割ごとの活動の広がり") }}</h2>
 <div class="row g-3 mb-2">
-  {% call card('bi-envelope-paper', 'tile-pink', '月次アンケート回答率', num(k.response_rate), '%', '人財一覧のいちばん新しい月度の回答率（回答した対象者 ÷ 対象者）') %}{{ k.response_period }} 対象 {{ k.response_members }} 人中 {{ k.response_answered }} 人 {{ delta(k.response_rate, k.response_prev_rate, 'pt') }}{% endcall %}
+  {% call card('bi-envelope-paper', 'tile-pink', '月次アンケート回答率', num(k.response_rate), '%', '人財一覧のいちばん新しい月度の回答率（回答した対象者 ÷ 対象者）') %}{% if k.response_period %}{{ k.response_period }} 対象 {{ k.response_members }} 人中 {{ k.response_answered }} 人 {{ delta(k.response_rate, k.response_prev_rate, 'pt') }}{% else %}回答はまだありません{% endif %}{% endcall %}
   {% call card('bi-chat-square-text', 'tile-blue', '月次アンケートの回答', sl.n if sl else 0, '人', 'いちばん新しい月度に回答した人の数（対象外の人の回答も含む）') %}{% if sl %}{{ sl.label }}{% if sl.member_answered != sl.n %}（うち対象者 {{ sl.member_answered }} 人）{% endif %}{% else %}回答はまだありません{% endif %}{% endcall %}
   {% call card('bi-plus-circle', 'tile-teal', '今月の新しい業務', pr.new_this_month, '件', '今月、「自動化したい業務を登録」で登録された業務') %}登録された業務の合計 {{ k.task_count }} 件{% endcall %}
   {% call card('bi-diagram-3', 'tile-purple', '参加している Gr・役割', pr.active_workplaces, '', '回答した人か、登録された業務がある Gr・役割') %}全 {{ pr.workplaces|length }} の Gr・役割のうち{% endcall %}
@@ -10676,7 +10707,7 @@ TEMPLATES = {
         <h5 class="card-title mb-0">{{ period_label }}の設問{% if has_questions %}{{ C.tip("番号は回答画面と同じです。字下げした設問（1-2 など）と ↳ の付いた設問は、上の設問で決まった選択肢を選んだ人にだけ出ます。どの選択肢で何が出るかは、親の設問の選択肢の横に出ます。") }}{% endif %} {% if response_count %}<span class="badge text-bg-secondary ms-1">回答 {{ response_count }} 件</span>{% endif %}{% if locked %}<span class="badge text-bg-light border ms-1"><i class="bi bi-lock-fill"></i> 変更できません</span>{% endif %}</h5>
         {% if not locked %}
         <div class="d-flex gap-1 flex-wrap">
-          <button type="button" class="btn btn-sm btn-outline-secondary" id="qe-copy-prev">前月（{{ prev_period }}）をコピー</button>
+          <button type="button" class="btn btn-sm btn-outline-secondary" id="qe-copy-prev">前月（{{ prev_label }}）をコピー</button>
           <button type="button" class="btn btn-sm btn-outline-secondary" id="qe-reset">基本設問に戻す</button>
         </div>
         {% endif %}
@@ -13209,6 +13240,7 @@ document.addEventListener("DOMContentLoaded", function () {
     }
     // link: ● から線を引いていた
     gesture = null;
+    if (!linkSource) return;  // 離す前に中止した（2本目の指で何もない所に触れたなど）
     if (!g.moved) {  // ● をクリックしただけ → 相手の箱をクリックして結ぶ
       setMode("相手の箱をクリックすると線を引きます（Esc で中止）");
       return;
@@ -13249,7 +13281,14 @@ document.addEventListener("DOMContentLoaded", function () {
     }
     else if (e.key === "Escape") {
       if (!linkSource && !gesture && !app.querySelector(".fe-popover.fe-show") && app.classList.contains("is-max") && !document.fullscreenElement) setMax(false);
-      endGesture(); cancelLink(); closePopovers(); selectOnly(null);
+      var g = gesture;
+      endGesture();
+      if (g && g.kind === "move" && g.moved) {  // 箱を動かしている途中 → 中止して元の位置に戻す
+        Object.keys(g.origin).forEach(function (id) { var n = nodeById(id); if (n) { n.x = g.origin[id].x; n.y = g.origin[id].y; } });
+        updateNodePositions(Object.keys(g.origin));
+        drawEdges();
+      }
+      cancelLink(); closePopovers(); selectOnly(null);
     }
   });
 
@@ -14167,7 +14206,6 @@ hr { border-color: var(--ui-line); opacity: 1; }
 .alert-light.border { border: 0 !important; }
 .alert-info { background: var(--ui-accent-soft); color: var(--ui-accent-text); }
 .alert-warning { background: var(--ui-yellow-soft); color: var(--ui-yellow-text); }
-.alert-success { background: var(--ui-green-soft); color: var(--ui-green-text); }
 .alert-danger { background: var(--ui-red-soft); color: var(--ui-red-text); }
 .alert-secondary { background: #ececf0; color: #4b4b50; }
 .btn-close:focus { box-shadow: none; }
@@ -14911,10 +14949,14 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   }
   empInput.addEventListener("input", function () { $("rq-done").classList.add("d-none"); debounce("lookup", lookupEmp, 500); });
   empInput.addEventListener("change", lookupEmp);
-  var personSaving = null;
+  var personSaving = null, personSent = "", personAgain = false;
   function savePerson(showErr) {
-    if (personSaving) return personSaving;
     var v = getValues(personBox);
+    if (personSaving) {
+      // 保存の途中で選び直したときは、終わってから今の値でもう一度保存する（途中で変えた Gr・役割などが残るように）
+      if (JSON.stringify(v) !== personSent) personAgain = true;
+      return personSaving;
+    }
     var errors = {};
     if (!v.emp_id) errors.emp_id = "入力してください";
     else if (found === false) errors.emp_id = idProblem || "見つかりません";
@@ -14926,8 +14968,10 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       else if (found && !errors.emp_id) showErrors(personBox, errors);
       return Promise.resolve(false);
     }
+    personSent = JSON.stringify(v);
     personSaving = api("POST", CFG.api.respondent, { emp_id: v.emp_id, workplace_id: v.workplace_id, work_pattern: v.work_pattern, shift_team: v.shift_team }).then(function (j) {
       personSaving = null;
+      if (personAgain) { personAgain = false; return savePerson(showErr); }
       if (!j._ok) {
         if (j.errors && j.errors.emp_id && v.emp_id) { found = false; idProblem = j.errors.emp_id; setIdentity(j.errors.emp_id, true); }
         showErrors(personBox, j.errors || {});
@@ -15637,6 +15681,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   $("rq-name").addEventListener("input", function () { clearError($("rq-name-field")); });
   $("rq-save-task").addEventListener("click", async function () {
     if (!conv) return;
+    if (busy) { toast("流れ図を更新している途中です。終わってからもう一度押してください"); return; }  // 手で直した手順を反映する前に登録しないように
     var btn = this;
     var body = {
       name: conv.state.title || conv.title || $("rq-name").value.trim(), state: conv.state, messages: conv.messages,
@@ -15719,14 +15764,16 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   $("rq-next-monthly").addEventListener("click", function () { titleInput.value = this.dataset.task; startIntake(false, "monthly", this.dataset.task); });
   $("rq-replay").addEventListener("click", async function () {
     if (!conv || busy || !conv.frames.length) return;
-    var btn = this;
+    var btn = this, c = conv;
     btn.disabled = true;
-    conv.shownSteps = 0;
-    conv.lastNodes = [];
+    setBusy(true);  // 再生の間は、送る・手で直すを止める（図と手順の一覧が混ざらないように）
+    c.shownSteps = 0;
+    c.lastNodes = [];
     await renderDef("");
     await sleep(300);
-    await playFrames(conv.frames.slice(), conv.finalDef, conv.view);
+    if (conv === c) await playFrames(c.frames.slice(), c.finalDef, c.view);
     btn.disabled = false;
+    if (conv === c) setBusy(false);
   });
 
   // ---------- 送信して完了 ----------
