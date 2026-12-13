@@ -5515,7 +5515,7 @@ DEFAULT_WORKPLACES = ["製造1課", "製造2課", "組立課", "検査・品質�
 
 DEFAULT_SETTINGS = {
     "project_name": "PC定型業務ゼロ化プロジェクト",
-    "project_subtitle": "定型作業・判断する業務を自動化しよう",
+    "project_subtitle": "わずらわしい定型業務はすべて自動化しよう",
     "ai_suggestions": "[]",
     "board_show_names": "1",
     START_CAPACITY_KEY: str(START_CAPACITY_DEFAULT),
@@ -5523,6 +5523,8 @@ DEFAULT_SETTINGS = {
     "openai_api_key": "",
     "openai_model": "",
 }
+
+OLD_SUBTITLES = ("定型作業・判断する業務を自動化しよう",)  # 前の既定のサブタイトル
 
 
 def seed_masters():
@@ -5535,6 +5537,10 @@ def seed_masters():
         if db.session.get(Setting, key) is None:
             db.session.add(Setting(key=key, value=value))
             changed = True
+    sub = db.session.get(Setting, "project_subtitle")
+    if sub is not None and sub.value in OLD_SUBTITLES:  # 前の既定のままなら、いまの既定に（管理で変えたものはそのまま）
+        sub.value = DEFAULT_SETTINGS["project_subtitle"]
+        changed = True
     if changed:
         db.session.commit()
 
@@ -6437,6 +6443,11 @@ def index():
         ai_suggestions=_json_column(Setting.get("ai_suggestions"), []),
         wish_counts=people_summary(dx_people()),
     )
+
+@bp_main.route("/purpose")
+def purpose():
+    return render_template("purpose.html")
+
 
 @bp_main.post("/ai/suggest")
 def ai_suggest():
@@ -9458,7 +9469,7 @@ TEMPLATES = {
   <div class="card login-card"><div class="card-body">
     <div class="login-mark"><i class="bi bi-person-lock"></i></div>
     <h1 class="login-title">ログイン</h1>
-    <p class="login-sub">推進メンバー用です。「活動状況」「自動化したい業務を登録」「月次アンケート」「業務マップ（人の名前なし）」はログインなしで使えます。</p>
+    <p class="login-sub">推進メンバー用です。「この活動の目的」「活動状況」「自動化したい業務を登録」「月次アンケート」「業務マップ（人の名前なし）」はログインなしで使えます。</p>
     {% if error %}<div class="alert alert-danger py-2 small">{{ error }}</div>{% endif %}
     <form method="post" action="{{ url_for('auth.login') }}">
       <input type="hidden" name="next" value="{{ next }}">
@@ -9502,6 +9513,7 @@ TEMPLATES = {
     <div class="collapse navbar-collapse" id="nav">
       {% set bp = request.blueprint %}
       <ul class="navbar-nav me-auto">
+        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'main.purpose' %}active{% endif %}" href="{{ url_for('main.purpose') }}">この活動の目的</a></li>
         <li class="nav-item"><a class="nav-link {% if bp == 'board' %}active{% endif %}" href="{{ url_for('board.index') }}">活動状況</a></li>
         <li class="nav-item"><a class="nav-link {% if bp == 'survey' %}active{% endif %}" href="{{ url_for('survey.index') }}">自動化したい業務を登録</a></li>
         <li class="nav-item"><a class="nav-link {% if request.endpoint in ('monthly.form', 'monthly.done') %}active{% endif %}" href="{{ url_for('monthly.form') }}">月次アンケート</a></li>
@@ -11980,6 +11992,43 @@ TEMPLATES = {
 </script>
 {% if mode != "doc" %}<script src="{{ C.MERMAID_JS }}"></script>{% endif %}
 <script src="{{ url_for('static', filename='survey.js') }}"></script>
+{% endblock %}
+''',
+    'purpose.html': r'''{% extends "base.html" %}
+{% block title %}この活動の目的{% endblock %}
+{% block content %}
+<article class="pp">
+  <h1 class="rq-title">この活動の目的</h1>
+  <section class="pp-goal" aria-label="目的">
+    <span class="pp-goal-icon" aria-hidden="true"><i class="bi bi-bullseye"></i></span>
+    <div class="pp-goal-body">
+    <p class="pp-step-kicker">目的</p>
+    <ul class="pp-goal-list">
+      <li>製造部内のわずらわしい定型業務を、人がやらずに済むように<strong>ぜんぶ自動化する</strong></li>
+      <li><strong>人員生産性を上げる</strong></li>
+    </ul>
+    </div>
+  </section>
+  <ol class="pp-steps">
+    <li class="pp-step">
+      <span class="pp-step-mark" aria-hidden="true"><i class="bi bi-hourglass-split"></i></span>
+      <div class="pp-step-body">
+        <p class="pp-step-kicker">まずは</p>
+        <h2 class="pp-step-title">いそがしいみなさんの時間をあける</h2>
+        <p>改善は、主業務がきちんとこなせている上で取り組めるものです。まずは、わずらわしい定型業務を自動化して、いそがしいみなさんの時間をあけます。</p>
+      </div>
+    </li>
+    <li class="pp-step">
+      <span class="pp-step-mark" aria-hidden="true"><i class="bi bi-diagram-3"></i></span>
+      <div class="pp-step-body">
+        <p class="pp-step-kicker">そして</p>
+        <h2 class="pp-step-title">製造部全体の業務のつながりを見える化する</h2>
+        <p>個々がよりよくするために改善に取り組んできた結果、やり方がそれぞれの場所に合わせてローカライズされていき、業務全体のつながりがブラックボックスになっています。現状がわからないと、どうしても点の改善にしかなりません。全体をよりよくするには、まず見える化しないと始まりません。</p>
+        <p>製造部全体のつながりを見える化し、みなさんの行っている業務が最終的にどこにつながっているのか、全体像が見えるようにします。</p>
+      </div>
+    </li>
+  </ol>
+</article>
 {% endblock %}
 ''',
     'survey/choose.html': r'''{% extends "base.html" %}
@@ -14576,6 +14625,26 @@ summary { transition: color 0.15s ease; }
 .qe-orig:empty { display: none; }
 @media (max-width: 575.98px) { .qe-q.qe-sub { margin-left: 0.75rem; } .qe-choice { grid-template-columns: 1fr; } }
 /* ---- 自動化したい業務を登録（入口・AI と対話して登録・手順書を送り登録） ---- */
+/* この活動の目的 */
+.pp { max-width: 52rem; margin: 0 auto; padding-bottom: 2rem; }
+.pp .rq-title { margin-bottom: 1.25rem; }
+.pp-goal { display: flex; align-items: center; gap: 1.5rem; padding: 1.75rem 2rem; border-radius: var(--ui-radius); background: linear-gradient(135deg, #eaf3ff, #f1efff); border: 1px solid #d6e6fb; }
+.pp-goal-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 3.5rem; height: 3.5rem; border-radius: 1rem; background: linear-gradient(135deg, var(--c-blue), var(--c-indigo)); color: #fff; font-size: 1.7rem; }
+.pp-goal-list { list-style: none; margin: 0.2rem 0 0; padding: 0; display: grid; gap: 0.5rem; font-size: 1.2rem; font-weight: 600; line-height: 1.55; }
+.pp-goal-list strong { color: var(--ui-accent-text); }
+.pp-steps { list-style: none; margin: 1.5rem 0 0; padding: 0; display: grid; gap: 1rem; }
+.pp-step { display: flex; gap: 1.25rem; padding: 1.5rem 1.75rem; border-radius: var(--ui-radius); background: var(--ui-surface); box-shadow: var(--ui-shadow); }
+.pp-step-mark { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 2.75rem; height: 2.75rem; border-radius: 0.8rem; background: var(--ui-accent-soft); color: var(--ui-accent-text); font-size: 1.3rem; }
+.pp-step-body { min-width: 0; }
+.pp-step-kicker { margin: 0; font-size: 0.85rem; font-weight: 600; color: var(--ui-text-2); }
+.pp-step-title { font-size: 1.25rem; margin: 0.1rem 0 0.6rem; }
+.pp-step-body p:not(.pp-step-kicker) { margin: 0 0 0.6rem; line-height: 1.85; }
+.pp-step-body p:last-child { margin-bottom: 0; }
+@media (max-width: 767.98px) {
+  .pp-goal { flex-direction: column; align-items: flex-start; gap: 1rem; padding: 1.25rem; }
+  .pp-goal-list { font-size: 1.05rem; }
+  .pp-step { flex-direction: column; gap: 0.75rem; padding: 1.25rem; }
+}
 .rq { margin: 0 auto; }
 .rq-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem 1.5rem; margin-bottom: 1rem; }
 .rq-title { font-size: 1.6rem; margin: 0; }
@@ -14628,6 +14697,16 @@ summary { transition: color 0.15s ease; }
   .app-nav > .container { padding-left: 1.25rem; padding-right: 1.25rem; }
   .nav-admin { margin-left: 0.25rem; }
   .nav-sep { margin: 0 0.25rem; }
+}
+/* 管理者のタブも並ぶとき（ログイン中）は、ナビが1段に収まるように、1600px 未満では詰め、1340px 未満ではプロジェクト名を隠す（左上の「0」で戻れる） */
+@media (min-width: 1400px) and (max-width: 1599.98px) {
+  .app-nav:has(.nav-link-admin) .navbar-nav .nav-link { font-size: 0.8rem; padding: 0.35rem 0.26rem; }
+  .app-nav:has(.nav-link-admin) .navbar-brand { font-size: 0.92rem; margin-right: 0.5rem; }
+  .app-nav:has(.nav-link-admin) .nav-admin { margin-left: 0.25rem; }
+  .app-nav:has(.nav-link-admin) .nav-sep { margin: 0 0.25rem; }
+}
+@media (min-width: 1200px) and (max-width: 1339.98px) {
+  .app-nav:has(.nav-link-admin) .brand-text { display: none; }
 }
 @media (max-width: 1199.98px) {
   .nav-sep { width: 100%; height: 1px; margin: 0.4rem 0; }
@@ -15998,7 +16077,7 @@ def create_app(test_config=None):
         return response
 
     public_blueprints = {"board", "survey", "auth"}
-    public_endpoints = {"static", "main.index", "monthly.form", "monthly.submit", "monthly.done", "monthly.api_employee", "bizmap.index"}
+    public_endpoints = {"static", "main.index", "main.purpose", "monthly.form", "monthly.submit", "monthly.done", "monthly.api_employee", "bizmap.index"}
 
     @app.before_request
     def require_login():
