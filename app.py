@@ -4430,6 +4430,356 @@ def cut_steps(steps, cuts):
             x["na"] = [k for k in STEP_GAP_KEYS if k in gone or k in (x.get("na") or [])]
     return steps
 
+class FlowEditRefused(Exception):
+    """流れ図の上の手直しを、手順に書けなかった（理由を画面に出す）"""
+
+
+_STEP_NO_RX = re.compile(r"^(?:[①-⑳]|\(\d+\))\s*")
+_STEP_ID_RX = re.compile(r"st(\d+)")
+_NEW_STEP = {"action": "", "who": "", "system": "", "input": "", "output": "", "to": "", "how": "", "use": "", "how_from": ""}
+FLOW_RECEIVE_LIMIT = 6
+
+
+def _short(text, n=18):
+    text = str(text or "").strip()
+    return text[:n] + "…" if len(text) > n else text
+
+
+def _giver_name(text):
+    """受け取り元として書く名前か（人・部署、置き場所、システム）。そうでなければ「受け取るもの」の名前"""
+    return bool(is_people_name(text) or place_box_name(text) or medium_of(text) == "system")
+
+
+def steps_graph(d, at=None):
+    """聞き取りの流れ図を、図の上で手直しする部品（業務マップの編集と同じ部品）に渡す形にする。
+    置き場所の箱と枠の両方があるときは、箱を枠の中に入れる（同じ置き場所を2つ描かない）。
+    at: 箱の id／線の (from, to) → その箱・線が出てくる手順の数（育つ様子を1つずつ出すため）"""
+    at = at or {}
+    g = d.to_graph()
+    alias = d.frame_alias()
+    for n in g["nodes"]:
+        if n["id"] in alias:
+            n["group"], n["group_title"] = alias[n["id"]], d.subgraphs.get(alias[n["id"]])
+        m = _STEP_ID_RX.fullmatch(n["id"])
+        n["step"] = int(m.group(1)) if m else 0
+        n["at"] = at.get(n["id"], 0)
+    for e in g["edges"]:
+        e["at"] = at.get((e["from"], e["to"]), 0)
+    used = {n["group"] for n in g["nodes"] if n.get("group")}
+    g["frames"] = {key: {"title": d.subgraphs.get(key) or "", "icon": icon or ""} for key, icon in d.places.items() if key in used}
+    return g
+
+
+def flow_edit(steps, vsteps, ops, d, limit=20):
+    """流れ図の上の手直し（線を引く・向きを逆にする・消す、箱を足す・消す・名前を直す、渡し方を直す）を、手順に書き戻す。
+    steps: 手順（氏名を置き換える前）。vsteps: 画面に見せている手順（図 d のもと）。ops: 画面から来た手直し。
+    戻り値は (手順, 会話に残す文, 手順に入った「手で足した箱」の id)。手順に書けない直し方は FlowEditRefused（理由つき）"""
+    orig = {x["no"]: x for x in steps}
+    shown = {x["no"]: x for x in vsteps}
+    notes, cuts, adds, order, drops, manual, fresh, used = [], [], [], [], [], OrderedDict(), OrderedDict(), []
+
+    def refuse(msg):
+        raise FlowEditRefused(msg)
+
+    def name(x):
+        return (_circled(x["no"]) if x.get("no") else "") + f"「{_short(x.get('action'))}」"
+
+    def say(text):
+        if text not in notes:
+            notes.append(text)
+
+    def clear_na(x, key):
+        x["na"] = [k for k in x.get("na") or [] if k != key]
+
+    def step_at(i):
+        m = _STEP_ID_RX.fullmatch(str(i or ""))
+        return orig.get(int(m.group(1))) if m else None
+
+    def box(i):
+        """箱の種類と中身: ("step", 手順) / ("person", 名前) / ("info", 名前, 置き場所の名前)"""
+        i = str(i or "")
+        x = step_at(i)
+        if x is not None:
+            return ("step", x)
+        if i in manual:
+            n = manual[i]
+            if i not in used:
+                used.append(i)
+            if n["type"] == "info":
+                return ("info", n["text"], "")
+            if is_people_name(n["text"]):
+                return ("person", n["text"])
+            if i not in fresh:
+                fresh[i] = dict(_NEW_STEP, action=n["text"], receive=[], na=[], no=0)
+            return ("step", fresh[i])
+        n = d.nodes.get(i)
+        if n is None:
+            refuse("図が変わっていました。もう一度お試しください")
+        if n["type"] == "work":
+            return ("person", n.get("who") or n["text"])
+        return ("info", n["text"], (n.get("group_title") or "") if n.get("group") in d.places else "")
+
+    def add_receive(x, row, text):
+        rows = step_receives(x)
+        if any(normalize_text(r["from"]) == normalize_text(row["from"]) and normalize_text(r["what"]) == normalize_text(row["what"]) for r in rows):
+            refuse("その受け取りは、もう手順にあります")
+        if len(rows) >= FLOW_RECEIVE_LIMIT:
+            refuse(f"受け取るものは、1つの手順に {FLOW_RECEIVE_LIMIT} つまでです")
+        derived = "、".join(r["what"] for r in rows if r["what"])
+        x["receive"] = rows + [row]
+        if (x.get("input") or "") == derived:
+            x["input"] = "、".join(r["what"] for r in x["receive"] if r["what"])
+        x["how_from"] = ""
+        clear_na(x, "receive")
+        notes.append(text)
+
+    def add_to(x, who, how, text):
+        names = _names(x.get("to"))
+        if any(normalize_text(n) == normalize_text(who) for n in names):
+            refuse("その相手には、もう渡しています")
+        x["to"] = "、".join(names + [who])
+        if how and not (x.get("how") or "").strip():
+            x["how"] = how
+        clear_na(x, "to_use")
+        notes.append(text)
+
+    def set_output(x, what, text):
+        cur = (x.get("output") or "").strip()
+        if cur and not same_info_box(cur, what):
+            refuse(f"この手順には、もう「できるもの」（{_short(cur)}）があります。1つの手順でできるものは1つなので、先にその線を消すか、手順を分けてください")
+        x["output"] = what
+        clear_na(x, "to_use")
+        notes.append(text)
+
+    def link(a, b, method):
+        A, B = box(a), box(b)
+        how = (vocab_label("methods", method) if method else "") or ""
+        if A[0] == "step" and B[0] == "step":
+            if A[1] is B[1]:
+                refuse("同じ箱には結べません")
+            order.append((A[1], B[1]))
+            if not any(A[1] is f or B[1] is f for f in fresh.values()):
+                notes.append(lambda: f"{name(B[1])}を、{name(A[1])}の次に動かしました")
+        elif B[0] == "step":
+            x = B[1]
+            if A[0] == "person" or _giver_name(A[1]):
+                adds.append(lambda: add_receive(x, {"from": A[1], "what": "", "how": how}, lambda: f"{name(x)}で、{A[1]}から受け取るようにしました"))
+            else:
+                adds.append(lambda: add_receive(x, {"from": A[2], "what": A[1], "how": how}, lambda: f"{name(x)}で、「{A[1]}」を受け取るようにしました"))
+        elif A[0] == "step":
+            x = A[1]
+            if B[0] == "person" or medium_of(B[1]) == "system":
+                adds.append(lambda: add_to(x, B[1], how, lambda: f"{name(x)}の渡す先に、{B[1]}を足しました"))
+            else:
+                adds.append(lambda: set_output(x, B[1], lambda: f"{name(x)}でできるものを、「{B[1]}」にしました"))
+        elif A[0] == "info" and B[0] == "person":
+            makers = [x for (s, t) in d.edges if t == a for x in [step_at(s)] if x is not None]
+            if not makers:
+                refuse("この情報を作る手順が分かりません。番号つきの手順の箱から、相手の箱へ線を引いてください")
+            x = makers[-1]
+            adds.append(lambda: add_to(x, B[1], how, lambda: f"{name(x)}の渡す先に、{B[1]}を足しました"))
+        else:
+            refuse("番号つきの手順の箱とつないでください（情報どうし・相手どうしの線は、手順に書けません）")
+
+    def reverse(a, b):
+        A, B = box(a), box(b)
+        items = [tuple(i) for i in d.origins.get((a, b)) or []]
+        if A[0] == "step" and B[0] == "step" and not items:
+            order.append((B[1], A[1]))
+            notes.append(lambda: f"{name(B[1])}と{name(A[1])}の順番を入れ替えました")
+            return
+        if not items:
+            refuse("この線は、向きを変えられません")
+        for no, field, idx in items:
+            x = orig.get(no)
+            if x is None:
+                continue
+            if field == "receive":
+                rows = step_receives(x)
+                if idx >= len(rows):
+                    continue
+                r = rows[idx]
+                if r["what"]:
+                    adds.append(lambda x=x, r=r: set_output(x, r["what"], lambda: f"線の向きを逆にしました（{name(x)}で「{r['what']}」ができる）"))
+                if r["from"] and (not r["what"] or is_people_name(r["from"])):
+                    adds.append(lambda x=x, r=r: add_to(x, r["from"], r["how"], lambda: f"線の向きを逆にしました（{name(x)}から{r['from']}へ渡す）"))
+            elif field in ("input", "output"):
+                what = (x.get(field) or "").strip()
+                if not what:
+                    continue
+                if field == "input":
+                    adds.append(lambda x=x, what=what: set_output(x, what, lambda: f"線の向きを逆にしました（{name(x)}で「{what}」ができる）"))
+                else:
+                    adds.append(lambda x=x, what=what: add_receive(x, {"from": "", "what": what, "how": ""}, lambda: f"線の向きを逆にしました（{name(x)}で「{what}」を受け取る）"))
+            else:
+                names = _names(x.get(field))
+                if idx >= len(names):
+                    continue
+                who = names[idx]
+                if field == "to" or step_at(a) is not None:  # 渡す相手・入れる先だった → そこから受け取る
+                    adds.append(lambda x=x, who=who, how=(x.get("how") or "") if field == "to" else "": add_receive(
+                        x, {"from": who, "what": "", "how": how}, lambda: f"線の向きを逆にしました（{name(x)}で、{who}から受け取る）"))
+                else:  # 使うシステム・道具から取っていた → そこへ入れる
+                    adds.append(lambda x=x, who=who: add_to(x, who, "", lambda: f"線の向きを逆にしました（{name(x)}から{who}へ入れる）"))
+            cuts.append([no, field, idx])
+
+    def cut_edge(a, b):
+        items = d.origins.get((a, b)) or []
+        if not items:
+            if a in manual or b in manual:
+                return
+            if step_at(a) is not None and step_at(b) is not None:
+                refuse("手順をつなぐ太い線は、手順の順番です。消せないので、順番を変えるときは線を押して「向きを反転」するか、手順の箱から別の手順の箱へ線を引いてください")
+            refuse("この線は消せません")
+        cuts.extend(list(i) for i in items)
+        say("線を消しました")
+
+    def cut_node(i):
+        x = step_at(i)
+        if x is not None:
+            drops.append(x)
+            say(f"手順{name(x)}を消しました")
+            return
+        n = d.nodes.get(i)
+        if n is None:
+            return
+        people = n["type"] == "work"
+        touching = [list(it) for (a, b), its in d.origins.items() if i in (a, b) for it in its]
+        items = [it for it in touching if (it[1] == "to") == people] or touching  # 相手の箱は渡す相手だけ、情報の箱は渡す相手のほかを消す
+        if not items:
+            refuse("この箱は消せません")
+        cuts.extend(items)
+        say("渡す相手を消しました" if people else "箱を消しました")
+
+    def rename(i, text):
+        text = _STEP_NO_RX.sub("", str(text or "").strip()).strip()[:200]
+        if not text:
+            refuse("名前を入れてください")
+        x = step_at(i)
+        if x is not None:
+            x["action"] = text
+            notes.append(lambda: f"手順{name(x)}の名前を直しました")
+            return
+        n = d.nodes.get(i)
+        if n is None:
+            refuse("図が変わっていました。もう一度お試しください")
+        old = n["text"]
+        same = lambda v: bool(v) and normalize_text(v) == normalize_text(old)
+        done = False
+        for (a, b), its in list(d.origins.items()):
+            if i not in (a, b):
+                continue
+            for no, field, idx in its:
+                x, v = orig.get(no), shown.get(no)
+                if x is None or v is None:
+                    continue
+                if n["type"] == "work":
+                    if field == "to":
+                        x["use"], done = text[:120], True
+                elif field == "receive":
+                    rows, vrows = step_receives(x), step_receives(v)
+                    if idx >= len(rows) or idx >= len(vrows):
+                        continue
+                    part = "what" if same(vrows[idx]["what"]) else "from" if same(vrows[idx]["from"]) else "" if vrows[idx]["what"] else "what"
+                    if not part:
+                        continue
+                    derived = "、".join(r["what"] for r in rows if r["what"])
+                    rows[idx][part] = text
+                    x["receive"] = rows
+                    if (x.get("input") or "") == derived:
+                        x["input"] = "、".join(r["what"] for r in rows if r["what"])
+                    done = True
+                elif field in ("input", "output"):
+                    if same(v.get(field)) or (field == "input" and i.startswith("s_")):
+                        x[field], done = text, True
+                else:
+                    names, vnames = _names(x.get(field)), _names(v.get(field))
+                    if idx < len(names) and idx < len(vnames) and same(vnames[idx]):
+                        names[idx] = text
+                        x[field], done = "、".join(names), True
+        if not done:
+            refuse("この箱の名前は、ここでは直せません")
+        say(f"「{_short(old)}」を「{_short(text)}」に直しました")
+
+    def set_method(a, b, method):
+        how = (vocab_label("methods", method) if method and method != "-" else "") or ""
+        hit = False
+        for no, field, idx in d.origins.get((a, b)) or []:
+            x = orig.get(no)
+            if x is None:
+                continue
+            if field == "receive":
+                rows = step_receives(x)
+                if idx < len(rows):
+                    rows[idx]["how"] = how
+                    x["receive"], x["how_from"], hit = rows, "", True
+            elif field == "input":
+                x["how_from"], hit = how, True
+            elif field == "to":
+                x["how"], hit = how, True
+        if not hit:
+            refuse("この線には、渡し方を書けません")
+        say(f"渡し方を「{how}」にしました" if how else "渡し方を消しました")
+
+    ops = [op for op in (ops if isinstance(ops, list) else [])[:60] if isinstance(op, dict)]
+    text_of = lambda op, key: str(op.get(key) or "")[:200]
+    for op in ops:
+        if op.get("kind") == "node":
+            text = _STEP_NO_RX.sub("", text_of(op, "text").strip()).strip()
+            if not text:
+                refuse("箱の名前を入れてください")
+            manual[text_of(op, "id")] = {"type": "info" if op.get("type") == "info" else "work", "text": text}
+    for op in ops:
+        kind = op.get("kind")
+        if kind == "rename":
+            rename(text_of(op, "id"), op.get("text"))
+        elif kind == "method":
+            set_method(text_of(op, "a"), text_of(op, "b"), text_of(op, "method"))
+    for op in ops:
+        kind = op.get("kind")
+        if kind == "reverse":
+            reverse(text_of(op, "a"), text_of(op, "b"))
+        elif kind == "cut":
+            cut_edge(text_of(op, "a"), text_of(op, "b"))
+        elif kind == "drop":
+            cut_node(text_of(op, "id"))
+        elif kind == "link":
+            link(text_of(op, "a"), text_of(op, "b"), text_of(op, "method"))
+    for i, n in manual.items():  # 線でつないでいない新しい作業の箱は、いちばん後ろの手順にする（人・部署の名前の箱は、線でつなぐまで手順に入れない）
+        if n["type"] == "work" and not is_people_name(n["text"]):
+            box(i)
+    cut_steps(steps, cuts)
+    for add in adds:
+        add()
+    at = lambda seq, x: next((k for k, y in enumerate(seq) if y is x), -1)
+    seq = [x for x in steps if at(drops, x) < 0]
+    for xa, xb in order:  # xb を xa のすぐ後ろへ（新しい手順 xa から引いた線なら、xa を xb のすぐ前へ）
+        ia, ib = at(seq, xa), at(seq, xb)
+        if ia < 0 and ib < 0:
+            seq += [xa, xb]
+        elif ia < 0:
+            seq.insert(ib, xa)
+        else:
+            if ib >= 0:
+                seq.pop(ib)
+            seq.insert(at(seq, xa) + 1, xb)
+    for x in fresh.values():
+        if at(seq, x) < 0:
+            seq.append(x)
+    if len(seq) > limit:
+        refuse(f"手順は {limit} 個までです")
+    for k, x in enumerate(seq, 1):
+        x["no"] = k
+    for x in fresh.values():
+        notes.append(f"手順{name(x)}を足しました")
+    out = []
+    for n in notes:
+        n = n() if callable(n) else n
+        if n not in out:
+            out.append(n)
+    return seq, out, used
+
+
 def _task_ref(name, t, hit=None):
     wp = _own_wp(hit)
     if wp:
@@ -7441,7 +7791,7 @@ def _render_form(mode):
     else:
         session.pop("monthly_handoff", None)
     return render_template("survey/index.html", mode=mode, state=_state(None), options=_options(), emp=emp, prefill=task if mode == "ai" else "", monthly=monthly,
-                           doc=_doc_options() if mode == "doc" else None)
+                           doc=_doc_options() if mode == "doc" else None, kinds_json=_script_json(editor_config()) if mode == "ai" else "")
 
 @bp_survey.route("/ai")
 def ai_page():
@@ -7663,24 +8013,46 @@ def _flow_views(state, r, shown=0):
     own = r.workplace.name if r.workplace else ""
     purpose = view.get("purpose") or ""
     me = who_label(own, [("", r.work_pattern, r.shift_team)], with_name=False)  # 手順の箱の「だれが」（本人の手順。氏名は出さない）
-    draw = lambda upto: build_steps_flow(steps[:upto], own, purpose, me_label=me).render()
-    whole = build_steps_flow(steps, own, purpose, me_label=me) if steps else None
-    return {"view": {"title": view["title"], "steps": steps}, "frames": [draw(i) for i in range(max(0, shown) + 1, len(steps) + 1)],
-            "diagram": whole.render() if whole else "", "cuts": whole.cuts() if whole else []}  # cuts: 図の線を手で消すときに、手順から外す項目
+    parts = OrderedDict((i, build_steps_flow(steps[:i], own, purpose, me_label=me)) for i in range(max(0, shown) + 1, len(steps) + 1))
+    whole = parts.get(len(steps)) or (build_steps_flow(steps, own, purpose, me_label=me) if steps else None)
+    at = {}
+    for i, part in parts.items():
+        for key in list(part.nodes) + list(part.edges):
+            at.setdefault(key, i)
+    # graph: 図の上で手直しする部品に渡す図。cuts: 図の線を手で消すときに、手順から外す項目
+    return {"view": {"title": view["title"], "steps": steps}, "frames": [part.render() for part in parts.values()],
+            "diagram": whole.render() if whole else "", "cuts": whole.cuts() if whole else [], "graph": steps_graph(whole, at) if whole else None}
+
+
+def _steps_diagram(view, r):
+    """画面に見せている手順の流れ図（図の上の手直しを、手順のどの項目に書き戻すかを調べるため）"""
+    own = r.workplace.name if r.workplace else ""
+    me = who_label(own, [("", r.work_pattern, r.shift_team)], with_name=False)
+    return build_steps_flow(view["steps"], own, view.get("purpose") or "", me_label=me)
 
 
 @bp_survey.post("/api/flow")
 def api_flow():
-    """流れ図を手で直したとき: 送られた手順を整えて、図を描き直す（AI は呼ばない）。cut があれば、図で消した線・箱のもとになった項目を手順から外す"""
+    """流れ図を手で直したとき: 送られた手順を整えて、図を描き直す（AI は呼ばない）。cut があれば、図で消した線・箱のもとになった項目を手順から外す。
+    ops があれば、図の上の手直し（線を引く・向きを逆にする・消す、箱を足す・消す・名前を直す）を手順に書き戻す。
+    手順に書けない直し方は、手順を変えずに refused に理由を入れて返す"""
     data = _json_body()
     r, err = _need_respondent(data.get("emp_id"))
     if err:
         return err
     state = _clean_state(data.get("state") or {}, mask=False)
+    notes, refused, used = [], "", []
     if data.get("cut"):
         state["steps"] = cut_steps(state["steps"], data.get("cut"))
         state = _clean_state(state, mask=False)
-    return jsonify({"success": True, "state": state, **_flow_views(state, r)})
+    if data.get("ops"):
+        view = _clean_state(state)
+        try:
+            steps, notes, used = flow_edit(json.loads(json.dumps(state["steps"])), view["steps"], data.get("ops"), _steps_diagram(view, r), _intake_config()["step_limit"])
+            state = _clean_state(dict(state, steps=steps), mask=False)
+        except FlowEditRefused as e:
+            refused = str(e)
+    return jsonify({"success": True, "state": state, "notes": notes, "refused": refused, "used": used, **_flow_views(state, r)})
 
 
 _STATE_TEXT_FIELDS = (("output", "outputs"), ("inputs_note", "sources"), ("output_users_note", "recipients"), ("pains_note", "pains"))
@@ -10668,6 +11040,7 @@ document.addEventListener("click", function (e) {
 </html>
 ''',
     'bizmap/edit.html': r'''{% extends "base.html" %}
+{% from "flow/_macros.html" import fe_stage with context %}
 {% block title %}{{ C.tab('admin_bizmap') }}の編集{% endblock %}
 {% block content %}
 <div id="fe-app" class="fe-wrap"
@@ -10702,71 +11075,7 @@ document.addEventListener("click", function (e) {
     </div>
   </div>
   <div class="map-legend fe-kind-legend" id="fe-kind-legend"></div>
-  <div class="fe-container" id="fe-container">
-    <div id="fe-mode" class="fe-mode"></div>
-    <div class="fe-canvas" id="fe-canvas">
-      <svg class="fe-svg" id="fe-svg">
-        <defs>
-          <marker id="fe-arrow-info" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#5b8def"/></marker>
-          <marker id="fe-arrow-work" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#57514b"/></marker>
-          <marker id="fe-arrow-temp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#f08c00"/></marker>
-        </defs>
-        <g id="fe-edges"></g>
-        <g id="fe-temp"></g>
-      </svg>
-      <div id="fe-nodes"></div>
-      <div id="fe-grips"></div>
-    </div>
-    <div class="fe-selection" id="fe-selection"></div>
-    <div class="fe-popover fe-popover-new" id="fe-new-popover">
-      <div class="fe-pop-title">ここに置く箱</div>
-      <div class="d-flex gap-1">
-        <button type="button" class="btn btn-sm btn-outline-primary flex-fill" data-type="work"><i class="bi bi-square"></i> 作業</button>
-        <button type="button" class="btn btn-sm btn-outline-primary flex-fill" data-type="info"><i class="bi bi-file-earmark"></i> 情報</button>
-      </div>
-    </div>
-    <div class="fe-popover" id="fe-node-popover">
-      <div class="fe-pop-title">箱の設定</div>
-      <div class="mb-2 fe-type-row" id="fe-type-row">
-        <span class="small me-2">種類</span>
-        <div class="btn-group btn-group-sm" role="group"><button type="button" class="btn btn-outline-secondary" data-type="work"><i class="bi bi-square"></i> 作業</button><button type="button" class="btn btn-outline-secondary" data-type="info"><i class="bi bi-file-earmark"></i> 情報</button></div>
-      </div>
-      <div class="small mb-1">色{{ C.tip("凡例と同じ色（役割の色）から選びます。作業の箱は作業の色、情報の箱は情報の色だけです") }}</div>
-      <div class="fe-colors" id="fe-colors"></div>
-      <div class="mt-2" id="fe-who-row">
-        <label class="small mb-0" for="fe-who-input">だれ（Gr・役割・役職・部署・氏名・班）</label>
-        <input type="text" class="form-control form-control-sm mb-1" id="fe-who-input" placeholder="例: 製造1課 課長、生産管理課">
-        <select class="form-select form-select-sm" id="fe-actor-select" aria-label="だれの区分"></select>
-      </div>
-      <div class="mt-2" id="fe-medium-row">
-        <label class="small mb-0" for="fe-medium-select">媒体</label>
-        <select class="form-select form-select-sm" id="fe-medium-select"></select>
-      </div>
-      <div class="mt-2 d-flex gap-1">
-        <button type="button" class="btn btn-sm btn-outline-danger" id="fe-node-delete">削除（非表示）</button>
-        <button type="button" class="btn btn-sm btn-outline-secondary" id="fe-node-close">閉じる</button>
-      </div>
-    </div>
-    <div class="fe-popover fe-popover-wide" id="fe-wb-popover">
-      <div class="fe-pop-title">業務データに反映する内容{{ C.tip("手で引いた矢印・直した業務名・消した前後の矢印から、反映できる変更を取り出しました。反映すると次回の再生成から自動で描かれます。") }}</div>
-      <div id="fe-wb-list" class="fe-wb-list"></div>
-      <div class="mt-2 d-flex gap-1">
-        <button type="button" class="btn btn-sm btn-success" id="fe-wb-apply">選んだ変更を反映</button>
-        <button type="button" class="btn btn-sm btn-outline-secondary" id="fe-wb-close">閉じる</button>
-      </div>
-    </div>
-    <div class="fe-popover" id="fe-edge-popover">
-      <div class="fe-pop-title">線の設定 <span class="small text-muted fw-normal" id="fe-edge-type"></span></div>
-      <div class="mb-2" id="fe-method-row"><label class="small mb-0" for="fe-method-select">方法（渡し方）</label><select class="form-select form-select-sm" id="fe-method-select"></select></div>
-      <div class="mb-2" id="fe-handoff-row"><label class="small mb-0" for="fe-handoff-select">引き継ぎ方</label><select class="form-select form-select-sm" id="fe-handoff-select"></select></div>
-      <input type="text" class="form-control form-control-sm" id="fe-edge-label" placeholder="メモ（書くとラベルになります）">
-      <div class="mt-2 d-flex flex-wrap gap-1">
-        <button type="button" class="btn btn-sm btn-outline-primary" id="fe-edge-reverse">向きを反転</button>
-        <button type="button" class="btn btn-sm btn-outline-danger" id="fe-edge-delete">削除</button>
-        <button type="button" class="btn btn-sm btn-outline-secondary" id="fe-edge-close">閉じる</button>
-      </div>
-    </div>
-  </div>
+  {{ fe_stage() }}
 </div>
 {% endblock %}
 {% block scripts %}
@@ -11618,6 +11927,75 @@ document.addEventListener("click", function (e) {
 {% endblock %}
 ''',
     'flow/_macros.html': r'''
+{# 図を手で直す欄（箱・線・吹き出し）。業務マップの編集と、聞き取りの流れ図で同じものを使う（flowedit.js が動かす） #}
+{% macro fe_stage(intake=False) -%}
+<div class="fe-container" id="fe-container">
+  <div id="fe-mode" class="fe-mode"></div>
+  <div class="fe-canvas" id="fe-canvas">
+    <svg class="fe-svg" id="fe-svg">
+      <defs>
+        <marker id="fe-arrow-info" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#5b8def"/></marker>
+        <marker id="fe-arrow-work" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#57514b"/></marker>
+        <marker id="fe-arrow-temp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#f08c00"/></marker>
+      </defs>
+      <g id="fe-frames"></g>
+      <g id="fe-edges"></g>
+      <g id="fe-temp"></g>
+    </svg>
+    <div id="fe-nodes"></div>
+    <div id="fe-grips"></div>
+  </div>
+  <div class="fe-selection" id="fe-selection"></div>
+  <div class="fe-popover fe-popover-new" id="fe-new-popover">
+    <div class="fe-pop-title">ここに置く箱</div>
+    <div class="d-flex gap-1">
+      <button type="button" class="btn btn-sm btn-outline-primary flex-fill" data-type="work"><i class="bi bi-square"></i> 作業</button>
+      <button type="button" class="btn btn-sm btn-outline-primary flex-fill" data-type="info"><i class="bi bi-file-earmark"></i> 情報</button>
+    </div>
+  </div>
+  <div class="fe-popover" id="fe-node-popover">
+    <div class="fe-pop-title">箱の設定</div>
+    <div class="mb-2 fe-type-row" id="fe-type-row">
+      <span class="small me-2">種類</span>
+      <div class="btn-group btn-group-sm" role="group"><button type="button" class="btn btn-outline-secondary" data-type="work"><i class="bi bi-square"></i> 作業</button><button type="button" class="btn btn-outline-secondary" data-type="info"><i class="bi bi-file-earmark"></i> 情報</button></div>
+    </div>
+    <div class="small mb-1">色{{ C.tip("凡例と同じ色（役割の色）から選びます。作業の箱は作業の色、情報の箱は情報の色だけです") }}</div>
+    <div class="fe-colors" id="fe-colors"></div>
+    <div class="mt-2" id="fe-who-row">
+      <label class="small mb-0" for="fe-who-input">だれ{% if not intake %}（Gr・役割・役職・部署・氏名・班）{% endif %}</label>
+      <input type="text" class="form-control form-control-sm mb-1" id="fe-who-input" placeholder="例: 製造1課 課長、生産管理課">
+      <select class="form-select form-select-sm" id="fe-actor-select" aria-label="だれの区分"></select>
+    </div>
+    <div class="mt-2" id="fe-medium-row">
+      <label class="small mb-0" for="fe-medium-select">媒体</label>
+      <select class="form-select form-select-sm" id="fe-medium-select"></select>
+    </div>
+    <div class="mt-2 d-flex gap-1">
+      <button type="button" class="btn btn-sm btn-outline-danger" id="fe-node-delete">削除（非表示）</button>
+      <button type="button" class="btn btn-sm btn-outline-secondary" id="fe-node-close">閉じる</button>
+    </div>
+  </div>
+  <div class="fe-popover fe-popover-wide" id="fe-wb-popover">
+    <div class="fe-pop-title">業務データに反映する内容{{ C.tip("手で引いた矢印・直した業務名・消した前後の矢印から、反映できる変更を取り出しました。反映すると次回の再生成から自動で描かれます。") }}</div>
+    <div id="fe-wb-list" class="fe-wb-list"></div>
+    <div class="mt-2 d-flex gap-1">
+      <button type="button" class="btn btn-sm btn-success" id="fe-wb-apply">選んだ変更を反映</button>
+      <button type="button" class="btn btn-sm btn-outline-secondary" id="fe-wb-close">閉じる</button>
+    </div>
+  </div>
+  <div class="fe-popover" id="fe-edge-popover">
+    <div class="fe-pop-title">線の設定 <span class="small text-muted fw-normal" id="fe-edge-type"></span></div>
+    <div class="mb-2" id="fe-method-row"><label class="small mb-0" for="fe-method-select">方法（渡し方）</label><select class="form-select form-select-sm" id="fe-method-select"></select></div>
+    <div class="mb-2" id="fe-handoff-row"><label class="small mb-0" for="fe-handoff-select">引き継ぎ方</label><select class="form-select form-select-sm" id="fe-handoff-select"></select></div>
+    <input type="text" class="form-control form-control-sm" id="fe-edge-label" placeholder="メモ（書くとラベルになります）">
+    <div class="mt-2 d-flex flex-wrap gap-1">
+      <button type="button" class="btn btn-sm btn-outline-primary" id="fe-edge-reverse">向きを反転</button>
+      <button type="button" class="btn btn-sm btn-outline-danger" id="fe-edge-delete">削除</button>
+      <button type="button" class="btn btn-sm btn-outline-secondary" id="fe-edge-close">閉じる</button>
+    </div>
+  </div>
+</div>
+{%- endmacro %}
 {% macro zoom_toolbar(target) -%}
 <div class="btn-group btn-group-sm flow-toolbar" data-target="{{ target }}" role="group" aria-label="表示操作">
   <button type="button" class="btn btn-outline-secondary" data-zoom="out" title="縮小">－</button>
@@ -12907,6 +13285,7 @@ document.addEventListener("click", function (e) {
 {%- endmacro %}
 ''',
     'survey/index.html': r'''{% extends "base.html" %}
+{% from "flow/_macros.html" import fe_stage with context %}
 {# mode: ai（AI と対話して登録）／doc（手順書を送り登録）。基本情報の欄と survey.js は同じものを使う #}
 {% block title %}{{ C.entry_text('doc_title') if mode == "doc" else C.tab('survey') }}{% endblock %}
 {% macro pill_fields(prefix) -%}
@@ -12981,12 +13360,12 @@ document.addEventListener("click", function (e) {
       <div id="rq-intake" class="rq-intake d-none">
         <div class="rq-flowpane" id="rq-flowpane">
           <div class="rq-flowhead">
-            <span class="rq-flowtitle"><span id="rq-flow-title">流れ図</span>{{ C.tip("図の番号つきの箱（か、下の手順）をクリックすると、図の上に入力欄が出て、その場で手で直せます。\n手順を足すときは、右上の「＋ 手順を足す」（いちばん後ろに足す）か、箱を押して「この次に足す」（途中に足す）。\n図の線や、ファイル・相手の箱をクリックすると、いらない線・箱を消せます（「元に戻す」で戻せます）。\n手順の左の ⋮⋮ をつまんで上下に動かすと、順番を入れ替えられます。\n「手順を足す」で、手順を足せます。\n流れ図と会話の境目を左右に動かすと、幅を変えられます。") }}</span>
-            <span class="rq-flowhead-right"><button type="button" class="btn btn-sm rq-step-add d-none" id="rq-step-add"><i class="bi bi-plus-lg"></i> 手順を足す</button><button type="button" class="btn btn-link btn-sm rq-undo d-none" id="rq-undo"><i class="bi bi-arrow-counterclockwise"></i> 元に戻す</button><button type="button" class="btn btn-link btn-sm rq-replay d-none" id="rq-replay"><i class="bi bi-play-fill"></i> 最初から見る</button><span class="rq-stepcount" id="rq-stepcount">手順 0</span></span>
+            <span class="rq-flowtitle"><span id="rq-flow-title">流れ図</span>{{ C.tip("流れ図は、図の上で自由に直せます（直した内容は、手順と会話にも入ります）。\n箱をつまんで動かす（何もない所をつまむと図が動く。Ctrl を押しながらホイールで拡大・縮小）\n箱のふちの ● から引っぱると線を引く（相手の箱の上で離す。何もない所で離すと、そこに新しい箱ができる）\n線を押すと、向きを反転・渡し方を直す・消す。線の端の ● をつまむと、つなぎ替える\n番号つきの箱を押すと、図の上に入力欄が出る（だれが・受け取るもの・渡す相手まで直せる）\n情報の箱はダブルクリックで名前を直す。箱を選んで ✕（か Delete）で消す\n何もない所をダブルクリックすると、箱を足す。「＋ 手順」「＋ 情報」でも足せる\n「整える」で、箱を並べ直す。「元に戻す」で、ひとつ前の流れに戻す\n手順の左の ⋮⋮ をつまんで上下に動かしても、順番を入れ替えられます。\n流れ図と会話の境目を左右に動かすと、幅を変えられます。") }}</span>
+            <span class="rq-flowhead-right"><button type="button" class="btn btn-sm rq-step-add d-none" id="rq-step-add" title="手順を足す（図の上に入力欄が出ます）"><i class="bi bi-plus-lg"></i> 手順</button><button type="button" class="btn btn-sm rq-step-add rq-fe-tool d-none" id="fe-add-info" title="情報（ファイル・帳票・相手など）の箱を足す"><i class="bi bi-plus-lg"></i> 情報</button><button type="button" class="btn btn-link btn-sm rq-undo rq-fe-tool d-none" id="fe-layout" title="箱を並べ直して、全体を出す"><i class="bi bi-grid-3x2-gap"></i> 整える</button><button type="button" class="btn btn-link btn-sm rq-undo d-none" id="rq-undo"><i class="bi bi-arrow-counterclockwise"></i> 元に戻す</button><button type="button" class="btn btn-link btn-sm rq-replay d-none" id="rq-replay"><i class="bi bi-play-fill"></i> 最初から見る</button><span class="rq-stepcount" id="rq-stepcount">手順 0</span></span>
           </div>
           <div class="rq-flowwrap">
             <div class="rq-flowbox" id="rq-flow"><div class="rq-flow-empty">ここに流れができていきます</div></div>
-            <div class="rq-cutmenu d-none" id="rq-cutmenu"><button type="button" class="btn btn-sm rq-cut-go" id="rq-cut-go"><i class="bi bi-scissors"></i> <span id="rq-cut-label">この線を消す</span></button></div>
+            <div id="fe-app" class="rq-fe d-none" data-host="intake">{{ fe_stage(intake=True) }}</div>
             <div class="rq-pop d-none" id="rq-pop" role="dialog" aria-label="手順を手で直す"></div>
           </div>
           <ol class="rq-steps" id="rq-steps"></ol>
@@ -12997,7 +13376,7 @@ document.addEventListener("click", function (e) {
         </div>
         <div class="rq-splitter" id="rq-splitter" role="separator" aria-orientation="vertical" aria-label="流れ図と会話の境目" tabindex="0" title="左右に動かすと、流れ図と会話の幅を変えられます（ダブルクリックで元の幅）"><span></span></div>
         <div class="rq-chatpane">
-          <div class="rq-chathead"><span id="rq-progress">AI が質問します</span><button type="button" class="btn btn-link btn-sm" id="rq-restart">最初からやり直す</button></div>
+          <div class="rq-chathead"><span><span id="rq-progress">AI が質問します</span>{{ C.tip("会話の発言を押すと「ここまで戻る」が出ます。押すと、その発言の時点まで会話と流れ図が戻り、答え直せます（自分の答えを押したときは、その答えが入力欄に戻ります）。\nAI の返事を待っている間は、送信ボタンが ■ に変わります。押すと、待つのをやめて答えを直せます。") }}</span></div>
           <div class="rq-messages" id="rq-messages"></div>
           <div class="rq-chips" id="rq-chips"></div>
           <div class="rq-inputrow" id="rq-inputrow">
@@ -13100,7 +13479,10 @@ document.addEventListener("click", function (e) {
     }
   };
 </script>
-{% if mode != "doc" %}<script src="{{ C.MERMAID_JS }}"></script>{% endif %}
+{% if mode != "doc" %}<script src="{{ C.MERMAID_JS }}"></script>
+<script type="application/json" id="fe-kinds">{{ kinds_json|safe }}</script>
+<script src="https://cdn.jsdelivr.net/npm/dagre@0.8.5/dist/dagre.min.js"></script>
+<script src="{{ url_for('static', filename='flowedit.js') }}"></script>{% endif %}
 <script src="{{ url_for('static', filename='survey.js') }}"></script>
 {% endblock %}
 ''',
@@ -13448,6 +13830,8 @@ document.addEventListener("DOMContentLoaded", function () {
 (function () {
   var app = document.getElementById("fe-app");
   if (!app) return;
+  // 聞き取りの画面に載せたとき（HOSTED）: 図は画面（host）から受け取り、直した内容は host に知らせる（保存・履歴・凡例は持たない）
+  var HOSTED = app.dataset.host === "intake", host = null, revealUpto = Infinity;
 
   var cfg = {
     kind: app.dataset.kind,
@@ -13624,7 +14008,7 @@ document.addEventListener("DOMContentLoaded", function () {
   }
   function applyView() {
     els.canvas.style.transform = "translate(" + view.x + "px, " + view.y + "px) scale(" + view.zoom + ")";
-    els.zoomLabel.textContent = Math.round(view.zoom * 100) + "%";
+    if (els.zoomLabel) els.zoomLabel.textContent = Math.round(view.zoom * 100) + "%";
   }
   function setMode(text) { els.mode.textContent = text || ""; els.mode.style.display = text ? "block" : "none"; }
   // 少しのあいだだけ出す案内
@@ -13632,11 +14016,12 @@ document.addEventListener("DOMContentLoaded", function () {
     setMode(text);
     setTimeout(function () { if (els.mode.textContent === text) setMode(""); }, ms || 1800);
   }
-  function setStatus(text) { els.status.textContent = text || ""; }
+  function setStatus(text) { if (els.status) els.status.textContent = text || ""; }
   function newId(prefix) { return prefix + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 7); }
 
   function snapshot() { return JSON.stringify(G); }
   function pushHistory() {
+    if (HOSTED) { if (host) host.changed(); return; }
     history = history.slice(0, historyIndex + 1);
     history.push(snapshot());
     if (history.length > MAX_HISTORY) history.shift(); else historyIndex++;
@@ -13652,10 +14037,15 @@ document.addEventListener("DOMContentLoaded", function () {
     renderAll();
     updateDirty();
   }
-  function undo() { if (historyIndex <= 0) return; historyIndex--; restore(history[historyIndex]); updateButtons(); }
-  function redo() { if (historyIndex >= history.length - 1) return; historyIndex++; restore(history[historyIndex]); updateButtons(); }
-  function updateButtons() { els.undo.disabled = historyIndex <= 0; els.redo.disabled = historyIndex >= history.length - 1; }
+  function undo() {
+    if (HOSTED) { if (host && host.undo) host.undo(); return; }
+    if (historyIndex <= 0) return;
+    historyIndex--; restore(history[historyIndex]); updateButtons();
+  }
+  function redo() { if (HOSTED || historyIndex >= history.length - 1) return; historyIndex++; restore(history[historyIndex]); updateButtons(); }
+  function updateButtons() { if (!els.undo) return; els.undo.disabled = historyIndex <= 0; els.redo.disabled = historyIndex >= history.length - 1; }
   function updateDirty() {
+    if (HOSTED) return;
     dirty = savedSnapshot !== null && snapshot() !== savedSnapshot;
     document.title = (dirty ? "* " : "") + document.title.replace(/^\* /, "");
     if (dirty) setStatus("未保存の変更があります");
@@ -13672,7 +14062,8 @@ document.addEventListener("DOMContentLoaded", function () {
 
   function createNodeEl(n) {
     var type = typeOf(n), shape = shapeOf(n), ic = iconOf(n);
-    var div = uiEl("div", "fe-node fe-type-" + type + " fe-cls-" + lookOf(n) + " fe-shape-" + shape + (n.source === "manual" ? " fe-manual" : ""));
+    var div = uiEl("div", "fe-node fe-type-" + type + " fe-cls-" + lookOf(n) + " fe-shape-" + shape + (n.source === "manual" ? " fe-manual" : "")
+      + (n.step ? " fe-step" : "") + (n.isNew ? " fe-new" : "") + (hiddenNode(n) ? " fe-hide" : ""));
     div.dataset.id = n.id;
     if (SHAPE_PATHS[shape]) div.appendChild(shapeBg(shape));
     div.style.left = (n.x || 0) + "px";
@@ -13682,10 +14073,17 @@ document.addEventListener("DOMContentLoaded", function () {
 
     // 箱を選ぶと上に出るボタン（線は、ふちの ● から引く）
     var btns = uiEl("div", "fe-btns");
-    if (n.url) btns.appendChild(btn("↗", "案件詳細を開く", "fe-btn-open", function () { window.open(n.url, "_blank"); }));
-    btns.appendChild(btn("✎", "名前を直す（箱をダブルクリックでも）", "fe-btn-edit", function () { startEdit(n.id); }));
-    btns.appendChild(btn("⚙", "種類・だれ・媒体・色", "fe-btn-color", function (e) { openNodePopover(n.id, e); }));
-    btns.appendChild(btn("✕", n.source === "manual" ? "削除（Delete）" : "非表示にする（Delete）", "fe-btn-del", function () { deleteNodes([n.id]); }));
+    if (HOSTED) {
+      // 手順の箱は、押すと図の上に入力欄が出る（だれが・受け取るもの・渡す相手まで直せる）。ほかの箱は、その場で名前を直す
+      if (n.step) btns.appendChild(btn("✎", "この手順を直す（箱を押しても開きます）", "fe-btn-edit", function () { if (host) host.nodeClick(n.id); }));
+      else btns.appendChild(btn("✎", "名前を直す（箱をダブルクリックでも）", "fe-btn-edit", function () { startEdit(n.id); }));
+      btns.appendChild(btn("✕", "消す（Delete）", "fe-btn-del", function () { deleteNodes([n.id]); }));
+    } else {
+      if (n.url) btns.appendChild(btn("↗", "案件詳細を開く", "fe-btn-open", function () { window.open(n.url, "_blank"); }));
+      btns.appendChild(btn("✎", "名前を直す（箱をダブルクリックでも）", "fe-btn-edit", function () { startEdit(n.id); }));
+      btns.appendChild(btn("⚙", "種類・だれ・媒体・色", "fe-btn-color", function (e) { openNodePopover(n.id, e); }));
+      btns.appendChild(btn("✕", n.source === "manual" ? "削除（Delete）" : "非表示にする（Delete）", "fe-btn-del", function () { deleteNodes([n.id]); }));
+    }
     div.appendChild(btns);
     ["t", "r", "b", "l"].forEach(function (side) {
       var port = uiEl("span", "fe-port");
@@ -13710,12 +14108,13 @@ document.addEventListener("DOMContentLoaded", function () {
     label.appendChild(uiEl("div", "fe-text", n.text || ""));
     if (STATUS_MARKS[n.cls]) label.appendChild(uiEl("span", "fe-state", STATUS_MARKS[n.cls]));
     div.appendChild(label);
-    if (n.group_title) div.appendChild(uiEl("div", "fe-sub", n.group_title));
+    if (n.group_title && !frameOf(n)) div.appendChild(uiEl("div", "fe-sub", n.group_title));  // 置き場所の枠で囲む箱には、置き場所の名前を書かない
     if (n.text_edited) div.appendChild(uiEl("span", "fe-edited", "✎")).title = "名前を手で修正";
 
     div.addEventListener("dblclick", function (e) {
       if (editingId === n.id || e.target.closest(".fe-btns, .fe-port")) return;
       e.stopPropagation();
+      if (HOSTED && n.step) return;  // 手順の箱は、押して出る入力欄で直す
       startEdit(n.id);
     });
     div.addEventListener("pointerdown", function (e) {
@@ -13730,7 +14129,7 @@ document.addEventListener("DOMContentLoaded", function () {
       var start = toCanvas(e.clientX, e.clientY);
       var origin = {};
       selected.forEach(function (id) { var m = nodeById(id); if (m) origin[id] = { x: m.x, y: m.y }; });
-      gesture = { kind: "move", startX: start.x, startY: start.y, origin: origin, moved: false };
+      gesture = { kind: "move", startX: start.x, startY: start.y, origin: origin, moved: false, id: n.id };
       els.container.classList.add("fe-moving");
     });
     // ● をクリックしただけのとき（引っぱらなかったとき）は、相手の箱をクリックして線を引く
@@ -13802,9 +14201,44 @@ document.addEventListener("DOMContentLoaded", function () {
   }
   function tspan(parent, attrs, text) { parent.appendChild(svgEl("tspan", attrs)).textContent = text; }
 
+  // ---------- 置き場所の枠（聞き取りの流れ図）: 同じ置き場所にあるものを1つの枠で囲む。箱を動かすと、枠もついてくる ----------
+  var FRAME_PAD = 12, FRAME_TOP = 28, frameBoxes = [];  // frameBoxes: いま描いている枠の範囲（新しい箱を、枠の中に置かないために覚える）
+  function frameOf(n) { return n.group && G.frames ? G.frames[n.group] || null : null; }
+  // まだ出していない箱・線（育つ様子を、手順1つずつ出していく途中）
+  function hiddenNode(n) { return (n.at || 0) > revealUpto; }
+  function hiddenEdge(e) {
+    var a = nodeById(e.from), b = nodeById(e.to);
+    return (e.at || 0) > revealUpto || !a || !b || hiddenNode(a) || hiddenNode(b);
+  }
+  function drawFrames() {
+    var layer = document.getElementById("fe-frames"), frames = G.frames || {};
+    if (!layer) return;
+    layer.innerHTML = "";
+    frameBoxes = [];
+    Object.keys(frames).forEach(function (key) {
+      var box = null;
+      G.nodes.forEach(function (n) {
+        var b = n.group === key && !hiddenNode(n) ? bounds(n.id) : null;
+        if (!b) return;
+        box = { l: Math.min(box ? box.l : Infinity, n.x), t: Math.min(box ? box.t : Infinity, n.y), r: Math.max(box ? box.r : -Infinity, n.x + b.w), b: Math.max(box ? box.b : -Infinity, n.y + b.h) };
+      });
+      if (!box) return;
+      var x = box.l - FRAME_PAD, y = box.t - FRAME_TOP;
+      frameBoxes.push({ x: x, y: y, w: box.r - box.l + FRAME_PAD * 2, h: box.b - box.t + FRAME_TOP + FRAME_PAD });
+      layer.appendChild(svgEl("rect", { x: x, y: y, width: box.r - box.l + FRAME_PAD * 2, height: box.b - box.t + FRAME_TOP + FRAME_PAD, rx: 10, "class": "fe-frame" }));
+      var t = svgEl("text", { x: x + 10, y: y + 18, "class": "fe-frame-title" });
+      var mark = frames[key].icon ? iconGlyph(frames[key].icon) : "";
+      if (mark) tspan(t, { "class": "fe-frame-icon" }, mark);
+      tspan(t, mark ? { dx: 4 } : {}, frames[key].title || "");
+      layer.appendChild(t);
+    });
+  }
+
   function drawEdges() {
+    drawFrames();
     els.edges.innerHTML = "";
     G.edges.forEach(function (e) {
+      if (hiddenEdge(e)) return;
       var p = endpoints(tailOf(e), headOf(e));
       if (!p) return;
       var c = curve(p);
@@ -13922,12 +14356,21 @@ document.addEventListener("DOMContentLoaded", function () {
       if (editingId === id) editingId = null;
       if (!nodeById(id)) return;  // 編集中に ✕ で消した箱（あとから blur が来ても、名前を直したことにしない）
       var value = text.textContent.trim();
+      if (HOSTED && n.fresh) {
+        // 足したばかりの箱は、名前を入れたところで図に入れる（名前を入れずにやめたら、足さなかったことにする）
+        delete n.fresh;
+        if (cancel || !value || value === n.text) { dropNode(id); selected = []; renderAll(); return; }
+        n.text = value;
+        renderAll();
+        pushHistory();
+        return;
+      }
       if (!cancel && value && value !== n.text) {
         n.text = value;
         n.text_edited = true;
         renderAll();
         pushHistory();
-        if (typeOf(n) === "info" && !n.medium_edited) classify([n]);
+        if (!HOSTED && typeOf(n) === "info" && !n.medium_edited) classify([n]);
       } else {
         renderAll();
       }
@@ -13944,11 +14387,12 @@ document.addEventListener("DOMContentLoaded", function () {
     var n = { id: newId("m_"), text: type === "info" ? "新しい情報" : "新しい作業", type: type, cls: type === "info" ? "source" : "work",
       medium: type === "info" ? "unknown" : "", actor: "", who: "", who_state: type === "work" ? "unconfirmed" : "", group: null, group_title: null, url: null,
       source: "manual", x: x, y: y, color: null, text_edited: false };
+    if (HOSTED) n.fresh = true;
     G.nodes.push(n);
     els.nodes.appendChild(createNodeEl(n));
     selectOnly(n.id);
     drawEdges();
-    if (!noHistory) pushHistory();
+    if (!noHistory && !HOSTED) pushHistory();
     setTimeout(function () { startEdit(n.id); }, 50);
     return n;
   }
@@ -13969,7 +14413,7 @@ document.addEventListener("DOMContentLoaded", function () {
     var n = addNode(Math.round(pt.x - 50), Math.round(pt.y - 18), type, true);
     if (p) pushManualEdge(fromId, n.id, typeOf(p) === "work" && type === "work" ? "work" : "info");
     drawEdges();
-    pushHistory();
+    if (!HOSTED) pushHistory();
   }
   // 「何を置きますか」（作業か情報か）を、その場所に出す
   function openNewPopover(ev, pt, fromId) {
@@ -14330,25 +14774,31 @@ document.addEventListener("DOMContentLoaded", function () {
     });
   });
 
-  function autoLayout() {
-    if (!window.dagre) { alert("自動レイアウト用のライブラリ（dagre）を読み込めませんでした。"); return false; }
-    var g = new dagre.graphlib.Graph();
-    g.setGraph({ rankdir: "LR", nodesep: 28, ranksep: 90, marginx: 20, marginy: 20 });
-    g.setDefaultEdgeLabel(function () { return {}; });
+  // dir: 並べる向き（LR: 横 / TB: 縦）。置き場所の枠があれば、同じ枠の箱をまとめて並べる
+  function autoLayout(dir) {
+    if (!window.dagre) { if (!HOSTED) alert("自動レイアウト用のライブラリ（dagre）を読み込めませんでした。"); return false; }
     var sizes = {};
-    G.nodes.forEach(function (n) {
-      sizes[n.id] = bounds(n.id) || { w: 120, h: 40 };
-      g.setNode(n.id, { width: sizes[n.id].w, height: sizes[n.id].h });
-    });
-    G.edges.forEach(function (e) {
-      var a = tailOf(e), b = headOf(e);
-      if (nodeById(a) && nodeById(b)) g.setEdge(a, b);
-    });
-    dagre.layout(g);
-    G.nodes.forEach(function (n) {
-      var p = g.node(n.id);
-      if (p) { n.x = Math.round(p.x - sizes[n.id].w / 2); n.y = Math.round(p.y - sizes[n.id].h / 2); }
-    });
+    function run(grouped) {
+      var g = new dagre.graphlib.Graph(grouped ? { compound: true } : {});
+      g.setGraph({ rankdir: dir || "LR", nodesep: HOSTED ? 30 : 28, ranksep: HOSTED ? (dir === "TB" ? 48 : 66) : 90, marginx: 20, marginy: 20 });
+      g.setDefaultEdgeLabel(function () { return {}; });
+      G.nodes.forEach(function (n) {
+        sizes[n.id] = bounds(n.id) || { w: 120, h: 40 };
+        g.setNode(n.id, { width: sizes[n.id].w, height: sizes[n.id].h });
+        if (grouped && frameOf(n)) { if (!g.hasNode("__f_" + n.group)) g.setNode("__f_" + n.group, {}); g.setParent(n.id, "__f_" + n.group); }
+      });
+      G.edges.forEach(function (e) {
+        var a = tailOf(e), b = headOf(e);
+        if (nodeById(a) && nodeById(b)) g.setEdge(a, b);
+      });
+      dagre.layout(g);
+      G.nodes.forEach(function (n) {
+        var p = g.node(n.id);
+        if (p) { n.x = Math.round(p.x - sizes[n.id].w / 2); n.y = Math.round(p.y - sizes[n.id].h / 2); }
+      });
+    }
+    var grouped = G.nodes.some(function (n) { return !!frameOf(n); });
+    try { run(grouped); } catch (err) { if (!grouped) return false; run(false); }  // 枠ごとにまとめて並べられなかったら、枠を気にせず並べる
     updateNodePositions();
     drawEdges();
     return true;
@@ -14421,6 +14871,7 @@ document.addEventListener("DOMContentLoaded", function () {
   });
   // 何もない所をダブルクリックすると、そこに箱を足す
   els.container.addEventListener("dblclick", function (e) {
+    if (HOSTED && !G.nodes.length) return;
     if (!isEmpty(e.target) || linkSource) return;
     openNewPopover(e, toCanvas(e.clientX, e.clientY), null);
   });
@@ -14470,7 +14921,12 @@ document.addEventListener("DOMContentLoaded", function () {
   document.addEventListener("pointerup", function (e) {
     var g = gesture;
     if (!g) return;
-    if (g.kind === "move") { endGesture(); if (g.moved) pushHistory(); return; }
+    if (g.kind === "move") {
+      endGesture();
+      if (g.moved) { if (HOSTED) { if (host) host.dragged(); } else pushHistory(); }  // 聞き取りの図: 動かしただけなら、位置を覚えるだけ
+      else if (HOSTED && host && !e.shiftKey) host.nodeClick(g.id);  // 動かさずに離した = 箱を押した
+      return;
+    }
     if (g.kind === "pan" || g.kind === "select") { endGesture(); return; }
     var target = nodeAt(e.clientX, e.clientY), under = document.elementFromPoint(e.clientX, e.clientY);
     if (g.kind === "reattach") {
@@ -14500,10 +14956,11 @@ document.addEventListener("DOMContentLoaded", function () {
     var g = gesture;
     endGesture();
     if (g.kind === "link") cancelLink();
-    if (g.kind === "move" && g.moved) pushHistory();
+    if (g.kind === "move" && g.moved) { if (HOSTED) { if (host) host.dragged(); } else pushHistory(); }
   });
 
   els.container.addEventListener("wheel", function (e) {
+    if (HOSTED && !e.ctrlKey) return;  // 聞き取りの画面では、ホイールはページのスクロール（Ctrl を押しながらで拡大・縮小）
     e.preventDefault();
     zoomAt(e.deltaY < 0 ? 1.1 : 1 / 1.1, e.clientX, e.clientY);
   }, { passive: false });
@@ -14511,7 +14968,8 @@ document.addEventListener("DOMContentLoaded", function () {
   document.addEventListener("keydown", function (e) {
     var typing = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable || !!(e.target.closest && e.target.closest(".fe-popover"));
     var ctrl = e.ctrlKey || e.metaKey ? e.key.toLowerCase() : "";
-    if (ctrl === "s") { e.preventDefault(); save(); return; }
+    if (HOSTED && (app.classList.contains("fe-busy") || !G.nodes.length)) return;
+    if (ctrl === "s") { if (HOSTED) return; e.preventDefault(); save(); return; }
     if (typing) return;
     if (ctrl === "z" && !e.shiftKey) { e.preventDefault(); undo(); }
     else if (ctrl === "y" || (ctrl === "z" && e.shiftKey)) { e.preventDefault(); redo(); }
@@ -14534,7 +14992,7 @@ document.addEventListener("DOMContentLoaded", function () {
 
   var maxBtn = document.getElementById("fe-max");
   function setMax(on) {
-    if (app.classList.contains("is-max") === on) return;
+    if (!maxBtn || app.classList.contains("is-max") === on) return;
     app.classList.toggle("is-max", on);
     document.body.classList.toggle("flow-max-open", on);
     maxBtn.innerHTML = on ? '<i class="bi bi-fullscreen-exit"></i> 戻す' : '<i class="bi bi-arrows-fullscreen"></i> 最大表示';
@@ -14547,7 +15005,7 @@ document.addEventListener("DOMContentLoaded", function () {
     }
     setTimeout(fitView, 80);
   }
-  maxBtn.addEventListener("click", function () { setMax(!app.classList.contains("is-max")); });
+  if (maxBtn) maxBtn.addEventListener("click", function () { setMax(!app.classList.contains("is-max")); });
   document.addEventListener("fullscreenchange", function () {
     if (document.fullscreenElement === app) setTimeout(fitView, 80);
     else if (app.dataset.fs === "1") setMax(false);
@@ -14655,7 +15113,7 @@ document.addEventListener("DOMContentLoaded", function () {
   var wbPop = document.getElementById("fe-wb-popover");
   var wbList = document.getElementById("fe-wb-list");
   var wbApply = document.getElementById("fe-wb-apply");
-  var wbApi = cfg.api.replace(/\/graph$/, "/writeback");
+  var wbApi = (cfg.api || "").replace(/\/graph$/, "/writeback");
 
   async function openWriteback() {
     if (dirty) {
@@ -14706,31 +15164,193 @@ document.addEventListener("DOMContentLoaded", function () {
       setMode("反映に失敗しました: " + err.message);
     }
   }
-  document.getElementById("fe-writeback").addEventListener("click", openWriteback);
+  // 上のボタン（その画面にないボタンは、何もしない）
+  function onClick(id, fn) { var b = document.getElementById(id); if (b) b.addEventListener("click", fn); }
+  onClick("fe-writeback", openWriteback);
   wbApply.addEventListener("click", applyWriteback);
   document.getElementById("fe-wb-close").addEventListener("click", function () { wbPop.classList.remove("fe-show"); });
   wbPop.addEventListener("pointerdown", function (e) { e.stopPropagation(); });
 
-  document.getElementById("fe-save").addEventListener("click", save);
-  els.undo.addEventListener("click", undo);
-  els.redo.addEventListener("click", redo);
+  onClick("fe-save", save);
+  onClick("fe-undo", undo);
+  onClick("fe-redo", redo);
   ["work", "info"].forEach(function (t) {
-    document.getElementById("fe-add-" + t).addEventListener("click", function () {
+    onClick("fe-add-" + t, function () {
+      if (HOSTED && !G.nodes.length) return;
       var r = els.container.getBoundingClientRect();
-      var c = toCanvas(r.left + r.width / 2, r.top + r.height / 2);
+      if (HOSTED) {  // 聞き取りの図: 見えている範囲のまん中から近い順に、ほかの箱に重ならない所を探す
+        var mid = toCanvas(r.left + r.width / 2, (Math.max(r.top, 0) + Math.min(r.bottom, window.innerHeight)) / 2);
+        var probe = { x: 0, y: 0 }, size = { w: 150, h: 46 }, spot = null;
+        for (var ring = 0; ring < 14 && !spot; ring++) {
+          for (var dx = -ring; dx <= ring && !spot; dx++) for (var dy = -ring; dy <= ring && !spot; dy++) {
+            if (Math.max(Math.abs(dx), Math.abs(dy)) !== ring) continue;
+            probe.x = Math.round(mid.x - 75 + dx * 48); probe.y = Math.round(mid.y - 23 + dy * 40);
+            var inFrame = frameBoxes.some(function (f) { return probe.x < f.x + f.w + 12 && probe.x + size.w + 12 > f.x && probe.y < f.y + f.h + 12 && probe.y + size.h + 12 > f.y; });
+            if (!inFrame && !overlaps(probe, size, G.nodes)) spot = { x: probe.x, y: probe.y };
+          }
+        }
+        spot = spot || { x: Math.round(mid.x - 75), y: Math.round(mid.y - 23) };
+        addNode(spot.x, spot.y, t);
+        return;
+      }
+      var c = toCanvas(r.left + r.width / 2, r.top + Math.min(r.height, window.innerHeight - r.top) / 2);
       addNode(Math.round(c.x - 60), Math.round(c.y - 20), t);
     });
   });
-  document.getElementById("fe-layout").addEventListener("click", function () { if (autoLayout()) { fitView(); pushHistory(); } });  // 並べられなかったときは、画面も履歴も変えない
-  document.getElementById("fe-fit").addEventListener("click", fitView);
-  document.getElementById("fe-zoom-in").addEventListener("click", function () { zoomAt(1.25); });
-  document.getElementById("fe-zoom-out").addEventListener("click", function () { zoomAt(1 / 1.25); });
-  els.zoomLabel.addEventListener("click", function () { view.zoom = 1; applyView(); });
-  document.getElementById("fe-reload").addEventListener("click", regenerate);
-  document.getElementById("fe-restore").addEventListener("click", restoreHidden);
-  document.getElementById("fe-reset").addEventListener("click", resetAuto);
+  onClick("fe-layout", function () {
+    if (HOSTED) { if (G.nodes.length) { hostLayout(); if (host) host.arranged(); } return; }
+    if (autoLayout()) { fitView(); pushHistory(); }  // 並べられなかったときは、画面も履歴も変えない
+  });
+  onClick("fe-fit", function () { if (HOSTED) hostFit(); else fitView(); });
+  onClick("fe-zoom-in", function () { zoomAt(1.25); });
+  onClick("fe-zoom-out", function () { zoomAt(1 / 1.25); });
+  if (els.zoomLabel) els.zoomLabel.addEventListener("click", function () { view.zoom = 1; applyView(); });
+  onClick("fe-reload", regenerate);
+  onClick("fe-restore", restoreHidden);
+  onClick("fe-reset", resetAuto);
+
+  // ---------- 聞き取りの画面に載せたとき: 欄の幅に収めて大きく出し、図は画面（host）から受け取る ----------
+  var HOST_MAX_ZOOM = 1.35, HOST_MIN_H = 300, hostDir = "";
+  // 箱と置き場所の枠をすべて入れた範囲
+  function extent() {
+    var l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
+    G.nodes.forEach(function (n) {
+      var s = bounds(n.id), f = frameOf(n);
+      if (!s) return;
+      l = Math.min(l, n.x - (f ? FRAME_PAD : 0)); t = Math.min(t, n.y - (f ? FRAME_TOP : 0));
+      r = Math.max(r, n.x + s.w + (f ? FRAME_PAD : 0)); b = Math.max(b, n.y + s.h + (f ? FRAME_PAD : 0));
+    });
+    return l === Infinity ? null : { x: l, y: t, w: Math.max(1, r - l), h: Math.max(1, b - t) };
+  }
+  function hostRoom() { return { w: Math.max(120, els.container.clientWidth - 56), h: Math.max(280, window.innerHeight - 190) }; }
+  // 幅には必ず収める。高さは画面に収まる大きさまで広げるが、文字が元の大きさより小さくなるなら、元の大きさで出して縦はページのスクロールに任せる
+  function hostScale(ext, room) { return Math.min(room.w / ext.w, HOST_MAX_ZOOM, Math.max(room.h / ext.h, 1)); }
+  // 図の全体を欄に収める（欄の高さは、図に合わせる。欄の中にスクロールバーは出さない）
+  function hostFit() {
+    var ext = extent();
+    if (!ext) return;
+    var z = hostScale(ext, hostRoom());
+    els.container.style.height = Math.round(Math.max(HOST_MIN_H, ext.h * z + 64)) + "px";
+    view.zoom = z;
+    view.x = (els.container.clientWidth - ext.w * z) / 2 - ext.x * z;
+    view.y = (els.container.clientHeight - ext.h * z) / 2 - ext.y * z;
+    applyView();
+    if (host) host.moved();
+  }
+  // 横並びと縦並びの両方で並べてみて、大きく出せるほうにする（いまの向きと大差なければ、向きを変えない）
+  function hostLayout() {
+    var room = hostRoom(), tried = {};
+    ["LR", "TB"].forEach(function (dir) {
+      if (!autoLayout(dir)) return;
+      var ext = extent();
+      if (ext) tried[dir] = { scale: hostScale(ext, room), at: G.nodes.map(function (n) { return [n.x, n.y]; }) };
+    });
+    var lr = tried.LR, tb = tried.TB;
+    if (!lr && !tb) {  // 並べる部品（dagre）を読み込めなかった: 手順を横に並べ、ほかの箱をその下に並べる
+      var sx = 0, ox = 0;
+      G.nodes.forEach(function (n) {
+        var s = bounds(n.id) || { w: 120, h: 40 };
+        if (n.step) { n.x = sx; n.y = 0; sx += s.w + 60; } else { n.x = ox; n.y = 150; ox += s.w + 30; }
+      });
+      updateNodePositions();
+      drawEdges();
+      hostFit();
+      return;
+    }
+    var dir = !tb ? "LR" : !lr ? "TB" : (hostDir && Math.max(lr.scale, tb.scale) < Math.min(lr.scale, tb.scale) * 1.15) ? hostDir : (tb.scale > lr.scale * 1.08 ? "TB" : "LR");
+    hostDir = dir;
+    G.nodes.forEach(function (n, i) { n.x = tried[dir].at[i][0]; n.y = tried[dir].at[i][1]; });
+    updateNodePositions();
+    drawEdges();
+    hostFit();
+  }
+  // 位置を覚えるときの、箱の見分け方（種類と名前。手順の番号は、順番を入れ替えると変わるので見ない）
+  function keyOf(n) { return typeOf(n) + "|" + normText(String(n.text || "").replace(/^(?:[①-⑳]|\(\d+\))\s*/, "")) + "|" + (typeOf(n) === "work" && !n.step && n.source !== "manual" ? normText(n.who) : ""); }
+  function overlaps(n, s, others) {
+    return others.some(function (m) {
+      var b = m !== n ? bounds(m.id) : null;
+      return !!b && n.x < m.x + b.w + 16 && n.x + s.w + 16 > m.x && n.y < m.y + b.h + 14 && n.y + s.h + 14 > m.y;
+    });
+  }
+  // 新しく増えた箱を、つながっている箱のとなりに置く（手で動かした箱は、そのままにしておく）
+  function placeFresh(ids) {
+    var placed = G.nodes.filter(function (n) { return ids.indexOf(n.id) < 0; });
+    ids.forEach(function (id) {
+      var n = nodeById(id), s = bounds(id) || { w: 120, h: 40 }, near = null, after = true;
+      if (!n) return;
+      G.edges.forEach(function (e) {
+        if (near) return;
+        var other = e.from === id ? nodeById(e.to) : e.to === id ? nodeById(e.from) : null;
+        if (other && placed.indexOf(other) >= 0) { near = other; after = e.to === id; }
+      });
+      var ext = extent(), b = near ? bounds(near.id) : null, down = hostDir === "TB";
+      if (near && b) {
+        n.x = down ? near.x : (after ? near.x + b.w + 76 : near.x - s.w - 76);
+        n.y = down ? (after ? near.y + b.h + 64 : near.y - s.h - 64) : near.y;
+      } else {
+        n.x = ext ? ext.x + ext.w + 60 : 0;
+        n.y = ext ? ext.y : 0;
+      }
+      for (var k = 0; k < 40 && overlaps(n, s, placed); k++) { if (down) n.x += s.w + 30; else n.y += s.h + 28; }
+      placed.push(n);
+    });
+    updateNodePositions(ids);
+    drawEdges();
+  }
+  function hostSet(graph, opts) {
+    opts = opts || {};
+    var had = G.nodes.length > 0, old = {}, spare = { work: [], info: [] }, used = opts.used || [], taken = [];
+    G.nodes.forEach(function (n) { if (!n.fresh) (old[keyOf(n)] = old[keyOf(n)] || []).push(n); });
+    endGesture(); cancelLink(); closePopovers();
+    selected = []; selectedEdge = null; editingId = null;
+    var nodes = (graph ? graph.nodes || [] : []).map(function (n) { return Object.assign({}, n); }), fresh = [];
+    nodes.forEach(function (n) {
+      var prev = (old[keyOf(n)] || []).shift();
+      if (prev) { n.x = prev.x; n.y = prev.y; taken.push(prev); if (!opts.replay) n.at = 0; }  // 前からある箱は、すぐ出す（最初から見るときは、出てくる順番のまま）
+    });
+    // 手で足した箱のうち、手順に入ったもの（used）の位置は、同じ種類の新しい箱が引き継ぐ。まだ手順に入っていない箱は、そのまま残す
+    G.nodes.forEach(function (n) {
+      if (n.source !== "manual" || n.fresh || taken.indexOf(n) >= 0) return;
+      if (used.indexOf(n.id) >= 0) spare[typeOf(n)].push(n);
+      else if (opts.keep !== false) nodes.push(n);
+    });
+    nodes.forEach(function (n) {
+      if (n.x !== null && n.x !== undefined) return;
+      var prev = spare[typeOf(n)].shift();
+      if (prev) { n.x = prev.x; n.y = prev.y; n.at = 0; return; }
+      n.x = 0; n.y = 0; n.isNew = had;
+      fresh.push(n.id);
+    });
+    G = { nodes: nodes, edges: (graph ? graph.edges || [] : []).map(function (e) { return Object.assign({}, e); }), frames: (graph && graph.frames) || {}, suppressed_nodes: [], suppressed_edges: [] };
+    revealUpto = opts.upto === undefined ? Infinity : opts.upto;
+    renderAll();
+    if (!nodes.length) return fresh;
+    if (!opts.pinned || !had || fresh.length === nodes.length) hostLayout();
+    else if (fresh.length) { placeFresh(fresh); hostFit(); }
+    return fresh;
+  }
 
   applyView();
+  if (HOSTED) {
+    window.FlowEdit = {
+      host: function (h) { host = h; },
+      set: hostSet,
+      graph: function () { return G; },
+      // 手順を upto 個まで出す（育つ様子を1つずつ出す）。省くと全部出す
+      reveal: function (upto) {
+        revealUpto = upto === undefined ? Infinity : upto;
+        G.nodes.forEach(function (n) { var el = nodeEl(n.id); if (el) el.classList.toggle("fe-hide", hiddenNode(n)); });
+        drawEdges();
+      },
+      fit: hostFit,
+      layout: hostLayout,
+      nodeEl: nodeEl,
+      busy: function (on) { app.classList.toggle("fe-busy", !!on); },
+      flash: flash,
+      close: function () { endGesture(); cancelLink(); closePopovers(); selectOnly(null); }
+    };
+    return;
+  }
   load();
 })();
 ''',
@@ -16268,15 +16888,20 @@ body.rq-resizing { cursor: col-resize; user-select: none; }
 .rq-stepcount.is-bump { animation: rq-bump 0.5s ease-out; }
 .rq-flowwrap { position: relative; }
 .rq-flowbox { background: var(--ui-surface); border-radius: var(--ui-radius-sm); padding: 0.5rem; overflow: hidden; min-height: 9rem; display: flex; align-items: center; justify-content: center; }
-.rq-flowbox svg { max-width: 100%; height: auto; flex: none; }
 /* 線・箱を手で消す: 線は当たりを太くして押しやすくし、押した線・箱は色を変える */
-.rq-flowbox .rq-edge-hit { fill: none; stroke: transparent; stroke-width: 16px; cursor: pointer; pointer-events: stroke; }
-.rq-flowbox path.rq-edge-hover, .rq-flowbox path.rq-cut-on { stroke: #d98a3a !important; stroke-width: 3px !important; }
-.rq-flowbox g.rq-node-cut { cursor: pointer; }
-.rq-flowbox g.rq-cut-on > :first-child, .rq-flowbox g.rq-cut-on .label-container { stroke: #d98a3a !important; stroke-width: 2.5px !important; }
-.rq-cutmenu { position: absolute; z-index: 5; padding: 0.2rem; border-radius: 999px; background: var(--ui-surface); box-shadow: 0 4px 16px rgba(60, 44, 28, 0.18); animation: rq-slide 0.15s ease-out; }
-.rq-cut-go { border-radius: 999px; white-space: nowrap; color: var(--ui-red-text); background: var(--ui-red-soft); border: 0; font-weight: 600; }
-.rq-cut-go:hover, .rq-cut-go:focus-visible { color: var(--ui-red-text); background: #ffd5d8; }
+/* 聞き取りの流れ図: 業務マップの編集と同じ部品（箱をつまんで動かす・線を引く）を、流れ図の欄に載せる。欄の高さは図に合わせ、中にスクロールバーは出さない */
+.rq-fe .fe-container { flex: none; height: 300px; border: 0; border-radius: var(--ui-radius-sm); background: var(--ui-surface); }
+.rq-fe .fe-node { max-width: 180px; }
+.rq-fe .fe-node.fe-step { max-width: 210px; cursor: pointer; }
+.rq-fe .fe-node.fe-hide { visibility: hidden; pointer-events: none; }
+.rq-fe .fe-node.fe-new { animation: rq-pop 0.6s ease-out; }
+.rq-fe .fe-node.rq-node-on { outline: 3px solid var(--ui-accent); outline-offset: 2px; z-index: 6; }
+.rq-fe.fe-busy .fe-container { pointer-events: none; }
+.rq-fe .fe-popover { z-index: 110; }
+.rq-fe #fe-handoff-row, .rq-fe #fe-edge-label, .rq-fe #fe-edge-type { display: none !important; }
+.fe-frame { fill: var(--ui-place); stroke: #cfc6ba; stroke-width: 1.2px; stroke-dasharray: 5 4; }
+.fe-frame-title { font-size: 11.5px; font-weight: 700; fill: #6f6a64; }
+.fe-frame-title .fe-frame-icon { font-family: "bootstrap-icons"; font-weight: 400; }
 .rq-flow-empty { color: var(--ui-text-3); font-size: 0.9rem; }
 .rq-steps { margin: 0.6rem 0 0; padding-left: 1.3rem; font-size: 0.88rem; }
 .rq-steps li { margin: 0.15rem 0; }
@@ -16290,13 +16915,12 @@ body.rq-resizing { cursor: col-resize; user-select: none; }
 .rq-step.is-dragging { background: var(--ui-accent-soft); box-shadow: 0 4px 14px rgba(60, 44, 28, 0.16); }
 body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; user-select: none; }
 .rq-step.is-editing > .rq-step-text { background: var(--ui-accent-soft); }
-.rq-pop { position: absolute; z-index: 6; width: min(24rem, calc(100% - 0.5rem)); background: var(--ui-surface); border-radius: var(--ui-radius-sm);
+.rq-pop { position: absolute; z-index: 120; width: min(24rem, calc(100% - 0.5rem)); background: var(--ui-surface); border-radius: var(--ui-radius-sm);
   box-shadow: 0 10px 32px rgba(60, 44, 28, 0.24), 0 0 0 2px var(--ui-accent-soft); padding: 0.6rem 0.75rem 0.75rem; animation: rq-slide 0.15s ease-out; }
 .rq-pop-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.35rem; font-weight: 700; font-size: 0.9rem; }
 .rq-pop-head .btn-close { font-size: 0.6rem; }
 .rq-pop-move { margin-left: auto; display: inline-flex; gap: 0.15rem; }
 .rq-pop-move .btn { padding: 0 0.35rem; font-size: 0.76rem; text-decoration: none; }
-.rq-flowbox g.rq-node-on > :first-child, .rq-flowbox g.rq-node-on .label-container { stroke: var(--ui-accent) !important; stroke-width: 3px !important; }
 .rq-step-form { display: grid; gap: 0.45rem; }
 .rq-sf { display: block; margin: 0; flex: 1 1 9rem; min-width: 0; }
 .rq-sf-label { display: block; font-size: 0.74rem; font-weight: 600; color: var(--ui-text-2); margin-bottom: 0.1rem; }
@@ -16309,10 +16933,8 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
 .rq-sf-actions .rq-sf-remove { margin-left: auto; }
 .rq-step-add { padding: 0.1rem 0.7rem; font-size: 0.8rem; font-weight: 600; border-radius: 999px; background: var(--ui-accent-soft); color: var(--ui-accent-text); border: 1px solid transparent; }
 .rq-step-add:hover, .rq-step-add:focus-visible { background: var(--ui-surface); color: var(--ui-accent-text); border-color: var(--ui-accent); }
-.rq-flowbox g.rq-node-edit { cursor: pointer; }
 .rq-flowpane.is-hint .rq-steps { animation: rq-bump 0.5s ease-out 2; }
 .rq-steps li.is-new { animation: rq-slide 0.5s ease-out; }
-.rq-node-new { animation: rq-pop 0.6s ease-out; transform-box: fill-box; transform-origin: center; }
 .rq-chatpane { display: flex; flex-direction: column; gap: 0.5rem; min-height: 16rem; position: sticky; top: 72px; }  /* 流れ図が縦に長いときも、会話は画面に残す */
 .rq-chathead { display: flex; justify-content: space-between; align-items: center; font-size: 0.85rem; color: var(--ui-text-2); }
 .rq-messages { display: flex; flex-direction: column; gap: 0.45rem; max-height: 22rem; overflow-y: auto; padding: 0.25rem 0.1rem; }
@@ -16320,6 +16942,11 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
 .rq-msg.is-ai { background: var(--ui-fill); color: var(--ui-text); align-self: flex-start; border-bottom-left-radius: 4px; }
 .rq-msg.is-user { background: var(--ui-accent); color: #fff; align-self: flex-end; border-bottom-right-radius: 4px; }
 .rq-msg.is-new { animation: rq-slide 0.35s ease-out; }
+.rq-msg.is-back { cursor: pointer; }
+.rq-msg.is-back:hover, .rq-msg.is-back:focus-visible { box-shadow: 0 0 0 2px var(--ui-accent-soft); outline: none; }
+.rq-back { display: block; margin-top: 0.4rem; padding: 0.1rem 0.7rem; font-size: 0.78rem; font-weight: 600; border-radius: 999px; border: 1px solid var(--ui-accent); background: var(--ui-surface); color: var(--ui-accent-text); animation: rq-slide 0.15s ease-out; }
+.rq-back:hover, .rq-back:focus-visible { background: var(--ui-accent-soft); }
+.rq-msg.is-user .rq-back { margin-left: auto; }
 .rq-typing { display: flex; gap: 4px; align-items: center; padding: 0.7rem 0.9rem; }
 .rq-typing span { width: 7px; height: 7px; border-radius: 50%; background: var(--ui-text-3); animation: rq-dot 1.2s infinite; }
 .rq-typing span:nth-child(2) { animation-delay: 0.2s; }
@@ -16389,14 +17016,14 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     return t;
   }
   function optionLabel(v) { return (O.frequency_hints && O.frequency_hints[v]) || v; }
-  async function api(method, url, body) {
+  async function api(method, url, body, signal) {
     var j = {}, ok = false;
     try {
       var form = body instanceof FormData;  // 手順書（ファイルつき）は JSON にせず、そのまま送る
-      var r = await fetch(url, { method: method, headers: form ? { Accept: "application/json" } : { "Content-Type": "application/json", Accept: "application/json" }, body: form || body === undefined ? body : JSON.stringify(body) });
+      var r = await fetch(url, { method: method, headers: form ? { Accept: "application/json" } : { "Content-Type": "application/json", Accept: "application/json" }, body: form || body === undefined ? body : JSON.stringify(body), signal: signal || undefined });
       ok = r.ok;
       j = await r.json();
-    } catch (e) { j = {}; }
+    } catch (e) { ok = false; j = e && e.name === "AbortError" ? { _stopped: true } : {}; }  // _stopped: 待つのをやめた（signal で止めた）
     j._ok = ok;
     return j;
   }
@@ -16892,154 +17519,72 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     if (upto > conv.shownSteps) { sc.classList.remove("is-bump"); void sc.offsetWidth; sc.classList.add("is-bump"); }
   }
   var iconFont = document.fonts && document.fonts.load ? document.fonts.load('16px "bootstrap-icons"').catch(function () {}) : Promise.resolve();
-  var FLOW_EMPTY = '<div class="rq-flow-empty">ここに流れができていきます</div>';
-  // ---------- 流れ図を大きく出す ----------
-  // 同じ図を横並び（LR）と縦並び（TB）で描いてみて、流れ図の欄（幅）と画面の高さに収めたときに大きく出せるほうを選ぶ。
-  // 欄の中にスクロールバーは出さない（幅に収め、縦はページのスクロールに任せる）
-  var FLOW_MAX_SCALE = 1.35, flowFit = null, flowCache = { def: "", views: {} };
-  function flowRoom() {
-    var cs = getComputedStyle(flowBox);
-    return { w: Math.max(120, flowBox.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight)), h: Math.max(280, window.innerHeight - 190) };
+  // ---------- 流れ図: 業務マップの編集と同じ部品（flowedit.js）で描く ----------
+  // 箱をつまんで動かす・● から線を引く・線を押して向きを反転／渡し方を直す／消す・箱を足す／消す／名前を直す、を図の上でできる。
+  // 直した内容は、サーバーが手順に書き戻して（AI は呼ばない）、会話の記録にも残す（このあとの AI にも伝わる）。
+  // 欄の中にスクロールバーは出さない（幅に収め、欄の高さは図に合わせる。縦はページのスクロールに任せる）
+  var FE = window.FlowEdit || null, feApp = $("fe-app");
+  // 図を出す（graph がなく、手で足した箱もなければ「ここに流れができていきます」）。箱を手で動かしたあと（pinned）は、いまの位置のままにする
+  function drawFlow(graph, opts) {
+    if (!FE) return;
+    feApp.classList.remove("d-none");  // 箱の大きさを測るので、先に出しておく
+    flowBox.classList.add("d-none");
+    FE.set(graph || null, Object.assign({ pinned: !!(conv && conv.pinned) }, opts || {}));
+    var any = FE.graph().nodes.length > 0;
+    feApp.classList.toggle("d-none", !any);
+    flowBox.classList.toggle("d-none", any);
+    document.querySelectorAll(".rq-fe-tool").forEach(function (b) { b.classList.toggle("d-none", !any); });
+    placePop();
   }
-  // 幅には必ず収める。高さは画面に収まる大きさまで広げるが、文字が元の大きさより小さくなるなら、元の大きさで出して縦はページのスクロールに任せる
-  function fitScale(v, room) { return Math.min(room.w / v.w, FLOW_MAX_SCALE, Math.max(room.h / v.h, 1)); }
-  // 縦並びのほうがはっきり大きいときだけ縦にする。いまの向き（keep）と大差なければ、向きを変えない
-  function pickDir(views, room, keep) {
-    if (!views.LR || !views.TB) return views.LR ? "LR" : "TB";
-    var lr = fitScale(views.LR, room), tb = fitScale(views.TB, room);
-    if (keep && Math.max(lr, tb) < Math.min(lr, tb) * 1.15) return keep;
-    return tb > lr * 1.08 ? "TB" : "LR";
-  }
-  async function drawView(def, dir) {
-    if (flowCache.def !== def) flowCache = { def: def, views: {} };
-    var cache = flowCache;
-    if (!cache.views[dir]) {
-      var out = await mermaid.render("rq-flow-svg-" + (++renderSeq), dir === "TB" ? def.replace(/^flowchart LR/, "flowchart TB") : def);
-      var m = /viewBox="[-\d.]+ [-\d.]+ ([\d.]+) ([\d.]+)"/.exec(out.svg);
-      cache.views[dir] = { svg: out.svg, w: m ? Number(m[1]) : 600, h: m ? Number(m[2]) : 200 };
-    }
-    return cache.views[dir];
-  }
-  // 図の向きを決める（両方の向きで描いて比べる）
-  async function bestDir(def) {
-    await iconFont;
-    var views = { LR: await drawView(def, "LR"), TB: await drawView(def, "TB") };
-    return pickDir(views, flowRoom(), conv && conv.flowDir);
-  }
-  function sizeFlow() {
-    var svg = flowBox.querySelector("svg"), f = flowFit;
-    if (!svg || !f) return;
-    var v = f.views[f.dir];
-    svg.removeAttribute("height");
-    svg.style.maxWidth = "100%";
-    svg.style.height = "auto";
-    svg.style.width = Math.round(v.w * fitScale(v, flowRoom())) + "px";
-    placePop();  // 図の大きさが変わったら、開いている入力欄も箱のとなりに置き直す
-  }
-  // 図を欄に出して、箱と線に手直しの操作を付ける
-  function mountFlow() {
-    var c = conv, f = flowFit;
-    hideCut();
-    flowBox.innerHTML = f.views[f.dir].svg;
-    liftFrameTitles(flowBox);
-    sizeFlow();
-    var ids = [], nodes = {};
-    flowBox.querySelectorAll("g.node").forEach(function (g) {
-      var id = (g.id || "").replace(/^flowchart-/, "").replace(/-\d+$/, "");
-      ids.push(id);
-      nodes[id] = g;
-      if (c.lastNodes.indexOf(id) < 0) g.classList.add("rq-node-new");
-      var m = /^st(\d+)$/.exec(id);  // 手順の箱は、クリックで手直しを開く
-      if (m) {
-        g.classList.add("rq-node-edit");
-        g.addEventListener("click", function () { openStepEditor(Number(m[1]) - 1); });
-      }
-    });
-    c.lastNodes = ids;
-    if (f.def !== c.finalDef) return;  // 育つ途中の図では消せない
-    // 線を押すと「この線を消す」。情報の箱・相手の箱を押すと、つながる線ごと消す
-    var byEdge = {}, byNode = {};
-    (c.cuts || []).forEach(function (e) {
-      byEdge["L_" + e.a + "_" + e.b] = e.items;
-      [e.a, e.b].forEach(function (id) {
-        if (/^st\d+$/.test(id) || !nodes[id]) return;
-        var people = nodes[id].classList.contains("work");
-        e.items.forEach(function (it) {
-          if ((it[1] === "to") !== people) return;  // 相手の箱は渡す相手だけ、情報の箱は渡す相手のほかを消す
-          (byNode[id] = byNode[id] || []).push(it);
-        });
-      });
-    });
-    flowBox.querySelectorAll("path.flowchart-link, .edgePaths path").forEach(function (p) {
-      var items = byEdge[(p.id || "").replace(/_\d+$/, "")];
-      if (!items || p.classList.contains("rq-edge-hit")) return;
-      var hit = p.cloneNode(false);
-      ["id", "style", "marker-end", "marker-start"].forEach(function (a) { hit.removeAttribute(a); });
-      hit.setAttribute("class", "rq-edge-hit");
-      p.parentNode.appendChild(hit);
-      hit.addEventListener("mouseenter", function () { p.classList.add("rq-edge-hover"); });
-      hit.addEventListener("mouseleave", function () { p.classList.remove("rq-edge-hover"); });
-      hit.addEventListener("click", function (ev) { showCut(ev, items, "この線を消す", "線を消しました", [p]); });
-    });
-    Object.keys(byNode).forEach(function (id) {
-      var g = nodes[id], people = g.classList.contains("work");
-      g.classList.add("rq-node-cut");
-      g.addEventListener("click", function (ev) { showCut(ev, byNode[id], people ? "この相手を消す" : "この箱を消す", people ? "渡す相手を消しました" : "箱を消しました", [g]); });
-    });
-  }
-  // 幅が変わったとき（境目を動かした・ウィンドウの大きさを変えた）: 大きく出せる向きを選び直して、大きさを合わせる
+  // 幅が変わったとき（境目を動かした・ウィンドウの大きさを変えた）: 手で動かしていなければ並べ直し、動かしていれば位置はそのままで全体を収める
   function refitFlow() {
-    if (!flowFit || !conv || !flowBox.querySelector("svg")) return;
-    var dir = pickDir(flowFit.views, flowRoom(), flowFit.dir);
-    if (dir !== flowFit.dir) { flowFit.dir = dir; conv.flowDir = dir; mountFlow(); }
-    else sizeFlow();
+    if (!FE || !conv || !FE.graph().nodes.length) return;
+    if (conv.pinned) FE.fit(); else FE.layout();
   }
-  // dir を渡すと、その向きだけで描く（育つ途中のコマ）。渡さなければ、両方の向きで描いて大きいほうを出す
-  async function renderDef(def, dir) {
-    var c = conv;
-    if (!def) { hideCut(); flowBox.innerHTML = FLOW_EMPTY; flowFit = null; if (c) c.lastNodes = []; return; }
-    if (!window.mermaid) return;
-    await iconFont;
-    try {
-      var views = {};
-      if (dir) views[dir] = await drawView(def, dir);
-      else { views.LR = await drawView(def, "LR"); views.TB = await drawView(def, "TB"); }
-      if (conv !== c) return;  // 描いている間に会話が替わった
-      flowFit = { def: def, views: views, dir: dir || pickDir(views, flowRoom(), c.flowDir) };
-      if (!dir) c.flowDir = flowFit.dir;
-      mountFlow();
-    } catch (e) {
-      flowFit = null;
-      flowBox.innerHTML = '<div class="rq-flow-empty">図を描けませんでした</div>';
+  // 図の上で直した内容を、サーバーに送る形にする（サーバーから受け取った図と比べる）。箱を動かしただけなら空
+  function flowOps() {
+    var base = conv.graph || { nodes: [], edges: [] }, now = FE.graph(), ops = [], sent = [];
+    var was = {}, has = {}, wasE = {}, hasE = {};
+    base.nodes.forEach(function (n) { was[n.id] = n; });
+    now.nodes.forEach(function (n) { has[n.id] = n; });
+    base.edges.forEach(function (e) { wasE[e.id] = e; });
+    now.edges.forEach(function (e) { hasE[e.id] = e; });
+    function manual(id) {  // 手で足した箱は、種類と名前を送る
+      var n = has[id];
+      if (!n || n.source !== "manual" || sent.indexOf(id) >= 0) return;
+      sent.push(id);
+      ops.push({ kind: "node", id: id, type: n.type, text: n.text });
     }
+    now.edges.forEach(function (e) {
+      var old = wasE[e.id];
+      if (!old) {
+        manual(e.from); manual(e.to);
+        ops.push({ kind: "link", a: e.reversed ? e.to : e.from, b: e.reversed ? e.from : e.to, method: e.method || "" });
+      } else if (e.reversed) ops.push({ kind: "reverse", a: e.from, b: e.to });
+      else if (e.method_edited && (e.method || "") !== (old.method || "")) ops.push({ kind: "method", a: e.from, b: e.to, method: e.method || "-" });
+    });
+    base.edges.forEach(function (e) { if (!hasE[e.id] && has[e.from] && has[e.to]) ops.push({ kind: "cut", a: e.from, b: e.to }); });
+    base.nodes.forEach(function (n) { if (!has[n.id]) ops.push({ kind: "drop", id: n.id }); });
+    now.nodes.forEach(function (n) {
+      var old = was[n.id];
+      if (old && n.text !== old.text) ops.push({ kind: "rename", id: n.id, text: n.text });
+      else if (!old && n.source === "manual" && n.type === "work" && !n.fresh && !n.told) { n.told = true; manual(n.id); }  // 線でつないでいない新しい作業の箱 = 新しい手順
+    });
+    return ops;
   }
-  // ---------- 流れ図の線・箱を手で消す（もとになった受け取るもの・使うシステム・できるもの・渡す相手を、手順から外す。AI は呼ばない） ----------
-  var cutMenu = $("rq-cutmenu"), cutTarget = null;
-  function hideCut() {
-    cutMenu.classList.add("d-none");
-    flowBox.querySelectorAll(".rq-cut-on").forEach(function (n) { n.classList.remove("rq-cut-on"); });
-    cutTarget = null;
-  }
-  function showCut(ev, items, label, note, marks) {
-    ev.stopPropagation();
-    if (busy) return;
-    hideCut();
-    cutTarget = { items: items, note: note };
-    marks.forEach(function (n) { n.classList.add("rq-cut-on"); });
-    $("rq-cut-label").textContent = label;
-    cutMenu.classList.remove("d-none");
-    var r = cutMenu.parentNode.getBoundingClientRect();
-    cutMenu.style.left = Math.max(4, Math.min(ev.clientX - r.left - cutMenu.offsetWidth / 2, r.width - cutMenu.offsetWidth - 4)) + "px";
-    cutMenu.style.top = Math.max(4, ev.clientY - r.top - cutMenu.offsetHeight - 10) + "px";
-  }
-  $("rq-cut-go").addEventListener("click", function (ev) {
-    ev.stopPropagation();
-    var t = cutTarget;
-    hideCut();
-    if (t && conv) applySteps(conv.state.steps, t.note, t.items);
+  if (FE) FE.host({
+    changed: function () {
+      if (!conv) return;
+      var ops = flowOps();
+      if (!ops.length) { placePop(); return; }  // まだ線でつないでいない箱を足した・消しただけ（手順は変わらない）
+      applySteps(conv.state.steps, "", null, false, ops);
+    },
+    dragged: function () { if (conv) conv.pinned = true; placePop(); },  // 箱を手で動かした: このあとは、箱の位置をそのままにする（「整える」で並べ直せる）
+    moved: function () { placePop(); },
+    arranged: function () { if (conv) conv.pinned = false; },
+    undo: function () { $("rq-undo").click(); },
+    nodeClick: function (id) { var m = /^st(\d+)$/.exec(id); if (m) openStepEditor(Number(m[1]) - 1); }
   });
-  document.addEventListener("click", function () { if (cutTarget) hideCut(); });
-  document.addEventListener("keydown", function (e) { if (e.key === "Escape" && cutTarget) hideCut(); });
   // ---------- 流れ図と会話の境目をドラッグして、幅を変える（選んだ幅はこのブラウザーに覚える） ----------
   (function () {
     var KEY = "rq-split", bar = $("rq-splitter"), drag = false;
@@ -17087,22 +17632,21 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     });
     window.addEventListener("resize", function () { debounce("refit", refitFlow, 150); });
   })();
-  async function playFrames(frames, finalDef, state) {
+  // 流れ図を出す。手順が増えた分（from 個より後ろ）は、1つずつ出していく（育つ様子）
+  async function playFlow(graph, state, from, opts) {
     var c = conv, steps = (state && state.steps) || [];
-    var base = c.shownSteps;
-    var dir = frames.length && finalDef && window.mermaid ? await bestDir(finalDef).catch(function () { return "LR"; }) : "";  // 育つ途中も、できあがりと同じ向きで描く
-    if (conv !== c) return;
-    for (var i = 0; i < frames.length; i++) {
-      renderSteps(steps, Math.min(steps.length, base + i + 1));
-      await renderDef(frames[i], frames[i] === finalDef ? "" : dir);
-      if (i < frames.length - 1) await sleep(550);
+    var base = Math.min(from === undefined ? c.shownSteps : from, steps.length), grow = !!(FE && graph && steps.length > base);
+    drawFlow(steps.length ? graph : null, Object.assign({ upto: grow ? base : undefined }, opts || {}));
+    for (var k = base + 1; grow && k <= steps.length; k++) {
+      renderSteps(steps, k);
+      FE.reveal(k);
+      if (k < steps.length) await sleep(550);
       if (conv !== c) return;  // 再生の途中で会話が替わった
     }
     renderSteps(steps, steps.length);
-    if (!frames.length || frames[frames.length - 1] !== finalDef) await renderDef(steps.length ? finalDef : "");
-    if (conv !== c) return;
+    if (FE) FE.reveal();
     c.shownSteps = steps.length;
-    $("rq-replay").classList.toggle("d-none", !c.frames.length);
+    $("rq-replay").classList.toggle("d-none", !steps.length);
   }
   // ---------- 流れを手で直す（図の箱か手順をクリックすると、図の上に入力欄が出る・⋮⋮ をつまんで順番を入れ替える・足す・消す。AI は呼ばない） ----------
   var editing = -1, stepDrag = null, popAnchor = -1;
@@ -17112,10 +17656,10 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     popAnchor = -1;
     pop.classList.add("d-none");
     pop.innerHTML = "";
-    flowBox.querySelectorAll(".rq-node-on").forEach(function (n) { n.classList.remove("rq-node-on"); });
+    feApp.querySelectorAll(".rq-node-on").forEach(function (n) { n.classList.remove("rq-node-on"); });
     Array.prototype.forEach.call(stepsBox.children, function (li) { li.classList.remove("is-editing"); });
   }
-  function stepNode(i) { return i < 0 ? null : flowBox.querySelector('g.node[id^="flowchart-st' + (i + 1) + '-"]'); }
+  function stepNode(i) { return i < 0 || !FE ? null : FE.nodeEl("st" + (i + 1)); }
   // 入力欄を、図の上の、その手順の箱のとなりに置く（右 → 左 → 下の順に、入るところ）。箱がまだないときは図の右上。画面の外にはみ出さないように寄せる
   function placePop() {
     if (pop.classList.contains("d-none")) return;
@@ -17134,34 +17678,40 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   // いまの手順を描き直す（開いている手直しの欄は閉じる）
   function redrawSteps() { var s = conv.view.steps || []; renderSteps(s, s.length); }
   // 直した手順をサーバーで整えてもらい、図を描き直す。会話の記録にも「手で直した」と残す（このあとの AI にも伝わる）
-  // cut: 図で消した線・箱のもとになった項目。undo: 「元に戻す」で呼んだとき（戻す前の手順を覚え直さない）
-  async function applySteps(steps, note, cut, undo) {
-    if (busy || !conv) return;
+  // cut: 消す項目（手順の番号・項目・何番目）。undo: 「元に戻す」で呼んだとき（戻す前の手順を覚え直さない）。
+  // ops: 図の上で直した内容（線を引いた・向きを逆にした・消した、箱を足した・消した・名前を直した）。会話に残す文は、サーバーが返す
+  async function applySteps(steps, note, cut, undo, ops) {
+    if (!conv) return;
     var c = conv;
+    if (busy) { if (ops) drawFlow(c.graph); return; }  // 送っている途中に図を直したら、図を元に戻す
+    hideBack();
     setBusy(true);
     var before = JSON.stringify(c.state.steps || []);
     var state = Object.assign({}, c.state, { steps: steps.map(function (x, k) { return Object.assign({}, x, { no: k + 1 }); }) });
-    var j = await api("POST", CFG.api.flow, { emp_id: empNow(), state: state, cut: cut || null });
+    var j = await api("POST", CFG.api.flow, { emp_id: empNow(), state: state, cut: cut || null, ops: ops || null });
     if (conv !== c) return;
     setBusy(false);
-    if (!j._ok) {
+    if (!j._ok || j.refused) {  // 反映できなかった・手順に書けない直し方だった: 図を元に戻して、理由を出す
       redrawSteps();
-      if (!respondentLost(j)) toast(j.message || "直した内容を反映できませんでした。もう一度お試しください");
+      drawFlow(c.graph);
+      if (j.refused) { toast(j.refused); FE.flash(j.refused, 7000); }
+      else if (!respondentLost(j)) toast(j.message || "直した内容を反映できませんでした。もう一度お試しください");
       return;
     }
+    if (ops) note = (j.notes || []).join("。");
     if (!undo && before !== JSON.stringify(j.state.steps || [])) c.undo = (c.undo || []).concat([before]).slice(-20);
     $("rq-undo").classList.toggle("d-none", !(c.undo || []).length);
     c.state = j.state;
     c.view = j.view;
-    c.frames = j.frames || [];
-    c.finalDef = j.diagram || "";
-    c.cuts = j.cuts || [];
+    c.graph = j.graph || null;
     c.shownSteps = c.view.steps.length;
-    c.messages.push({ role: "user", text: "（流れ図を手で直しました）" + note + "。いまの手順が正しい内容です。" });
-    addNote("✎ " + note);
+    if (note) {
+      c.messages.push({ role: "user", text: "（流れ図を手で直しました）" + note + "。いまの手順が正しい内容です。" });
+      addNote("✎ " + note);
+    }
     redrawSteps();
-    await renderDef(c.finalDef);
-    if (conv === c) $("rq-replay").classList.toggle("d-none", !c.frames.length);
+    drawFlow(c.graph, { used: j.used || [] });
+    $("rq-replay").classList.toggle("d-none", !c.view.steps.length);
   }
   function sameRows(a, b) {
     var key = function (rows) { return JSON.stringify((rows || []).map(function (r) { return [r.from || "", r.what || "", r.how || ""]; })); };
@@ -17174,7 +17724,6 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     var steps = conv.state.steps || [];
     var x = fresh || steps[i];
     if (!x) return;
-    hideCut();
     closePop();
     editing = i;
     popAnchor = fresh ? i - 1 : i;
@@ -17333,13 +17882,15 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   }
   // AI が「同じ流れですか？」と確かめた似た業務の手順と流れ図を、自分の流れ図の下に出す（見比べるため）
   function hideSimilar() {
+    if (conv) conv.similar = null;
     $("rq-similar").classList.add("d-none");
     $("rq-flowpane").classList.remove("has-similar");
     $("rq-similar-list").innerHTML = "";
   }
-  async function showSimilar(list) {
+  async function showSimilar(list, quiet) {
     if (!(list || []).length) return;
     var c = conv, box = $("rq-similar-list"), flows = [];
+    c.similar = list;
     box.innerHTML = "";
     list.forEach(function (s) {
       var item = el("div", "rq-similar-item");
@@ -17359,7 +17910,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     });
     $("rq-similar").classList.remove("d-none");
     $("rq-flowpane").classList.add("has-similar");
-    addNote("似た業務" + list.map(function (s) { return s.name ? "「" + s.name + "」" : ""; }).join("") + "の手順と流れを、流れ図の下に出しました", "rq-similar");
+    if (!quiet) addNote("似た業務" + list.map(function (s) { return s.name ? "「" + s.name + "」" : ""; }).join("") + "の手順と流れを、流れ図の下に出しました", "rq-similar");
     if (!window.mermaid) { flows.forEach(function (f) { f[0].remove(); }); return; }
     await iconFont;
     for (var i = 0; i < flows.length; i++) {
@@ -17376,6 +17927,78 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     }
   }
   $("rq-similar-close").addEventListener("click", hideSimilar);
+  // ---------- 発言を押して「ここまで戻る」（その発言の時点の会話・流れ図に戻す。会話は画面が持っているので、AI は呼ばない） ----------
+  // いまの会話と流れ図の控え。last は、会話の欄のいちばん下の要素（戻るときは、これより後ろを消す）
+  function snapshot() {
+    var c = conv;
+    return { messages: c.messages.slice(), state: JSON.stringify(c.state), view: JSON.stringify(c.view), graph: JSON.stringify(c.graph || null),
+             shownSteps: c.shownSteps, undo: (c.undo || []).slice(), chips: (c.chips || []).slice(), similar: c.similar || null, done: !!c.done,
+             progress: $("rq-progress").textContent, title: $("rq-flow-title").textContent, placeholder: input.placeholder, last: msgBox.lastElementChild };
+  }
+  var backBtn = null;
+  function hideBack() { if (backBtn) { backBtn.remove(); backBtn = null; } }
+  // 発言を押すと、その発言の中に「ここまで戻る」を出す。text があれば本人の答え（送る前まで戻して、答えを入力欄に戻す）、なければ AI の質問（その質問のところまで戻す）
+  function backable(bubble, snap, text, from) {
+    bubble.classList.add("is-back");
+    bubble.tabIndex = 0;
+    function open(e) {
+      if (e.target.closest(".rq-back") || busy || !conv) return;
+      if (e.type === "click" && String(window.getSelection ? window.getSelection() : "")) return;  // 文字を選んでいるときは出さない
+      var mine = backBtn && backBtn.parentNode === bubble;
+      hideBack();
+      if (mine) return;
+      if (text == null && snap.last === msgBox.lastElementChild && snap.messages.length === conv.messages.length && snap.state === JSON.stringify(conv.state)) { toast("いまは、この質問のところです"); return; }
+      backBtn = button("rq-back", null, function (ev) { ev.stopPropagation(); goBack(snap, text, from); });
+      backBtn.appendChild(el("i", "bi bi-arrow-counterclockwise"));
+      backBtn.appendChild(document.createTextNode(" ここまで戻る"));
+      backBtn.title = text == null ? "この質問のところまで戻って、答え直せます（流れ図もこの時点に戻ります）" : "この答えを送る前まで戻します（答えは入力欄に戻ります）";
+      bubble.appendChild(backBtn);
+      backBtn.scrollIntoView({ block: "nearest" });
+    }
+    bubble.addEventListener("click", open);
+    bubble.addEventListener("keydown", function (e) { if (e.key === "Enter" && e.target === bubble) open(e); });
+  }
+  document.addEventListener("click", function (e) { if (backBtn && !e.target.closest(".rq-msg")) hideBack(); });
+  async function goBack(s, text, from) {
+    if (busy || !conv) return;
+    var c = conv;
+    hideBack();
+    setBusy(true);
+    c.messages = s.messages.slice(); c.state = JSON.parse(s.state); c.view = JSON.parse(s.view); c.graph = JSON.parse(s.graph);
+    c.shownSteps = s.shownSteps; c.undo = s.undo.slice(); c.chips = s.chips.slice(); c.done = s.done;
+    while (msgBox.lastElementChild && msgBox.lastElementChild !== s.last) msgBox.lastElementChild.remove();
+    $("rq-progress").textContent = s.progress;
+    $("rq-flow-title").textContent = s.title;
+    input.placeholder = s.placeholder;
+    finalBox.classList.add("d-none");
+    $("rq-dup").classList.add("d-none");
+    bulkBox.classList.add("d-none");
+    setFlowDone(s.done);
+    renderChips(c.chips);
+    if (s.similar) showSimilar(s.similar, true); else hideSimilar();
+    $("rq-undo").classList.toggle("d-none", !c.undo.length);
+    $("rq-replay").classList.toggle("d-none", !(c.view.steps || []).length);
+    redrawSteps();
+    drawFlow(c.graph);
+    setBusy(false);
+    if (text != null) {  // 本人の答えは、直して送り直せるように入力欄へ戻す
+      if (from === "bulk") { bulkText.value = text; bulkBox.classList.remove("d-none"); }
+      else if (from !== "photo") input.value = text;
+    }
+    msgBox.scrollTop = msgBox.scrollHeight;
+    toast("ここまで戻りました");
+    if (!s.done) input.focus();
+  }
+  // ---------- AI の返事を待っている間は、送信ボタンを ■ にして、押すと待つのをやめる ----------
+  var stopper = null;  // 返事を待っている間だけ入っている
+  function syncSend() {
+    var b = $("rq-send"), stop = !!stopper;
+    b.disabled = busy && !stop;
+    b.classList.toggle("is-stop", stop);
+    b.setAttribute("aria-label", stop ? "止める" : "送る");
+    b.title = stop ? "AI の返事を待つのをやめます" : "";
+    b.firstElementChild.className = stop ? "bi bi-stop-fill" : "bi bi-send";
+  }
   function setFlowDone(done) {
     if (done) $("rq-confirm-yes").disabled = false;
     $("rq-confirm").classList.toggle("d-none", !done);
@@ -17385,28 +18008,41 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   function setBusy(on) {
     busy = on;
     input.disabled = on;
-    $("rq-send").disabled = on;
+    syncSend();
     $("rq-bulk-send").disabled = on;
     $("rq-photo").disabled = on;
     $("rq-photo").parentNode.classList.toggle("disabled", on);
+    if (FE) FE.busy(on);  // 送っている間は、図も直せない
   }
   async function turn(userText, image, from) {
     if (busy || !conv) return;
     var c = conv, bubble = null;
+    hideBack();
+    var pre = snapshot();  // 送る前の会話と流れ図（この答えの「ここまで戻る」で使う）
     setBusy(true);
     renderChips([]);
-    if (userText !== null) { c.messages.push({ role: "user", text: userText }); bubble = addMsg("user", userText); }
+    if (userText !== null) { c.messages.push({ role: "user", text: userText }); bubble = addMsg("user", userText); backable(bubble, pre, userText, from); }
     typing(true);
-    var j = await api("POST", CFG.api.intake, { emp_id: empNow(), title: c.title, messages: c.messages, state: c.state, image: image || null, shown: c.shownSteps, origin: c.origin });
-    if (conv !== c) return;  // 返事を待っている間に「最初からやり直す」で会話が替わった（古い返事は捨てる）
+    var ctl = window.AbortController ? new AbortController() : null;
+    stopper = ctl;
+    syncSend();  // 待っている間は ■（押すと ctl.abort()）
+    var j = await api("POST", CFG.api.intake, { emp_id: empNow(), title: c.title, messages: c.messages, state: c.state, image: image || null, shown: c.shownSteps, origin: c.origin }, ctl ? ctl.signal : null);
+    if (stopper === ctl) { stopper = null; syncSend(); }
+    if (conv !== c) return;  // 返事を待っている間に会話が替わった（古い返事は捨てる）
     typing(false);
     if (!j._ok) {
       setBusy(false);
+      renderChips(c.chips);  // 前の質問の選択肢を戻す
       if (userText !== null) {
         c.messages.pop();
         bubble.remove();
         if (from === "bulk") { bulkText.value = bulkText.value || userText; bulkBox.classList.remove("d-none"); }
         else if (from !== "photo" && !input.value) input.value = userText;
+      }
+      if (j._stopped) {
+        if (userText === null) { backToPick(true); titleInput.value = c.title; }  // 最初の質問を待つのをやめたら、業務名を入れるところへ戻る
+        else { toast("止めました。答えを直して、もう一度送れます"); input.focus(); }
+        return;
       }
       if (!respondentLost(j)) toast(j.message || "AI と通信できませんでした。もう一度送ってください");
       return;
@@ -17414,16 +18050,16 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     conv.state = j.state || conv.state;
     conv.view = j.view || conv.view;
     conv.messages.push({ role: "ai", text: j.reply });
-    addMsg("ai", j.reply, true);
+    var aiBubble = addMsg("ai", j.reply, true);
     showSimilar(j.similar);
     if (conv.view.title) $("rq-flow-title").textContent = conv.view.title;
     var before = conv.shownSteps;
-    conv.frames = conv.frames.concat(j.frames || []);
-    conv.finalDef = j.diagram || "";
-    conv.cuts = j.cuts || [];
-    await playFrames(j.frames || [], conv.finalDef, conv.view);
+    conv.graph = j.graph || null;
+    await playFlow(conv.graph, conv.view);
     if (conv !== c) return;
     setBusy(false);  // 流れ図を描き終えてから次を送れるようにする（描いている途中に送ると、見せた手順の数がずれる）
+    c.chips = j.chips || [];
+    c.done = !!j.done;
     renderChips(j.chips);
     if (conv.shownSteps > before) addNote("＋ 手順" + circled(before + 1) + (conv.shownSteps > before + 1 ? "〜" + circled(conv.shownSteps) : "") + " を流れ図に追加しました");
     if (j.done) addNote("✓ 流れができました。右上の「最初から見る」で育つ様子を再生できます");
@@ -17431,6 +18067,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     setFlowDone(!!j.done);
     if (!j.done) input.focus();
     else $("rq-confirm").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    backable(aiBubble, snapshot());  // この質問の「ここまで戻る」で使う控え
   }
   function send(text) {
     text = (text || input.value).trim();
@@ -17484,15 +18121,15 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       if (dupTask) { showDupNote(dupTask, origin, monthlyName); return; }
     }
     $("rq-dup-note").classList.add("d-none");
-    conv = { title: title, messages: [], state: { title: title, steps: [], sources: [], outputs: [], recipients: [], purpose: "", frequency: null, duration: null, shift: null, pains: [], unknowns: [] }, view: { title: title, steps: [] }, lastNodes: [], shownSteps: 0, frames: [], finalDef: "", allowDup: skipDup ? normName(title) : "", origin: origin || "", monthlyName: monthlyName || "" };
+    conv = { title: title, messages: [], state: { title: title, steps: [], sources: [], outputs: [], recipients: [], purpose: "", frequency: null, duration: null, shift: null, pains: [], unknowns: [] }, view: { title: title, steps: [] }, graph: null, pinned: false, shownSteps: 0, allowDup: skipDup ? normName(title) : "", origin: origin || "", monthlyName: monthlyName || "" };
     renderMonthlyBanner();
     $("rq-replay").classList.add("d-none");
     $("rq-undo").classList.add("d-none");
+    hideBack();
     msgBox.innerHTML = "";
     stepsBox.innerHTML = "";
-    hideCut();
-    flowFit = null;
-    flowBox.innerHTML = FLOW_EMPTY;
+    closePop();
+    drawFlow(null, { keep: false });
     hideSimilar();
     $("rq-flow-title").textContent = title || "流れ図";
     $("rq-stepcount").textContent = "手順 0";
@@ -17506,6 +18143,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   }
   function backToPick(quiet) {
     conv = null;
+    if (stopper) { var waiting = stopper; stopper = null; waiting.abort(); }  // 待っている返事は捨てる
     $("rq-dup").classList.add("d-none");  // 前の会話の二重登録の確認を残さない（「別の業務として登録」が前の会話を登録しないように）
     typing(false);
     setBusy(false);  // AI の返事を待っている途中でも、次の聞き取りを始められるようにする
@@ -17522,9 +18160,8 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   function startFromTitle() { startIntake(false, "", monthlySource(titleInput.value)); }
   $("rq-start").addEventListener("click", startFromTitle);
   titleInput.addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); startFromTitle(); } });
-  $("rq-send").addEventListener("click", function () { send(); });
+  $("rq-send").addEventListener("click", function () { if (stopper) stopper.abort(); else send(); });  // 待っている間（■）は、止める
   input.addEventListener("keydown", function (e) { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); send(); } });
-  $("rq-restart").addEventListener("click", function () { if (!conv || confirm("聞き取りを最初からやり直しますか？")) backToPick(); });
   $("rq-bulk-toggle").addEventListener("click", function () { bulkBox.classList.toggle("d-none"); if (!bulkBox.classList.contains("d-none")) bulkText.focus(); });
   $("rq-bulk-send").addEventListener("click", function () {
     var text = bulkText.value.trim();
@@ -17550,6 +18187,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     $("rq-confirm-yes").disabled = false;
     $("rq-dup").classList.add("d-none");  // 直したあとは、直す前の内容で登録しない
     setFlowDone(false);
+    conv.done = false;
     $("rq-progress").textContent = "直したいところを教えてください";
     input.placeholder = "例：2番は違う。先に課長に確認する";
     input.focus();
@@ -17615,7 +18253,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     registering = false;
     btn.disabled = false;
     btn.innerHTML = '<i class="bi bi-plus-lg"></i> この業務を登録';
-    var same = conv === c;  // 登録を待つ間に「最初からやり直す」などで会話が変わったら、結果の画面は出さない
+    var same = conv === c;  // 登録を待つ間に会話が変わったら、結果の画面は出さない
     if (!j._ok && !same) { respondentLost(j); return; }
     if (!j._ok && j.duplicate) {
       box.innerHTML = "";
@@ -17671,14 +18309,15 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     applySteps(JSON.parse(conv.undo.pop()), "ひとつ前の流れに戻しました", null, true);
   });
   $("rq-replay").addEventListener("click", async function () {
-    if (!conv || busy || !conv.frames.length) return;
+    if (!conv || busy || !FE || !(conv.view.steps || []).length) return;
     var btn = this, c = conv;
     btn.disabled = true;
     setBusy(true);  // 再生の間は、送る・手で直すを止める（図と手順の一覧が混ざらないように）
-    c.shownSteps = 0;
-    await renderDef("");
-    await sleep(300);
-    if (conv === c) await playFrames(c.frames.slice(), c.finalDef, c.view);
+    var j = await api("POST", CFG.api.flow, { emp_id: empNow(), state: c.state });  // 箱・線が出てくる順番を、最初から数え直してもらう
+    if (conv === c && j._ok && j.graph) {
+      closePop();
+      await playFlow(j.graph, c.view, 0, { replay: true });
+    }
     btn.disabled = false;
     if (conv === c) setBusy(false);
   });
