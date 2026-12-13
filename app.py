@@ -6444,9 +6444,71 @@ def index():
         wish_counts=people_summary(dx_people()),
     )
 
+# ----- 活動目的（文は 管理 → 活動目的 で変えられる。設定 purpose_page） -----
+PURPOSE_KEY = "purpose_page"
+PURPOSE_CHAPTERS, PURPOSE_LINKS_PER = 3, 3  # 章の数・章ごとのリンクの数（空の章・リンクは出さない）
+PURPOSE_TARGETS = [("survey", "自動化したい業務を登録", "survey.index"), ("board", "活動状況", "board.index"),
+                   ("bizmap", "業務マップ", "bizmap.index"), ("monthly", "月次アンケート", "monthly.form")]
+PURPOSE_MAX = {"headline": 40, "accent": 40, "lead": 120, "vision": 80, "vision_text": 400, "closing": 80, "title": 40, "text": 800, "label": 30}
+PURPOSE_DEFAULT = {
+    "headline": "わずらわしい定型業務を、", "accent": "ぜんぶ自動化する。", "lead": "人がやらなくていい仕事をなくし、人員生産性を上げる。",
+    "vision": "定型業務は、仕組みがこなす。\n人は、人にしかできない仕事へ。",
+    "vision_text": "業務全体のつながりが見え、製造部全体で改善が回り続ける。\nそんな製造部をつくる。",
+    "chapters": [
+        {"title": "まずは、時間をあける。",
+         "text": "改善は、主業務がきちんとこなせてこそ。\n自動化したい業務を登録すると、推進メンバーが一緒に見直して自動化する。\n空いた時間は、主業務と次の改善へ。",
+         "links": [{"label": "自動化したい業務を登録する", "to": "survey", "primary": True}, {"label": "自動化の状況を見る", "to": "board"}]},
+        {"title": "つながりを、見える化する。",
+         "text": "個々の改善が積み重なり、業務全体のつながりはブラックボックスに。\n登録された業務から、製造部全体の業務マップを描く。\nみなさんの仕事が、最後にどこへつながるのか。見えれば、点の改善が全体の改善に変わる。",
+         "links": [{"label": "製造部の業務マップを見る", "to": "bizmap"}]},
+    ],
+    "closing": "一緒に、製造部を変えていきましょう！",
+}
+
+
+def _purpose_lines(value, limit):
+    """複数行の文: 行ごとに前後の空白を取り、長さを切る"""
+    return "\n".join(x.strip() for x in str(value or "").replace("\r\n", "\n").split("\n")).strip("\n")[:limit]
+
+
+def _clean_purpose(data):
+    """保存する形にそろえる（長さを切る・知らない行き先は外す・章とリンクは決まった数まで）"""
+    data = data if isinstance(data, dict) else {}
+    line = lambda v, n: " ".join(str(v or "").split())[:n]
+    targets = {k for k, *_rest in PURPOSE_TARGETS}
+    out = {k: line(data.get(k), PURPOSE_MAX[k]) for k in ("headline", "accent", "lead", "closing")}
+    out.update({k: _purpose_lines(data.get(k), PURPOSE_MAX[k]) for k in ("vision", "vision_text")})
+    out["chapters"] = []
+    for ch in (data.get("chapters") if isinstance(data.get("chapters"), list) else [])[:PURPOSE_CHAPTERS]:
+        ch = ch if isinstance(ch, dict) else {}
+        links = [x if isinstance(x, dict) else {} for x in (ch.get("links") if isinstance(ch.get("links"), list) else [])[:PURPOSE_LINKS_PER]]
+        out["chapters"].append({"title": line(ch.get("title"), PURPOSE_MAX["title"]), "text": _purpose_lines(ch.get("text"), PURPOSE_MAX["text"]),
+                                "links": [{"label": line(x.get("label"), PURPOSE_MAX["label"]), "to": str(x.get("to") or "") if str(x.get("to") or "") in targets else "",
+                                           "primary": bool(x.get("primary"))} for x in links]})
+    return out
+
+
+def purpose_content():
+    """いまの文（管理で保存していなければ最初の文）"""
+    saved = _json_typed(Setting.get(PURPOSE_KEY), {})
+    return _clean_purpose(saved or PURPOSE_DEFAULT)
+
+
+def purpose_view(content):
+    """ページに出す形: 文は行に分け、リンクは URL にし、空の章・文字か行き先のないリンクは出さない"""
+    urls = {k: endpoint for k, _label, endpoint in PURPOSE_TARGETS}
+    lines = lambda text: [x for x in text.split("\n") if x.strip()]
+    chapters = []
+    for ch in content["chapters"]:
+        links = [dict(x, href=url_for(urls[x["to"]])) for x in ch["links"] if x["label"] and x["to"]]
+        if ch["title"] or lines(ch["text"]) or links:
+            chapters.append({"title": ch["title"], "lines": lines(ch["text"]), "links": links})
+    return dict(content, chapters=chapters, vision_lines=lines(content["vision"]), vision_text_lines=lines(content["vision_text"]))
+
+
 @bp_main.route("/purpose")
 def purpose():
-    return render_template("purpose.html")
+    return render_template("purpose.html", p=purpose_view(purpose_content()))
 
 
 @bp_main.post("/ai/suggest")
@@ -7968,6 +8030,47 @@ def intake_preview():
     cfg = _clean_intake_config(data.get("config")) if isinstance(data.get("config"), dict) else _intake_config()
     return jsonify({"prompt": _intake_prompt(str(data.get("work_pattern") or "") or None, cfg)})
 
+# ----- 活動目的 -----
+def _purpose_form(content):
+    """編集の欄: 章とリンクを決まった数まで空きで埋める"""
+    blank = {"label": "", "to": "", "primary": False}
+    chapters = [dict(ch, links=ch["links"] + [blank] * (PURPOSE_LINKS_PER - len(ch["links"]))) for ch in content["chapters"]]
+    chapters += [{"title": "", "text": "", "links": [blank] * PURPOSE_LINKS_PER}] * (PURPOSE_CHAPTERS - len(chapters))
+    return render_template("admin/purpose.html", p=dict(content, chapters=chapters), targets=PURPOSE_TARGETS, limits=PURPOSE_MAX)
+
+
+@bp_admin.route("/purpose")
+def purpose_page():
+    return _purpose_form(purpose_content())
+
+
+@bp_admin.post("/purpose")
+def save_purpose():
+    f = request.form
+    if f.get("reset"):
+        Setting.set(PURPOSE_KEY, "")
+        db.session.commit()
+        flash("「活動目的」を最初の文に戻しました。", "success")
+        return redirect(url_for("admin.purpose_page"))
+    content = _clean_purpose({
+        "headline": f.get("headline"), "accent": f.get("accent"), "lead": f.get("lead"), "closing": f.get("closing"),
+        "vision": f.get("vision"), "vision_text": f.get("vision_text"),
+        "chapters": [{"title": f.get(f"ch{i}_title"), "text": f.get(f"ch{i}_text"),
+                      "links": [{"label": f.get(f"ch{i}_link{j}_label"), "to": f.get(f"ch{i}_link{j}_to"), "primary": f.get(f"ch{i}_link{j}_primary")}
+                                for j in range(PURPOSE_LINKS_PER)]} for i in range(PURPOSE_CHAPTERS)]})
+    problem = ""
+    if not (content["headline"] or content["accent"]):
+        problem = "大きな見出しが空です。1行目か2行目のどちらかを入れてください。"
+    elif any(x["label"] and not x["to"] for ch in content["chapters"] for x in ch["links"]):
+        problem = "行き先を選んでいないリンクがあります。行き先を選ぶか、表示する文字を消してください。"
+    if problem:
+        flash(problem, "danger")
+        return _purpose_form(content), 400
+    Setting.set(PURPOSE_KEY, json.dumps(content, ensure_ascii=False))
+    db.session.commit()
+    flash("「活動目的」を保存しました。", "success")
+    return redirect(url_for("admin.purpose_page"))
+
 # ----- デモデータ -----
 @bp_admin.post("/demo/load")
 def load_demo():
@@ -9113,6 +9216,60 @@ TEMPLATES = {
 </script>
 {% endblock %}
 ''',
+    'admin/purpose.html': r'''{% extends "base.html" %}
+{% block title %}活動目的の編集{% endblock %}
+{% block content %}
+<nav aria-label="breadcrumb"><ol class="breadcrumb small mb-2">
+  <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">管理</a></li>
+  <li class="breadcrumb-item active">活動目的</li>
+</ol></nav>
+<div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+  <h2 class="mb-0 me-auto">活動目的{{ C.tip("ログインなしで見られる「活動目的」のページの文を変えます。保存するとすぐ変わります。空にした章・リンク・メッセージは出しません。") }}</h2>
+  <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('main.purpose') }}" target="_blank" rel="noopener"><i class="bi bi-box-arrow-up-right"></i> ページを開く</a>
+</div>
+<form method="post" action="{{ url_for('admin.save_purpose') }}">
+  <div class="card mb-3"><div class="card-body">
+    <h5 class="card-title">大きな見出し</h5>
+    <div class="row g-2">
+      <div class="col-md-6"><label class="form-label small mb-0" for="pv-headline">1行目</label><input type="text" class="form-control form-control-sm" id="pv-headline" name="headline" maxlength="{{ limits.headline }}" value="{{ p.headline }}"></div>
+      <div class="col-md-6"><label class="form-label small mb-0" for="pv-accent">2行目{{ C.tip("青から紫のグラデーションの色を付けて出します。") }}</label><input type="text" class="form-control form-control-sm" id="pv-accent" name="accent" maxlength="{{ limits.accent }}" value="{{ p.accent }}"></div>
+      <div class="col-12"><label class="form-label small mb-0" for="pv-lead">見出しの下の一文</label><input type="text" class="form-control form-control-sm" id="pv-lead" name="lead" maxlength="{{ limits.lead }}" value="{{ p.lead }}"></div>
+    </div>
+  </div></div>
+  <div class="card mb-3"><div class="card-body">
+    <h5 class="card-title">目指す姿{{ C.tip("見出しの下に、暗い色の帯で大きく出します。改行したところで行を分けます。両方空にすると出しません。") }}</h5>
+    <div class="mb-2"><label class="form-label small mb-0" for="pv-vision">大きな文</label><textarea class="form-control form-control-sm" id="pv-vision" name="vision" rows="2" maxlength="{{ limits.vision }}">{{ p.vision }}</textarea></div>
+    <div><label class="form-label small mb-0" for="pv-vision-text">その下の文</label><textarea class="form-control form-control-sm" id="pv-vision-text" name="vision_text" rows="2" maxlength="{{ limits.vision_text }}">{{ p.vision_text }}</textarea></div>
+  </div></div>
+  {% for ch in p.chapters %}{% set i = loop.index0 %}{% set no = "%02d"|format(loop.index) %}
+  <div class="card mb-3"><div class="card-body">
+    <h5 class="card-title">やること {{ no }}{% if loop.first %}{{ C.tip("「そのために、やること」の下に番号を付けて並べます。見出し・文・リンクがすべて空のものは出しません。番号は出すものに上から付きます。") }}{% endif %}</h5>
+    <div class="mb-2"><label class="form-label small mb-0" for="pv-ch{{ i }}-title">見出し</label><input type="text" class="form-control form-control-sm" id="pv-ch{{ i }}-title" name="ch{{ i }}_title" maxlength="{{ limits.title }}" value="{{ ch.title }}"></div>
+    <div class="mb-2"><label class="form-label small mb-0" for="pv-ch{{ i }}-text">文{{ C.tip("改行したところで行を分けて出します（スマホでは続けて出します）。") }}</label><textarea class="form-control form-control-sm" id="pv-ch{{ i }}-text" name="ch{{ i }}_text" rows="3" maxlength="{{ limits.text }}">{{ ch.text }}</textarea></div>
+    <div class="form-label small mb-1">リンク{{ C.tip("表示する文字を空にすると出しません。「色付き」にしたリンクは、色の付いた目立つボタンになります。") }}</div>
+    {% for ln in ch.links %}{% set j = loop.index0 %}
+    <div class="row g-2 align-items-center mb-1">
+      <div class="col-md-6"><input type="text" class="form-control form-control-sm" name="ch{{ i }}_link{{ j }}_label" maxlength="{{ limits.label }}" value="{{ ln.label }}" placeholder="表示する文字" aria-label="{{ no }} のリンク {{ j + 1 }} の文字"></div>
+      <div class="col-8 col-md-4"><select class="form-select form-select-sm" name="ch{{ i }}_link{{ j }}_to" aria-label="{{ no }} のリンク {{ j + 1 }} の行き先">
+        <option value="">（行き先を選ぶ）</option>
+        {% for key, label, _endpoint in targets %}<option value="{{ key }}"{% if ln.to == key %} selected{% endif %}>{{ label }}</option>{% endfor %}
+      </select></div>
+      <div class="col-4 col-md-2"><div class="form-check mb-0"><input class="form-check-input" type="checkbox" id="pv-ch{{ i }}-l{{ j }}-primary" name="ch{{ i }}_link{{ j }}_primary" value="1"{% if ln.primary %} checked{% endif %}><label class="form-check-label small" for="pv-ch{{ i }}-l{{ j }}-primary">色付き</label></div></div>
+    </div>
+    {% endfor %}
+  </div></div>
+  {% endfor %}
+  <div class="card mb-3"><div class="card-body">
+    <h5 class="card-title">一番下のメッセージ{{ C.tip("ページの一番下に、色を付けて大きく出します。空にすると出しません。") }}</h5>
+    <input type="text" class="form-control form-control-sm" id="pv-closing" name="closing" maxlength="{{ limits.closing }}" value="{{ p.closing }}" aria-label="一番下のメッセージ" placeholder="例: 一緒に、製造部を変えていきましょう！">
+  </div></div>
+  <div class="d-flex flex-wrap gap-2 mb-4">
+    <button class="btn btn-primary btn-sm">保存</button>
+    <button class="btn btn-outline-secondary btn-sm" name="reset" value="1" data-confirm="最初の文に戻します。いまの文は消えます。よろしいですか？">最初の文に戻す</button>
+  </div>
+</form>
+{% endblock %}
+''',
     'admin/mail.html': r'''{% extends "base.html" %}
 {% block title %}メール設定{% endblock %}
 {% block content %}
@@ -9385,6 +9542,11 @@ TEMPLATES = {
     </div></form>
 
     <div class="card mb-3"><div class="card-body">
+      <h5 class="card-title">活動目的{{ C.tip("ナビの一番左「活動目的」のページの見出し・目指す姿・やること・リンク・一番下のメッセージを変えます。保存するとすぐ変わります。") }}</h5>
+      <a class="btn btn-sm btn-outline-primary" href="{{ url_for('admin.purpose_page') }}"><i class="bi bi-flag"></i> 活動目的を編集</a>
+    </div></div>
+
+    <div class="card mb-3"><div class="card-body">
       <h5 class="card-title">ログインとユーザーIDの照会</h5>
       <p class="small mb-1">{{ auth_status }}</p>
       <p class="small mb-0">{{ ldap_status }}</p>
@@ -9469,7 +9631,7 @@ TEMPLATES = {
   <div class="card login-card"><div class="card-body">
     <div class="login-mark"><i class="bi bi-person-lock"></i></div>
     <h1 class="login-title">ログイン</h1>
-    <p class="login-sub">推進メンバー用です。「この活動の目的」「活動状況」「自動化したい業務を登録」「月次アンケート」「業務マップ（人の名前なし）」はログインなしで使えます。</p>
+    <p class="login-sub">推進メンバー用です。「活動目的」「活動状況」「自動化したい業務を登録」「月次アンケート」「業務マップ（人の名前なし）」はログインなしで使えます。</p>
     {% if error %}<div class="alert alert-danger py-2 small">{{ error }}</div>{% endif %}
     <form method="post" action="{{ url_for('auth.login') }}">
       <input type="hidden" name="next" value="{{ next }}">
@@ -9513,7 +9675,7 @@ TEMPLATES = {
     <div class="collapse navbar-collapse" id="nav">
       {% set bp = request.blueprint %}
       <ul class="navbar-nav me-auto">
-        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'main.purpose' %}active{% endif %}" href="{{ url_for('main.purpose') }}">この活動の目的</a></li>
+        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'main.purpose' %}active{% endif %}" href="{{ url_for('main.purpose') }}">活動目的</a></li>
         <li class="nav-item"><a class="nav-link {% if bp == 'board' %}active{% endif %}" href="{{ url_for('board.index') }}">活動状況</a></li>
         <li class="nav-item"><a class="nav-link {% if bp == 'survey' %}active{% endif %}" href="{{ url_for('survey.index') }}">自動化したい業務を登録</a></li>
         <li class="nav-item"><a class="nav-link {% if request.endpoint in ('monthly.form', 'monthly.done') %}active{% endif %}" href="{{ url_for('monthly.form') }}">月次アンケート</a></li>
@@ -11995,35 +12157,40 @@ TEMPLATES = {
 {% endblock %}
 ''',
     'purpose.html': r'''{% extends "base.html" %}
-{% block title %}この活動の目的{% endblock %}
+{% block title %}活動目的{% endblock %}
+{% macro lines(items) %}{% for line in items %}{{ line }}{% if not loop.last %}<br>{% endif %}{% endfor %}{% endmacro %}
 {% block content %}
 <article class="pv">
   <header class="pv-hero">
-    <h1 class="pv-eyebrow">この活動の目的</h1>
-    <p class="pv-headline"><span class="pv-nb">わずらわしい</span><span class="pv-nb">定型業務を、</span><br><span class="pv-grad">ぜんぶ自動化する。</span></p>
-    <p class="pv-sub">人がやらなくていい仕事をなくし、人員生産性を上げる。</p>
+    <h1 class="pv-kicker">活動目的</h1>
+    {% if p.headline or p.accent %}<p class="pv-headline">{{ p.headline }}{% if p.headline and p.accent %}<br>{% endif %}{% if p.accent %}<span class="pv-grad">{{ p.accent }}</span>{% endif %}</p>{% endif %}
+    {% if p.lead %}<p class="pv-sub">{{ p.lead }}</p>{% endif %}
   </header>
-  <section class="pv-chapter">
-    <span class="pv-no" aria-hidden="true">01</span>
-    <div class="pv-body">
-      <h2 class="pv-title">まずは、時間をあける。</h2>
-      <p class="pv-text">改善は、主業務がきちんとこなせてこそ。<br>だから最初に、いそがしいみなさんの時間をつくる。</p>
-      <div class="pv-links">
-        <a class="pv-link is-primary" href="{{ url_for('survey.index') }}">自動化したい業務を登録する<i class="bi bi-arrow-right" aria-hidden="true"></i></a>
-        <a class="pv-link" href="{{ url_for('board.index') }}">自動化の状況を見る<i class="bi bi-arrow-right" aria-hidden="true"></i></a>
+  {% if p.vision_lines or p.vision_text_lines %}
+  <section class="pv-vision" aria-labelledby="pv-vision-h">
+    <h2 class="pv-kicker" id="pv-vision-h">目指す姿</h2>
+    {% if p.vision_lines %}<p class="pv-vision-title">{{ lines(p.vision_lines) }}</p>{% endif %}
+    {% if p.vision_text_lines %}<p class="pv-vision-text">{{ lines(p.vision_text_lines) }}</p>{% endif %}
+  </section>
+  {% endif %}
+  {% if p.chapters %}
+  <section class="pv-steps" aria-labelledby="pv-steps-h">
+    <h2 class="pv-kicker" id="pv-steps-h">そのために、やること</h2>
+    {% for ch in p.chapters %}
+    <div class="pv-chapter">
+      <span class="pv-no" aria-hidden="true">{{ "%02d"|format(loop.index) }}</span>
+      <div class="pv-body">
+        {% if ch.title %}<h3 class="pv-title">{{ ch.title }}</h3>{% endif %}
+        {% if ch.lines %}<p class="pv-text">{{ lines(ch.lines) }}</p>{% endif %}
+        {% if ch.links %}<div class="pv-links">
+          {% for ln in ch.links %}<a class="pv-link{% if ln.primary %} is-primary{% endif %}" href="{{ ln.href }}">{{ ln.label }}<i class="bi bi-arrow-right" aria-hidden="true"></i></a>
+          {% endfor %}</div>{% endif %}
       </div>
     </div>
+    {% endfor %}
   </section>
-  <section class="pv-chapter">
-    <span class="pv-no" aria-hidden="true">02</span>
-    <div class="pv-body">
-      <h2 class="pv-title">つながりを、見える化する。</h2>
-      <p class="pv-text">個々の改善が積み重なり、業務全体のつながりはブラックボックスに。<br>見えなければ、改善は点で終わる。<br>みなさんの仕事が、最後にどこへつながるのか。製造部の全体像を描く。</p>
-      <div class="pv-links">
-        <a class="pv-link" href="{{ url_for('bizmap.index') }}">製造部の業務マップを見る<i class="bi bi-arrow-right" aria-hidden="true"></i></a>
-      </div>
-    </div>
-  </section>
+  {% endif %}
+  {% if p.closing %}<p class="pv-closing"><span>{{ p.closing }}</span></p>{% endif %}
 </article>
 {% endblock %}
 ''',
@@ -14621,17 +14788,24 @@ summary { transition: color 0.15s ease; }
 .qe-orig:empty { display: none; }
 @media (max-width: 575.98px) { .qe-q.qe-sub { margin-left: 0.75rem; } .qe-choice { grid-template-columns: 1fr; } }
 /* ---- 自動化したい業務を登録（入口・AI と対話して登録・手順書を送り登録） ---- */
-/* この活動の目的: 大きな文字と余白で読ませる（カード・アイコンは使わない） */
+/* 活動目的: 大きな文字と余白で読ませる（カード・アイコンは使わない） */
 .pv { position: relative; isolation: isolate; word-break: auto-phrase; text-wrap: pretty; max-width: 60rem; margin: 0 auto; padding: clamp(1.5rem, 5vw, 4.5rem) 0 clamp(3rem, 6vw, 5rem); }
 .pv::before { content: ""; position: absolute; z-index: -1; top: 0; right: 0; width: min(40rem, 80%); height: 30rem; pointer-events: none;
   background: radial-gradient(closest-side at 65% 40%, rgba(94, 92, 230, 0.16), transparent), radial-gradient(closest-side at 35% 60%, rgba(10, 132, 255, 0.12), transparent); }
-.pv-eyebrow { display: inline-flex; align-items: center; gap: 0.75rem; margin: 0 0 1.5rem; font-size: 0.82rem; font-weight: 600; letter-spacing: 0.16em; color: var(--ui-text-2); }
-.pv-eyebrow::before { content: ""; width: 2rem; height: 2px; border-radius: 2px; background: linear-gradient(90deg, var(--c-blue), var(--c-indigo)); }
+.pv-kicker { display: flex; align-items: center; gap: 0.75rem; margin: 0 0 1.5rem; font-size: 0.82rem; font-weight: 600; letter-spacing: 0.16em; color: var(--ui-text-2); }
+.pv-kicker::before { content: ""; width: 2rem; height: 2px; border-radius: 2px; background: linear-gradient(90deg, var(--c-blue), var(--c-indigo)); }
 .pv-headline { margin: 0; font-size: clamp(2.1rem, 5.2vw, 4.25rem); font-weight: 800; line-height: 1.22; letter-spacing: -0.045em; color: var(--ui-text); }
-.pv-nb { display: inline-block; }
 .pv-grad { background: linear-gradient(100deg, #0a84ff 0%, #5e5ce6 55%, #af52de 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .pv-sub { margin: 1.75rem 0 0; font-size: clamp(1rem, 1.5vw, 1.2rem); font-weight: 500; color: var(--ui-text-2); letter-spacing: 0.01em; }
-.pv-hero { margin-bottom: clamp(3.5rem, 9vw, 7rem); }
+.pv-hero { margin-bottom: clamp(3rem, 7vw, 5rem); }
+.pv-vision { position: relative; overflow: hidden; margin-bottom: clamp(3.5rem, 8vw, 6rem); padding: clamp(2rem, 5vw, 3.75rem); border-radius: 28px; color: #fff;
+  background: radial-gradient(60% 90% at 92% 0%, rgba(94, 92, 230, 0.6), transparent 62%), radial-gradient(55% 85% at 0% 100%, rgba(10, 132, 255, 0.4), transparent 62%), #0e1020;
+  box-shadow: 0 24px 60px rgba(14, 16, 32, 0.18); }
+.pv-vision .pv-kicker { color: rgba(255, 255, 255, 0.72); }
+.pv-vision .pv-kicker::before { background: linear-gradient(90deg, #64d2ff, #bf5af2); }
+.pv-vision-title { margin: 0; font-size: clamp(1.7rem, 3.8vw, 3rem); font-weight: 800; line-height: 1.3; letter-spacing: -0.04em; }
+.pv-vision-text { margin: 1.5rem 0 0; font-size: clamp(1rem, 1.4vw, 1.15rem); line-height: 1.95; color: rgba(255, 255, 255, 0.74); }
+.pv-steps .pv-kicker { margin-bottom: 0.5rem; }
 .pv-chapter { display: grid; grid-template-columns: clamp(4.5rem, 10vw, 8rem) minmax(0, 1fr); gap: 1.5rem; padding: clamp(2rem, 4vw, 3rem) 0; border-top: 1px solid rgba(0, 0, 0, 0.08); }
 .pv-no { font-size: clamp(2.25rem, 4.5vw, 3.5rem); font-weight: 200; line-height: 1; letter-spacing: -0.04em; font-variant-numeric: tabular-nums;
   background: linear-gradient(180deg, #5e5ce6, rgba(94, 92, 230, 0.35)); -webkit-background-clip: text; background-clip: text; color: transparent; }
@@ -14649,12 +14823,18 @@ summary { transition: color 0.15s ease; }
 .pv-hero > *, .pv-chapter { animation: pv-in 0.9s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
 .pv-headline { animation-delay: 0.08s; }
 .pv-sub { animation-delay: 0.18s; }
-.pv-chapter:nth-of-type(1) { animation-delay: 0.3s; }
-.pv-chapter:nth-of-type(2) { animation-delay: 0.42s; }
+.pv-vision, .pv-steps .pv-kicker { animation: pv-in 0.9s 0.28s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
+.pv-chapter:nth-of-type(1) { animation-delay: 0.4s; }
+.pv-chapter:nth-of-type(2) { animation-delay: 0.52s; }
+.pv-chapter:nth-of-type(3) { animation-delay: 0.64s; }
+.pv-closing { margin: 0; padding: clamp(3rem, 7vw, 5.5rem) 0 0; border-top: 1px solid rgba(0, 0, 0, 0.08); text-align: center; font-size: clamp(1.5rem, 3.4vw, 2.5rem); font-weight: 800; line-height: 1.35; letter-spacing: -0.04em;
+  animation: pv-in 0.9s 0.6s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
+.pv-closing span { background: linear-gradient(100deg, #0a84ff, #5e5ce6 55%, #af52de); -webkit-background-clip: text; background-clip: text; color: transparent; }
 @keyframes pv-in { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
 @media (max-width: 767.98px) {
   .pv-chapter { grid-template-columns: 1fr; gap: 0.75rem; }
   .pv-text br { display: none; }
+  .pv-vision { border-radius: 20px; }
 }
 .rq { margin: 0 auto; }
 .rq-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem 1.5rem; margin-bottom: 1rem; }
@@ -14709,14 +14889,14 @@ summary { transition: color 0.15s ease; }
   .nav-admin { margin-left: 0.25rem; }
   .nav-sep { margin: 0 0.25rem; }
 }
-/* 管理者のタブも並ぶとき（ログイン中）は、ナビが1段に収まるように、1600px 未満では詰め、1340px 未満ではプロジェクト名を隠す（左上の「0」で戻れる） */
+/* 管理者のタブも並ぶとき（ログイン中）は、ナビが1段に収まるように、1600px 未満では詰め、1300px 未満ではプロジェクト名を隠す（左上の「0」で戻れる） */
 @media (min-width: 1400px) and (max-width: 1599.98px) {
   .app-nav:has(.nav-link-admin) .navbar-nav .nav-link { font-size: 0.8rem; padding: 0.35rem 0.26rem; }
   .app-nav:has(.nav-link-admin) .navbar-brand { font-size: 0.92rem; margin-right: 0.5rem; }
   .app-nav:has(.nav-link-admin) .nav-admin { margin-left: 0.25rem; }
   .app-nav:has(.nav-link-admin) .nav-sep { margin: 0 0.25rem; }
 }
-@media (min-width: 1200px) and (max-width: 1339.98px) {
+@media (min-width: 1200px) and (max-width: 1299.98px) {
   .app-nav:has(.nav-link-admin) .brand-text { display: none; }
 }
 @media (max-width: 1199.98px) {
