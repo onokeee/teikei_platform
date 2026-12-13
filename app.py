@@ -26,7 +26,7 @@ from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid
 from types import SimpleNamespace as _NS
 
-from flask import Blueprint, Flask, Response, abort, current_app, flash, g, has_request_context, jsonify, redirect, render_template, request, session, url_for
+from flask import Blueprint, Flask, Request, Response, abort, current_app, flash, g, has_request_context, jsonify, redirect, render_template, request, session, url_for
 from flask_sqlalchemy import SQLAlchemy
 from jinja2 import DictLoader
 from markupsafe import Markup
@@ -6168,7 +6168,7 @@ def logout():
 # ===== メール送信（SMTP）: 「手順書を送り登録」を推進メンバーへ届ける =====
 # 作りは AIワークハブのメール設定と同じ: config.py の値が初期値で、管理 → メール設定 で保存した値を上に重ねる。
 # 社内リレー（ポート25・暗号化なし・認証なし）が前提。暗号化と認証は config.py だけで決める（画面には出さない）。
-# テスト送信モード（既定）のあいだは送らず、instance/mail_outbox に .eml で残す（送られた手順書をなくさないため）。
+# テスト送信モード（既定）のあいだは送らず、instance/mail_outbox に本文だけを .eml で残す。手順書（添付）はサーバーに保存しない。
 EMAIL_RE = re.compile(r"^[^@\s,;:<>\"]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 MAIL_SECURITY_LABELS = {"none": "暗号化なし", "starttls": "STARTTLS", "ssl": "SSL"}
 MAIL_SETTING_KEYS = ("host", "port", "timeout", "sender", "sender_name", "body_header", "show_sender", "request_to", "dry_run")
@@ -6326,8 +6326,11 @@ def _save_outbox(msg):
     return mail_outbox_label() + "/" + name
 
 
+DRY_RUN_ATTACH_NOTE = "（テスト送信モードのため、メールは送っていません。添付の手順書はサーバーに保存していません）"
+
+
 def send_mail(kind, subject, body, attachments=(), sender_line=""):
-    """送る（テスト送信モードなら .eml に残す）。送れないときは MailError。結果は送信の記録に残す"""
+    """送る（テスト送信モードなら送らずに本文だけ .eml に残し、添付は保存しない）。送れないときは MailError。結果は送信の記録に残す"""
     s = mail_settings()
     record = {"at": datetime.now().strftime("%Y/%m/%d %H:%M"), "kind": kind, "subject": subject,
               "attachments": [a["filename"] for a in attachments], "dry_run": s.dry_run, "ok": False, "message": ""}
@@ -6335,10 +6338,11 @@ def send_mail(kind, subject, body, attachments=(), sender_line=""):
         problems = mail_problems(s)
         if problems:
             raise MailError("／".join(problems))
-        msg = build_mail(subject, body, attachments, sender_line, s)
-        if s.dry_run:
-            record["message"] = "テスト送信モードのため送らず、" + _save_outbox(msg) + " に残しました"
+        if s.dry_run:  # 手順書（添付）はサーバーのディスクに書かない。本文の一覧にファイル名と大きさだけ残る
+            kept = build_mail(subject, body + ("\n\n" + DRY_RUN_ATTACH_NOTE if attachments else ""), (), sender_line, s)
+            record["message"] = "テスト送信モードのため送らず、" + _save_outbox(kept) + " に本文だけ残しました"
         else:
+            msg = build_mail(subject, body, attachments, sender_line, s)
             try:
                 server = _mail_connect(s)
             except Exception as e:
@@ -6390,7 +6394,7 @@ def mail_status_text(s=None):
     if problems:
         return "未設定です（" + "／".join(problems) + "）。そろうと、「手順書を送り登録」を使えます"
     if s.dry_run:
-        return f"テスト送信モードです。手順書はメールで送らず、{mail_outbox_label()} に .eml で残します（送り先 {len(s.to)} 件）"
+        return f"テスト送信モードです。メールは送らず、本文だけを {mail_outbox_label()} に .eml で残します（手順書は保存しません。送り先 {len(s.to)} 件）"
     return f"手順書は {len(s.to)} 件の送り先にメールで届きます（{s.host}:{s.port}）"
 
 
@@ -9142,7 +9146,7 @@ TEMPLATES = {
 
   <div class="card mb-3"><div class="card-body">
     <h5 class="card-title">送信のしかた</h5>
-    <div class="form-check"><input class="form-check-input" type="checkbox" id="mail-dry-run" name="dry_run" value="1"{% if m.dry_run %} checked{% endif %}><label class="form-check-label" for="mail-dry-run">テスト送信モード（送らずに .eml で残す）</label>{{ C.tip("残す場所: " ~ outbox ~ "。.eml は Outlook で開けます。本番の送信サーバーを入れて、「送り先にテストメールを送る」で届くのを確かめてから外してください。") }}</div>
+    <div class="form-check"><input class="form-check-input" type="checkbox" id="mail-dry-run" name="dry_run" value="1"{% if m.dry_run %} checked{% endif %}><label class="form-check-label" for="mail-dry-run">テスト送信モード（送らずに本文だけ .eml で残す）</label>{{ C.tip("残す場所: " ~ outbox ~ "。手順書（添付）は保存しません。.eml は Outlook で開けます。本番の送信サーバーを入れて、「送り先にテストメールを送る」で届くのを確かめてから外してください。") }}</div>
   </div></div>
 
   <div class="d-flex flex-wrap gap-2 mb-3">
@@ -15220,7 +15224,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
         }
         return;
       }
-      $("rq-doc-done-note").textContent = j.dry_run ? "（いまはテスト送信モードのため、メールは送らずサーバーに残しました）" : "";
+      $("rq-doc-done-note").textContent = j.dry_run ? "（いまはテスト送信モードのため、メールは送っていません。手順書も保存していません）" : "";
       $("rq-doc-done-note").classList.toggle("d-none", !j.dry_run);
       docBox.classList.add("d-none");
       docDoneBox.classList.remove("d-none");
@@ -15953,8 +15957,17 @@ def _persistent_secret(instance_path):
         f.write(value)
     return value
 
+class MemoryRequest(Request):
+    """受け取ったファイルはメモリーの中だけで扱う（手順書をサーバーのディスクに書かないため）。
+    Werkzeug は 500KB を超えると OS の一時フォルダーに書くので、それをしない。大きさは MAX_CONTENT_LENGTH と手順書の上限で抑えている"""
+
+    def _get_file_stream(self, total_content_length, content_type, filename=None, content_length=None):
+        return io.BytesIO()
+
+
 def create_app(test_config=None):
     app = Flask(__name__, static_folder=None, instance_path=os.path.join(BASE_DIR, "instance"))
+    app.request_class = MemoryRequest
     os.makedirs(app.instance_path, exist_ok=True)
     app.jinja_loader = DictLoader(TEMPLATES)
 
