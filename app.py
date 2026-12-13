@@ -6165,7 +6165,7 @@ def logout():
     flash("ログアウトしました。", "secondary")
     return redirect(url_for("board.index"))
 
-# ===== メール送信（SMTP）: 「手順書を送り登録する」を推進メンバーへ届ける =====
+# ===== メール送信（SMTP）: 「手順書を送り登録」を推進メンバーへ届ける =====
 # 作りは AIワークハブのメール設定と同じ: config.py の値が初期値で、管理 → メール設定 で保存した値を上に重ねる。
 # 社内リレー（ポート25・暗号化なし・認証なし）が前提。暗号化と認証は config.py だけで決める（画面には出さない）。
 # テスト送信モード（既定）のあいだは送らず、instance/mail_outbox に .eml で残す（送られた手順書をなくさないため）。
@@ -6388,7 +6388,7 @@ def mail_status_text(s=None):
     s = s or mail_settings()
     problems = mail_problems(s)
     if problems:
-        return "未設定です（" + "／".join(problems) + "）。そろうと、「手順書を送り登録する」を使えます"
+        return "未設定です（" + "／".join(problems) + "）。そろうと、「手順書を送り登録」を使えます"
     if s.dry_run:
         return f"テスト送信モードです。手順書はメールで送らず、{mail_outbox_label()} に .eml で残します（送り先 {len(s.to)} 件）"
     return f"手順書は {len(s.to)} 件の送り先にメールで届きます（{s.host}:{s.port}）"
@@ -6471,7 +6471,7 @@ def ai_suggest():
         flash(f"AIが {len(result)} 件の提案を生成しました。", "success")
     return redirect(url_for("main.index"))
 
-# ===== 画面: 自動化したい業務を登録（入口・AI と対話して登録する・手順書を送り登録する・JSON API） =====
+# ===== 画面: 自動化したい業務を登録（入口・AI と対話して登録・手順書を送り登録・JSON API） =====
 bp_survey = Blueprint("survey", __name__, url_prefix="/survey")
 
 
@@ -6614,7 +6614,7 @@ def _options():
     }
 
 def _doc_options():
-    """「手順書を送り登録する」を使えるときだけ、添付の上限を返す（メールを送れない設定なら None）"""
+    """「手順書を送り登録」を使えるときだけ、添付の上限を返す（メールを送れない設定なら None）"""
     s = mail_settings()
     return None if mail_problems(s) else {"max_mb": s.max_mb, "max_files": DOC_MAX_FILES}
 
@@ -6628,14 +6628,14 @@ def _entry_query():
 
 @bp_survey.route("/")
 def index():
-    """入口: 「AI と対話して登録する」と「手順書を送り登録する」を大きく出して選んでもらう"""
+    """入口: 「AI と対話して登録」と「手順書を送り登録」を大きく出して選んでもらう"""
     q = _entry_query()
-    if q:  # 月次アンケートの続き・前に送った手順書のメールのリンクは、そのまま AI と対話して登録する画面へ
+    if q:  # 月次アンケートの続き・前に送った手順書のメールのリンクは、そのまま「AI と対話して登録」の画面へ
         return redirect(url_for("survey.ai_page", **q))
     return render_template("survey/choose.html", doc=_doc_options())
 
 def _render_form(mode):
-    """mode: ai（AI と対話して登録する）／doc（手順書を送り登録する）。基本情報は同じ欄を使う"""
+    """mode: ai（AI と対話して登録）／doc（手順書を送り登録）。基本情報は同じ欄を使う"""
     emp, task, src, m = _entry_args()
     session.pop("respondent_id", None)
     monthly = _monthly_context(emp, src, m) if mode == "ai" else None
@@ -7048,7 +7048,7 @@ def api_task_create():
     return jsonify({"success": True, "task": _task_json(task), "first_impression": task.ai_extra_dict.get("first_impression") or "", "plan": start_plan().get(task.id), **_state(r)})
 
 
-# ----- API: 手順書を送り登録する（メールで推進メンバーへ。AI は呼ばない） -----
+# ----- API: 手順書を送り登録（メールで推進メンバーへ。AI は呼ばない） -----
 def _clean_filename(name):
     name = os.path.basename(str(name or "").replace("\\", "/")).strip()
     name = re.sub(r'[\x00-\x1f\x7f"]', "", name)[:150].strip()
@@ -7100,7 +7100,7 @@ def api_procedure():
     name = r.name or ""
     pattern = (r.work_pattern or "") + (f"（{r.shift_team}）" if r.shift_team else "")
     lines = [
-        "「手順書を送り登録する」から依頼が届きました。",
+        "「手順書を送り登録」から依頼が届きました。",
         "添付の手順書から手順を抜き出して、「自動化したい業務を登録」で登録してください。",
         "",
         "■ 依頼した人",
@@ -7727,7 +7727,7 @@ def mail_test_send():
     user = session.get("user") or {}
     body = "\n".join([
         "これは 管理 → メール設定 から送ったテストメールです。",
-        "このメールが届けば、「手順書を送り登録する」の依頼もここに届きます。",
+        "このメールが届けば、「手順書を送り登録」の依頼もここに届きます。",
         "",
         f"送信サーバー: {s.host or '（なし）'}:{s.port}（{mail_security_label(s)}）",
         "送った日時: " + datetime.now().strftime("%Y/%m/%d %H:%M"),
@@ -9105,7 +9105,7 @@ TEMPLATES = {
   <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">管理</a></li>
   <li class="breadcrumb-item active">メール設定</li>
 </ol></nav>
-<h2 class="mb-3">メール設定{{ C.tip("「手順書を送り登録する」で送られた手順書を、推進メンバーへメールで届けます。config.py の SMTP_〜・MAIL_〜 が初期値で、ここで保存した値が優先されます。保存するとすぐ効きます（再起動は不要）。") }}</h2>
+<h2 class="mb-3">メール設定{{ C.tip("「手順書を送り登録」で送られた手順書を、推進メンバーへメールで届けます。config.py の SMTP_〜・MAIL_〜 が初期値で、ここで保存した値が優先されます。保存するとすぐ効きます（再起動は不要）。") }}</h2>
 <p class="mb-3{% if problems %} text-danger{% endif %}" id="mail-status">{{ status }}</p>
 <form method="post" action="{{ url_for('admin.save_mail') }}" autocomplete="off">
   <div class="card mb-3"><div class="card-body">
@@ -9136,7 +9136,7 @@ TEMPLATES = {
   </div></div>
 
   <div class="card mb-3"><div class="card-body">
-    <h5 class="card-title">手順書の送り先{{ C.tip("「手順書を送り登録する」の依頼が届くアドレス（推進メンバー）。1行に1件。") }}</h5>
+    <h5 class="card-title">手順書の送り先{{ C.tip("「手順書を送り登録」の依頼が届くアドレス（推進メンバー）。1行に1件。") }}</h5>
     <textarea class="form-control form-control-sm" id="mail-request-to" name="request_to" rows="3" placeholder="例: kaizen-team@example.co.jp">{{ m.to|join("\n") }}</textarea>
   </div></div>
 
@@ -9376,7 +9376,7 @@ TEMPLATES = {
     </div></div>
 
     <div class="card mb-3"><div class="card-body">
-      <h5 class="card-title">メール（手順書の送り先）{{ C.tip("「手順書を送り登録する」で送られた手順書を、推進メンバーへメールで届けます。") }}</h5>
+      <h5 class="card-title">メール（手順書の送り先）{{ C.tip("「手順書を送り登録」で送られた手順書を、推進メンバーへメールで届けます。") }}</h5>
       <p class="small mb-2">{{ mail_status }}</p>
       <a class="btn btn-sm btn-outline-primary" href="{{ url_for('admin.mail_page') }}"><i class="bi bi-envelope"></i> メール設定</a>
     </div></div>
@@ -11788,8 +11788,8 @@ TEMPLATES = {
 {%- endmacro %}
 ''',
     'survey/index.html': r'''{% extends "base.html" %}
-{# mode: ai（AI と対話して登録する）／doc（手順書を送り登録する）。基本情報の欄と survey.js は同じものを使う #}
-{% block title %}{{ "手順書を送り登録する" if mode == "doc" else "自動化したい業務を登録" }}{% endblock %}
+{# mode: ai（AI と対話して登録）／doc（手順書を送り登録）。基本情報の欄と survey.js は同じものを使う #}
+{% block title %}{{ "手順書を送り登録" if mode == "doc" else "自動化したい業務を登録" }}{% endblock %}
 {% macro pill_fields(prefix) -%}
 <div class="rq-field" data-key="frequency"><div class="rq-label"><span>頻度</span><span class="rq-req">必須</span></div><div class="rq-pills" id="{{ prefix }}frequency"></div><div class="rq-err"></div></div>
         <div class="rq-field" data-key="duration"><div class="rq-label"><span>1回の時間</span><span class="rq-req">必須</span></div><div class="rq-pills" id="{{ prefix }}duration"></div><div class="rq-err"></div></div>
@@ -11800,7 +11800,7 @@ TEMPLATES = {
 <div class="rq" id="rq">
   <div class="rq-top">
     {% if mode == "doc" %}
-    <h1 class="rq-title">手順書を送り登録する{{ C.tip("手順書（Word・Excel・PowerPoint・PDF・写真など）を送ると、受け取った推進メンバーが手順書から手順を抜き出して、この業務を登録します。AI とは話しません。") }}</h1>
+    <h1 class="rq-title">手順書を送り登録{{ C.tip("手順書（Word・Excel・PowerPoint・PDF・写真など）を送ると、受け取った推進メンバーが手順書から手順を抜き出して、この業務を登録します。AI とは話しません。") }}</h1>
     {% else %}
     <h1 class="rq-title">自動化したい業務を登録</h1>
     <div class="rq-intro">
@@ -11984,19 +11984,22 @@ TEMPLATES = {
 {% macro way(kind, icon, title, text, href, off="", fix=none) -%}
 {% if off %}<div class="rq-way is-{{ kind }} is-off" aria-disabled="true">{% else %}<a class="rq-way is-{{ kind }}" href="{{ href }}">{% endif %}
   <span class="rq-way-icon" aria-hidden="true"><i class="bi {{ icon }}"></i></span>
-  <span class="rq-way-title">{{ title }}</span>
-  <span class="rq-way-text">{{ text }}</span>
-  {% if off %}<span class="rq-way-off">{{ off }}{% if fix %} <a href="{{ fix[1] }}">{{ fix[0] }}</a>{% endif %}</span>{% else %}<span class="rq-way-go" aria-hidden="true"><i class="bi bi-arrow-right"></i></span>{% endif %}
+  <span class="rq-way-body">
+    <span class="rq-way-title">{{ title }}</span>
+    <span class="rq-way-text">{{ text }}</span>
+    {% if off %}<span class="rq-way-off">{{ off }}{% if fix %} <a href="{{ fix[1] }}">{{ fix[0] }}</a>{% endif %}</span>{% endif %}
+  </span>
+  {% if not off %}<span class="rq-way-go" aria-hidden="true"><i class="bi bi-arrow-right"></i></span>{% endif %}
 {% if off %}</div>{% else %}</a>{% endif %}
 {%- endmacro %}
 {% block content %}
 <div class="rq rq-choose">
   <div class="rq-top"><h1 class="rq-title">自動化したい業務を登録</h1></div>
   <div class="rq-ways">
-    {{ way("ai", "bi-chat-dots", "AI と対話して登録する", "手順書がなくても、AI と対話すると、自動化に必要な情報がまとまり登録できます", url_for("survey.ai_page"),
+    {{ way("ai", "bi-chat-dots", "AI と対話して登録", "手順書がなくても、AI と対話すると、自動化に必要な情報がまとまり登録できます", url_for("survey.ai_page"),
            "" if ai_enabled else ("AI の設定がまだのため、いまは使えません。" if current_user else "いまは AI の聞き取りを使えません。改善チームに連絡してください"),
            ("管理を開く", url_for("admin.index")) if current_user else none) }}
-    {{ way("doc", "bi-file-earmark-arrow-up", "手順書を送り登録する", "手順書がある方は、こちらで簡単に登録できます。受け取った推進メンバーが登録します", url_for("survey.doc_page"),
+    {{ way("doc", "bi-file-earmark-arrow-up", "手順書を送り登録", "手順書がある方は、こちらで簡単に登録できます。受け取った推進メンバーが登録します", url_for("survey.doc_page"),
            "" if doc else ("メールの設定がまだのため、いまは使えません。" if current_user else "いまは手順書を送れません。推進メンバーに知らせてください"),
            ("メール設定を開く", url_for("admin.mail_page")) if current_user else none) }}
   </div>
@@ -14568,7 +14571,7 @@ summary { transition: color 0.15s ease; }
 .qe-orig { grid-column: 1 / -1; font-size: 0.8rem; color: var(--ui-text-2); }
 .qe-orig:empty { display: none; }
 @media (max-width: 575.98px) { .qe-q.qe-sub { margin-left: 0.75rem; } .qe-choice { grid-template-columns: 1fr; } }
-/* ---- 自動化したい業務を登録（入口・AI と対話して登録する・手順書を送り登録する） ---- */
+/* ---- 自動化したい業務を登録（入口・AI と対話して登録・手順書を送り登録） ---- */
 .rq { margin: 0 auto; }
 .rq-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem 1.5rem; margin-bottom: 1rem; }
 .rq-title { font-size: 1.6rem; margin: 0; }
@@ -14674,7 +14677,7 @@ summary { transition: color 0.15s ease; }
 .fe-shape-doc.fe-cls-dupout .fe-text { transform: none; }
 .fe-cls-dupout .fe-shape-bg path { stroke-dasharray: 6 3; }
 
-/* ---- 自動化したい業務を登録: 業務の選択・月次アンケートからの続き・手順書を送り登録する・AI との聞き取り・流れ図の手直し ---- */
+/* ---- 自動化したい業務を登録: 業務の選択・月次アンケートからの続き・手順書を送り登録・AI との聞き取り・流れ図の手直し ---- */
 .rq-intro { flex: 1 1 100%; }
 .rq-lead { margin: 0.25rem 0 0; font-size: 1.05rem; font-weight: 600; }
 .rq-sub { margin: 0.2rem 0 0; font-size: 0.9rem; color: var(--ui-text-2); }
@@ -14710,29 +14713,37 @@ summary { transition: color 0.15s ease; }
 .mq-next-tasks { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.15rem 0.9rem; margin-bottom: 0.6rem; font-size: 0.92rem; }
 .mq-next-tasks span::before { content: "・"; color: var(--ui-text-2); }
 .rq-pick-row { display: flex; gap: 0.5rem; }
-/* 入口: 「AI と対話して登録する」と「手順書を送り登録する」の大きなボタン */
-.rq-ways { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.25rem; }
-.rq-way { position: relative; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 0.85rem; min-height: clamp(16rem, 46vh, 26rem); padding: 2.5rem 2.5rem 2.25rem; border-radius: var(--ui-radius); background: var(--ui-surface); box-shadow: var(--ui-shadow), inset 0 0 0 1px rgba(0, 0, 0, 0.025); color: var(--ui-text); text-decoration: none; transition: transform 0.15s ease, box-shadow 0.15s ease; }
-a.rq-way:hover { transform: translateY(-3px); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.1), inset 0 0 0 2px var(--ui-accent); color: var(--ui-text); text-decoration: none; }
-a.rq-way.is-doc:hover { box-shadow: 0 10px 30px rgba(0, 0, 0, 0.1), inset 0 0 0 2px var(--ui-green); }
-a.rq-way:focus-visible { outline: none; box-shadow: var(--ui-shadow), 0 0 0 4px rgba(0, 113, 227, 0.3); }
-.rq-way-icon { display: inline-flex; align-items: center; justify-content: center; width: 5rem; height: 5rem; border-radius: 1.35rem; color: #fff; font-size: 2.5rem; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12); }
+/* 入口: 「AI と対話して登録」と「手順書を送り登録」の大きなボタン。見出しの下の残りの高さの上下の真ん中に置く */
+body:has(.rq-choose) { display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
+body:has(.rq-choose) > main { flex: 1 0 auto; display: flex; flex-direction: column; }
+.rq-choose { flex: 1 0 auto; display: flex; flex-direction: column; }
+.rq-choose .rq-ways { margin-block: auto; padding-bottom: 1.5rem; }
+.rq-ways { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem; }
+/* ボタンの形: 色の枠・下の厚み（押すと沈む）・アイコンと文字と矢印を横に並べて上下の真ん中に */
+.rq-way { --way: var(--ui-accent); --way-line: #a9cbf6; --way-edge: #a6c6ee; --way-soft: #f1f7ff; position: relative; display: flex; align-items: center; gap: 1.6rem; min-height: clamp(10rem, 26vh, 15rem); padding: 1.75rem 2rem; border: 2px solid var(--way-line); border-radius: var(--ui-radius); background: linear-gradient(180deg, #fff 0%, var(--way-soft) 100%); box-shadow: 0 5px 0 var(--way-edge), 0 12px 26px rgba(0, 0, 0, 0.08); color: var(--ui-text); text-decoration: none; transition: transform 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease; }
+.rq-way.is-doc { --way: var(--ui-green); --way-line: #a6d9b4; --way-edge: #a4d4b1; --way-soft: #effaf2; }
+a.rq-way:hover { transform: translateY(-2px); border-color: var(--way); box-shadow: 0 7px 0 var(--way-edge), 0 18px 34px rgba(0, 0, 0, 0.12); color: var(--ui-text); text-decoration: none; }
+a.rq-way:active { transform: translateY(4px); box-shadow: 0 1px 0 var(--way-edge), 0 4px 10px rgba(0, 0, 0, 0.08); }
+a.rq-way:focus-visible { outline: none; box-shadow: 0 5px 0 var(--way-edge), 0 0 0 4px rgba(0, 113, 227, 0.3); }
+.rq-way-icon { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 5rem; height: 5rem; border-radius: 1.35rem; color: #fff; font-size: 2.5rem; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12); }
 .rq-way.is-ai .rq-way-icon { background: linear-gradient(135deg, #0a84ff, #4da3ff); }
 .rq-way.is-doc .rq-way-icon { background: linear-gradient(135deg, #28b24a, #34c759); }
+.rq-way-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 0.45rem; }
 .rq-way-title { font-size: 1.85rem; font-weight: 700; letter-spacing: -0.02em; line-height: 1.3; }
 .rq-way-text { color: var(--ui-text-2); font-size: 1.1rem; line-height: 1.65; }
-.rq-way-go { position: absolute; top: 2rem; right: 2rem; display: inline-flex; align-items: center; justify-content: center; width: 3rem; height: 3rem; border-radius: 50%; background: var(--ui-fill); color: var(--ui-text-2); font-size: 1.4rem; transition: background 0.15s, color 0.15s, transform 0.15s; }
-a.rq-way.is-ai:hover .rq-way-go { background: var(--ui-accent); color: #fff; transform: translateX(3px); }
-a.rq-way.is-doc:hover .rq-way-go { background: var(--ui-green); color: #fff; transform: translateX(3px); }
+.rq-way-go { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 3.25rem; height: 3.25rem; border-radius: 50%; background: var(--way); color: #fff; font-size: 1.5rem; box-shadow: 0 3px 8px rgba(0, 0, 0, 0.18); transition: transform 0.12s; }
+a.rq-way:hover .rq-way-go { transform: translateX(4px); }
+.rq-way.is-off { --way-line: var(--ui-line); background: var(--ui-surface); box-shadow: none; cursor: not-allowed; }
 .rq-way.is-off .rq-way-icon { filter: grayscale(1); opacity: 0.45; }
 .rq-way.is-off .rq-way-title, .rq-way.is-off .rq-way-text { opacity: 0.55; }
-.rq-way-off { margin-top: 0.35rem; font-size: 0.9rem; color: var(--ui-yellow-text); background: var(--ui-yellow-soft); border-radius: var(--ui-radius-sm); padding: 0.45rem 0.75rem; }
+.rq-way-off { margin-top: 0.35rem; font-size: 0.9rem; color: var(--ui-yellow-text); background: var(--ui-yellow-soft); border-radius: var(--ui-radius-sm); padding: 0.45rem 0.75rem; cursor: auto; }
 @media (max-width: 767.98px) {
-  .rq-ways { grid-template-columns: 1fr; gap: 1rem; }
-  .rq-way { min-height: 0; padding: 1.5rem 1.35rem; }
-  .rq-way-icon { width: 3.25rem; height: 3.25rem; font-size: 1.6rem; }
+  .rq-ways { grid-template-columns: 1fr; gap: 1.1rem; }
+  .rq-way { min-height: 0; gap: 1rem; padding: 1.25rem 1.1rem; }
+  .rq-way-icon { width: 3.25rem; height: 3.25rem; font-size: 1.6rem; border-radius: 0.95rem; }
   .rq-way-title { font-size: 1.3rem; }
-  .rq-way-go { top: 1.4rem; right: 1.25rem; }
+  .rq-way-text { font-size: 0.95rem; }
+  .rq-way-go { width: 2.5rem; height: 2.5rem; font-size: 1.2rem; }
 }
 .rq-drop { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.3rem; padding: 1.1rem; margin: 0; border: 2px dashed var(--ui-line); border-radius: var(--ui-radius-sm); background: var(--ui-fill); color: var(--ui-text-2); cursor: pointer; text-align: center; transition: border-color 0.15s, background 0.15s; }
 .rq-drop:hover, .rq-drop.is-over { border-color: var(--ui-accent); background: var(--ui-accent-soft); color: var(--ui-accent-text); }
@@ -14844,7 +14855,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   var O = JSON.parse(document.getElementById("rq-options").textContent);
   var S = JSON.parse(document.getElementById("rq-state").textContent);
   var CFG = window.RQ_CONFIG || { api: {} };
-  var AI = CFG.mode !== "doc";  // 手順書を送り登録する画面（doc）には、AI の聞き取りの部品がない
+  var AI = CFG.mode !== "doc";  // 「手順書を送り登録」の画面（doc）には、AI の聞き取りの部品がない
   var toastTimer = null, timers = {}, renderSeq = 0;
   if (window.mermaid) mermaid.initialize({ startOnLoad: false, securityLevel: "loose", theme: "neutral", fontFamily: "inherit", flowchart: { htmlLabels: true, curve: "basis", nodeSpacing: 22, rankSpacing: 36, padding: 6, wrappingWidth: 1000 } });
 
@@ -14977,7 +14988,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     var on = patWrap.querySelector("select").value === O.shift_pattern;
     teamWrap.classList.toggle("d-none", !on);
     if (!on) { teamWrap.querySelector("select").value = ""; clearError(teamWrap); }
-    var docShift = $("rq-doc-shift-field");  // 手順書を送り登録する画面の「いつやりますか」も、選んでいる勤務形態で出し分ける
+    var docShift = $("rq-doc-shift-field");  // 「手順書を送り登録」の画面の「いつやりますか」も、選んでいる勤務形態で出し分ける
     if (docShift) docShift.classList.toggle("d-none", !on);
   }
   patWrap.querySelector("select").addEventListener("change", syncTeam);
@@ -15093,7 +15104,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   function empNow() { return empInput.value.trim(); }
   function shiftWork() { return !!(S.respondent && S.respondent.work_pattern === O.shift_pattern); }
 
-  // ---------- 手順書を送り登録する（別の画面。メールで推進メンバーへ。AI は使わない） ----------
+  // ---------- 手順書を送り登録（別の画面。メールで推進メンバーへ。AI は使わない） ----------
   function initDoc() {
     var docBox = $("rq-doc"), docDoneBox = $("rq-doc-done"), docFiles = [];
     function docField(key) { return docBox.querySelector('.rq-field[data-key="' + key + '"]'); }
@@ -15213,7 +15224,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     resetDoc();
   }
   if (CFG.emp) { empInput.value = CFG.emp; if (!CFG.monthly) lookupEmp(); }  // URL のユーザーID（月次アンケートの続きは startFromMonthly が確かめる）
-  if (!AI) { initDoc(); return; }  // ここから下は「AI と対話して登録する」画面だけ
+  if (!AI) { initDoc(); return; }  // ここから下は「AI と対話して登録」の画面だけ
 
   // ---------- 2. 登録する業務（AI の聞き取り） ----------
   var pickBox = $("rq-pick"), intakeBox = $("rq-intake"), finalBox = $("rq-final"), resultBox = $("rq-result");
@@ -15226,7 +15237,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     [pickBox, intakeBox, finalBox, resultBox].forEach(function (b) { b.classList.toggle("d-none", b !== box); });
   }
   function updateActions() {
-    if (!AI) return;  // 手順書を送り登録する画面には、下のボタン（聞き取りを始める・送信して完了）がない
+    if (!AI) return;  // 「手順書を送り登録」の画面には、下のボタン（聞き取りを始める・送信して完了）がない
     var picking = !pickBox.classList.contains("d-none"), done = !resultBox.classList.contains("d-none"), finishBtn = $("rq-finish");
     $("rq-start").classList.toggle("d-none", !picking);
     finishBtn.classList.toggle("d-none", !addedIds.length || !(picking || done));
@@ -15239,7 +15250,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     S.tasks = j.tasks || [];
     S.suggested = j.suggested || []; S.suggested_wants = j.suggested_wants || [];
     S.stance = j.stance || null;
-    if (!AI) return;  // 手順書を送り登録する画面には、登録した業務・候補の欄がない
+    if (!AI) return;  // 「手順書を送り登録」の画面には、登録した業務・候補の欄がない
     renderRegistered();
     renderSuggest();
   }
