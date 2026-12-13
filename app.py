@@ -390,7 +390,7 @@ class Task(db.Model):
 
     @property
     def steps_done_list(self):
-        return [int(s) for s in C.split_list(self.steps_done) if s.isdigit()]
+        return [int(s) for s in C.split_list(self.steps_done) if s.isdecimal()]
 
     @property
     def actors_list(self):
@@ -774,7 +774,7 @@ def _referenced_ids():
                 top["tasks"] = max(top["tasks"], int(ref[1:]))
     for ids in _map_written().values():
         for tid in ids if isinstance(ids, dict) else {}:
-            if str(tid).isdigit():
+            if str(tid).isdecimal():
                 top["tasks"] = max(top["tasks"], int(tid))
     return top
 
@@ -782,7 +782,7 @@ def init_id_seq():
     refs = _referenced_ids()
     for table, model in ID_SEQ_TABLES:
         stored = Setting.get(_id_seq_key(table), "0")
-        top = max(int(stored) if str(stored).isdigit() else 0, db.session.query(db.func.max(model.id)).scalar() or 0, refs[table])
+        top = max(int(stored) if str(stored).isdecimal() else 0, db.session.query(db.func.max(model.id)).scalar() or 0, refs[table])
         if str(top) != stored:
             Setting.set(_id_seq_key(table), str(top))
     db.session.commit()
@@ -1230,7 +1230,7 @@ def suggest_actions(limit=10):
     tasks = Task.query.all()
 
     for t in candidate_tasks(limit=3):
-        add("案件", f"月間 {fmt_num(t.monthly_minutes / 60, 1)} 時間の「{t.name}」を優先案件に",
+        add("案件", f"月間 {fmt_num((t.monthly_minutes or 0) / 60, 1)} 時間の「{t.name}」を優先案件に",
             f"改善希望: {t.wish or '－'}／困りごと: {'・'.join(t.pains_list) or '－'}。標準手順（アウトプット確認 → 目的 → ECRS → 自動化）で検討してください。", "cases.detail", task_id=t.id)
 
     unknown = [t for t in tasks if t.is_elimination_candidate and t.status != "完了"]
@@ -1391,7 +1391,7 @@ SURVEY_METRICS = [
     {"key": "n", "label": "回答者数", "unit": "人", "digits": 0, "better": "up", "tip": "その月度に回答した人の数（対象外の人の回答も含む）"},
     {"key": "response_rate", "label": "回答率", "unit": "%", "digits": 0, "better": "up", "tip": "回答した対象者 ÷ 対象者。対象者は人財一覧の人のうち、その月末に対象外でない人（対象者になる前の月は数えない）"},
     {"key": "has_rate", "label": "定型・定期業務あり率", "unit": "%", "digits": 0, "better": "down", "tip": "①で「ある」と答えた人 ÷ ①に答えた人"},
-    {"key": "hours_month", "label": "推計 月間時間", "unit": "h", "digits": 0, "better": "down", "tip": "1シフトあたりの時間（区分の中央値）× 20（1か月の出勤日数の目安）の合計"},
+    {"key": "hours_month", "label": "推計 月間時間", "unit": "h", "digits": 0, "better": "down", "tip": f"1シフトあたりの時間（区分の中央値）× {SHIFTS_PER_MONTH}（1か月の出勤日数の目安）の合計"},
     {"key": "hours_per_person", "label": "1人あたり 月間時間", "unit": "h", "digits": 1, "better": "down", "tip": "推計 月間時間 ÷ ①で「ある」と答えた人"},
     {"key": "decreased_rate", "label": "減った率", "unit": "%", "digits": 0, "better": "up", "tip": "先月と比べて「減った」と答えた人 ÷ その設問に答えた人"},
     {"key": "increased_rate", "label": "増えた率", "unit": "%", "digits": 0, "better": "down", "tip": "先月と比べて「増えた」と答えた人 ÷ その設問に答えた人"},
@@ -2524,6 +2524,14 @@ def _ghost_twin(sn, nodes, saved_edges, auto_edges):
     return next((x for x in nodes if x.get("source") == "auto" and x.get("type") == "work" and x["id"] in fed
                  and normalize_text(x.get("who")) in whos), None)
 
+def _set_info_roles(nodes, edges):
+    """情報の箱の役割を、見えている線から決め直す（業務が書き込む箱は「できるもの」、ほかは「取り出し元」。Diagram.derive_roles と同じ決め方）"""
+    by_id = {n["id"]: n for n in nodes}
+    made = {b for a, b in (shown_pair(e) for e in edges if e.get("type") == "info") if by_id.get(a, {}).get("cls") in TASK_CLASSES}
+    for n in nodes:
+        if n.get("type") == "info" and n.get("cls") in ("source", "output"):
+            n["cls"] = "output" if n["id"] in made else "source"
+
 def merge_graph(auto, saved):
     result = {
         "schema": 2, "nodes": [], "edges": [], "suppressed_nodes": [], "suppressed_edges": [], "view": None,
@@ -2533,6 +2541,7 @@ def merge_graph(auto, saved):
     if not saved:
         result["nodes"] = [dict(n) for n in auto["nodes"]]
         result["edges"] = [dict(e, **auto_values(e)) for e in auto["edges"]]
+        _set_info_roles(result["nodes"], result["edges"])  # 一度も保存していない図も、閲覧（derive_roles）と同じ色にする
         return result
 
     s_nodes = {n["id"]: n for n in saved.get("nodes", []) if n.get("id")}
@@ -2646,10 +2655,7 @@ def merge_graph(auto, saved):
         seen.add(m["id"])
         pairs.add((a, b))
 
-    made = {b for a, b in (shown_pair(e) for e in edges if e.get("type") == "info") if by_id.get(a, {}).get("cls") in TASK_CLASSES}
-    for n in nodes:
-        if n.get("type") == "info" and n.get("cls") in ("source", "output"):
-            n["cls"] = "output" if n["id"] in made else "source"
+    _set_info_roles(nodes, edges)
     node_marks = ("text_edited", "medium_edited", "who_edited", "color")
     edge_marks = ("label_edited", "method_edited", "handoff_edited", "reversed")
     edited = bool(sup_n or sup_e) or any(sn.get("source") == "manual" or any(sn.get(k) for k in node_marks) for sn in saved.get("nodes", [])) \
@@ -2717,7 +2723,7 @@ def _num(v):
 
 # ----- 同じものかもしれない箱（名前の書き方が少し違うだけの箱を見つけ、まとめる・別のものとして控える） -----
 def _task_id_of(node_id):
-    if not node_id or len(node_id) < 2 or node_id[0] not in ("t", "o") or not node_id[1:].isdigit():
+    if not isinstance(node_id, str) or not re.fullmatch(r"[to][0-9]+", node_id):  # isdigit は「²」なども真で、int() が落ちる
         return None
     return int(node_id[1:])
 
@@ -2951,7 +2957,7 @@ def same_done():
     names = {t.id: t.name for t in Task.query.all()}
     for tid, aliases in ((_map_written().get("names") or {}).items()):
         for a in aliases if isinstance(aliases, list) else []:
-            if str(tid).isdigit() and int(tid) in names:
+            if str(tid).isdecimal() and int(tid) in names:
                 rows.append({"kind": "task", "alias": a, "canon": names[int(tid)]})
     return rows
 
@@ -3565,7 +3571,8 @@ def _step_sources(x, internal):
             if not internal(r["from"]):
                 yield r["from"], method_of(r["how"]) or r_m, None, r["what"], ""
         elif r["what"] and not internal(r["what"]):
-            yield r["what"], r_m or method_of(r["how"]), _method_medium(r_m) if r_role == "line" else None, "", ""
+            meth = r_m or method_of(r["how"])  # 媒体のヒントは、案件の流れ（build_steps_flow）と同じく「どう受け取るか」からも付ける
+            yield r["what"], meth, _method_medium(meth), "", ""
     role, m = field_role(system)
     if role == "line":
         if not recs and inp and not to and not internal(inp):
@@ -3577,7 +3584,7 @@ def _step_sources(x, internal):
     for n in names:
         yield n, field_role(n)[1], None, notes.get(n, ""), recv
     if not recs and not names and inp and not to and not internal(inp):
-        yield inp, recv, None, "", ""
+        yield inp, recv, _method_medium(recv), "", ""
 
 def _raw_task_sources(t):
     items = []
@@ -3913,7 +3920,7 @@ def pending_task_names(workplace_id=None):
             k = name_key(masked)  # 照合は常に置き換え後の名前で（登録済みの業務名と同じ形）
             if len(k) < 2 or k in registered[m.workplace_id]:
                 continue
-            row = found.setdefault((m.workplace_id, k), {"name": name, "workplace_id": m.workplace_id, "who": {}})
+            row = found.setdefault((m.workplace_id, k), {"name": name, "key": k, "workplace_id": m.workplace_id, "who": {}})
             row["who"][key] = (m.name or "", m.work_pattern or "", m.shift_team or "")
     return list(found.values())[:MAX_PENDING]
 
@@ -3927,7 +3934,7 @@ def add_pending_tasks(d, workplace_id=None, tasks=()):
         wp = names.get(p["workplace_id"], "Gr・役割未設定")
         node = d.node(nid("u", f"{p['workplace_id']}:{p['name']}"), p["name"] + (f"（{n}人）" if n >= 2 else ""), "pending",
                       subgraph=_frame(p["workplace_id"], wp), who={"actor": "team", "label": who_label(wp, p["who"].values(), with_name=_SHOW_NAMES.get()), "state": "ok"})
-        key = name_key(p["name"])
+        key = p["key"]  # 置き換え後の名前の鍵（links と同じ形。氏名を出す図でも、氏名を含む名前どうしをつなげる）
         for t in tasks:
             if t.workplace_id != p["workplace_id"]:
                 continue
@@ -4899,8 +4906,8 @@ def build_intake_prompt(cfg, work_pattern=None, methods=None):
         fixed = INTAKE_FIXED_CHIPS.get(item["key"])
         if fixed:
             return "chips は必ず次のとおり: " + "／".join(fixed)
-        raw = item["chips"].strip()
-        return ("chips に「" + "／".join(sub(x) for x in _split_choices(raw)) + "」を入れてよい") if raw else ""
+        chips = [sub(x) for x in _split_choices(item["chips"])]  # 区切りの文字だけのときは何も入れない
+        return ("chips に「" + "／".join(chips) + "」を入れてよい") if chips else ""
 
     allowed = None if not work_pattern else {"all", "shift" if work_pattern == C.SHIFT_PATTERN else "normal"}
     items = [x for x in cfg["items"] if x["on"] and (allowed is None or x["when"] in allowed)]
@@ -5094,9 +5101,12 @@ def _clean_state(data, mask=True):
     base["title"] = clip(_as_text(data.get("title")), 200)
     steps, limit = [], _intake_config()["step_limit"]
     for x in _as_list(data.get("steps")):
-        if not isinstance(x, dict) or not str(x.get("action") or "").strip():
+        if not isinstance(x, dict):
             continue
         field = lambda key, n: clip(_as_text(x.get(key)), n)
+        action = field("action", 200)
+        if not action.strip():  # 残す値（_as_text のあと）で見る。True や [""] は空の手順になる
+            continue
         receive = []
         for r in _as_list(x.get("receive")):
             if isinstance(r, dict):
@@ -5106,7 +5116,7 @@ def _clean_state(data, mask=True):
         receive = receive[:6]
         hows = list(dict.fromkeys(r["how"] for r in receive if r["how"]))
         steps.append({
-            "no": len(steps) + 1, "action": field("action", 200), "who": field("who", 60), "receive": receive, "system": field("system", 100),
+            "no": len(steps) + 1, "action": action, "who": field("who", 60), "receive": receive, "system": field("system", 100),
             "input": field("input", 200) or "、".join(r["what"] for r in receive if r["what"])[:200],
             "output": field("output", 200), "to": field("to", 100), "how": field("how", 60), "use": field("use", 120),
             "how_from": field("how_from", 60) or (hows[0] if len(hows) == 1 else ""),
@@ -6364,7 +6374,8 @@ def mail_status_text(s=None):
 
 
 def file_size_label(n):
-    return f"{n / 1048576:.1f} MB" if n >= 1048576 else f"{max(1, round(n / 1024))} KB"
+    kb = max(1, round(n / 1024))
+    return f"{n / 1048576:.1f} MB" if kb >= 1024 else f"{kb} KB"  # 丸めて 1024 KB になるときは MB で出す
 
 # ===== 画面: ダッシュボード =====
 bp_main = Blueprint("main", __name__)
@@ -6453,7 +6464,7 @@ def _workplaces():
 def _int_or(value, default):
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # OverflowError: JSON の 1e999（無限大）
         return default
 
 def _json_error(message=None, status=400, **extra):
@@ -7239,7 +7250,7 @@ def update(task_id):
     if assignment in C.ASSIGNMENTS:
         task.assignment = assignment
     task.assignee = (f.get("assignee") or "").strip()
-    task.steps_done = C.join_list(sorted(set(f.getlist("steps")), key=lambda s: int(s) if s.isdigit() else 0))
+    task.steps_done = C.join_list(sorted(set(f.getlist("steps")), key=lambda s: int(s) if s.isdecimal() else 0))
     for key, _label, _q in C.ECRS:
         setattr(task, "ecrs_" + key, (f.get("ecrs_" + key) or "").strip())
     after = (f.get("after_minutes") or "").strip()
@@ -7867,7 +7878,7 @@ def map_vocab_save():
         Setting.set(MAP_VOCAB_KEY, json.dumps({"_seq": map_vocab().get("_seq", 0)}))
     else:
         posted = data.get("vocab") if isinstance(data.get("vocab"), dict) else {}
-        posted = dict(posted, _seq=max(int(map_vocab().get("_seq") or 0), int(posted.get("_seq") or 0) if str(posted.get("_seq") or "0").isdigit() else 0))
+        posted = dict(posted, _seq=max(int(map_vocab().get("_seq") or 0), int(posted.get("_seq") or 0) if str(posted.get("_seq") or "0").isdecimal() else 0))
         Setting.set(MAP_VOCAB_KEY, json.dumps(_clean_vocab(posted), ensure_ascii=False))
     db.session.commit()
     return jsonify({"success": True, "vocab": vocab_public()})
@@ -8058,7 +8069,7 @@ def submit():
         return redirect(url_for("monthly.form"))
     survey = get_or_create_survey(period)
     workplace_id = _int_or(data.get("workplace_id") or 0, 0) or None
-    work_pattern = (data.get("work_pattern") or "").strip()
+    work_pattern = str(data.get("work_pattern") or "").strip()
     shift_team = clean_team(work_pattern, data.get("shift_team"))
     emp_id, name, errors = _check_emp_id(data.get("emp_id"), "ユーザーIDを入力してください")
     if not workplace_id or db.session.get(Workplace, workplace_id) is None:
@@ -9447,7 +9458,7 @@ TEMPLATES = {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f5f5f7">
-  <title>{% block title %}{% endblock %} | {{ settings.project_name }}</title>
+  <title>{% block title %}{% endblock %} | {{ settings.project_name or C.DEFAULT_SETTINGS.project_name }}</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400..700&family=Noto+Sans+JP:wght@400..700&display=swap" rel="stylesheet">
@@ -9459,7 +9470,7 @@ TEMPLATES = {
 <header class="app-header sticky-top">
 <nav class="navbar navbar-expand-xl app-nav">
   <div class="container">
-    <a class="navbar-brand" href="{{ url_for('main.index' if current_user else 'board.index') }}"><span class="brand-mark">0</span><span class="brand-text"><span class="brand-name">PC定型業務ゼロ化プロジェクト</span>{% if settings.project_subtitle %}<span class="brand-sub">{{ settings.project_subtitle }}</span>{% endif %}</span></a>
+    <a class="navbar-brand" href="{{ url_for('main.index' if current_user else 'board.index') }}"><span class="brand-mark">0</span><span class="brand-text"><span class="brand-name">{{ settings.project_name or C.DEFAULT_SETTINGS.project_name }}</span>{% if settings.project_subtitle %}<span class="brand-sub">{{ settings.project_subtitle }}</span>{% endif %}</span></a>
     <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#nav" aria-label="メニュー">
       <span class="navbar-toggler-icon"></span>
     </button>
@@ -9715,7 +9726,7 @@ TEMPLATES = {
         </form>{% endif %}
       </div>
       {% if same %}
-      <div class="table-responsive"><table class="table table-sm align-middle mb-0 same-table">
+      <div class="table-responsive"><table class="table table-sm align-middle mb-0">
         <tbody>
         {% for c in same %}
         <tr>
@@ -11533,7 +11544,7 @@ TEMPLATES = {
 <p class="text-muted small">前の月度と両方に答えた人はいません。</p>
 {% endif %}
 
-<h2 class="section-title">1シフトあたりの時間の分布{{ C.tip("②で選んだ区分ごとの人数") }}</h2>
+<h2 class="section-title">1シフトあたりの時間の分布{{ C.tip((qnos.get('hours') or '1シフトあたりの時間の設問') ~ "で選んだ区分ごとの人数") }}</h2>
 <div class="card mb-2"><div class="card-body"><div class="chart-box" style="height: 240px"><canvas id="sa-m-dist"></canvas></div></div></div>
 
 {% if month.cross.questions %}
@@ -11733,7 +11744,7 @@ TEMPLATES = {
 {% macro num(v, digits=0) -%}{{ C.fmt_num(v, digits) }}{%- endmacro %}
 {% macro delta(cur, prev, unit='', better='up', digits=0) -%}
 {%- if cur is not none and prev is not none -%}
-{%- set d = cur - prev -%}
+{%- set d = C.round_half_up(cur - prev, digits) -%}{# 矢印と色は、出す数字（丸めたあと）で決める。0.5 未満の差を色つきの「▲0」にしない #}
 {%- set good = (d > 0 and better == 'up') or (d < 0 and better == 'down') -%}
 {%- set bad = (d < 0 and better == 'up') or (d > 0 and better == 'down') -%}
 <span class="sa-delta{% if good %} is-good{% elif bad %} is-bad{% endif %}">{{ '▲' if d > 0 else ('▼' if d < 0 else '±') }}{{ C.fmt_num(d|abs, digits) }}{{ unit }}</span>
@@ -12660,7 +12671,7 @@ document.addEventListener("DOMContentLoaded", function () {
   function selectOnly(id) {
     selected = id ? [id] : [];
     paintSelection();
-    if (selectedEdge) { selectedEdge = null; drawEdges(); }
+    dropEdgeSelection();
   }
   function selectEdge(id) {
     selected = [];
@@ -12668,13 +12679,17 @@ document.addEventListener("DOMContentLoaded", function () {
     selectedEdge = id;
     drawEdges();
   }
+  // 箱を選んだら、選んでいた線は外す（Delete で箱だけ消え、線が選ばれたまま残らないように）
+  function dropEdgeSelection() { if (selectedEdge) { selectedEdge = null; drawEdges(); } }
   function toggleSelect(id) {
     var i = selected.indexOf(id);
     if (i === -1) selected.push(id); else selected.splice(i, 1);
     var el = nodeEl(id);
     if (el) el.classList.toggle("fe-selected", i === -1);
+    dropEdgeSelection();
   }
   function selectInRect(r) {
+    dropEdgeSelection();
     selected = [];
     G.nodes.forEach(function (n) {
       var b = bounds(n.id);
@@ -12705,7 +12720,8 @@ document.addEventListener("DOMContentLoaded", function () {
       done = true;
       text.contentEditable = "false";
       text.classList.remove("fe-editing");
-      editingId = null;
+      if (editingId === id) editingId = null;
+      if (!nodeById(id)) return;  // 編集中に ✕ で消した箱（あとから blur が来ても、名前を直したことにしない）
       var value = text.textContent.trim();
       if (!cancel && value && value !== n.text) {
         n.text = value;
@@ -12779,6 +12795,7 @@ document.addEventListener("DOMContentLoaded", function () {
   function deleteNodes(ids) {
     var gone = ids.filter(function (id) { return dropNode(id); });
     if (!gone.length) return;
+    if (gone.indexOf(editingId) !== -1) editingId = null;  // 名前の編集中に ✕ で消したとき（blur が来ないブラウザーでも、● などが効かなくならないように）
     selected = selected.filter(function (s) { return gone.indexOf(s) === -1; });
     closePopovers();
     renderAll();
@@ -13115,7 +13132,7 @@ document.addEventListener("DOMContentLoaded", function () {
   });
 
   function autoLayout() {
-    if (!window.dagre) { alert("自動レイアウト用のライブラリ（dagre）を読み込めませんでした。"); return; }
+    if (!window.dagre) { alert("自動レイアウト用のライブラリ（dagre）を読み込めませんでした。"); return false; }
     var g = new dagre.graphlib.Graph();
     g.setGraph({ rankdir: "LR", nodesep: 28, ranksep: 90, marginx: 20, marginy: 20 });
     g.setDefaultEdgeLabel(function () { return {}; });
@@ -13135,6 +13152,7 @@ document.addEventListener("DOMContentLoaded", function () {
     });
     updateNodePositions();
     drawEdges();
+    return true;
   }
 
   function placeNewNodes(ids) {
@@ -13397,6 +13415,7 @@ document.addEventListener("DOMContentLoaded", function () {
 
   async function save() {
     setStatus("保存中…");
+    var sent = snapshot();  // 送る内容。保存を待つ間に直した分は、未保存のまま残す
     var payload = {
       kind: cfg.kind, workplace_id: cfg.workplace || null,
       data: { nodes: G.nodes, edges: G.edges, suppressed_nodes: G.suppressed_nodes, suppressed_edges: G.suppressed_edges, view: view }
@@ -13404,7 +13423,7 @@ document.addEventListener("DOMContentLoaded", function () {
     try {
       var data = await postJson(cfg.api, payload);
       meta.saved_at = data.saved_at;
-      savedSnapshot = snapshot();
+      savedSnapshot = sent;
       updateDirty();
       setMode("");
       return true;
@@ -13446,6 +13465,7 @@ document.addEventListener("DOMContentLoaded", function () {
     }
     closePopovers();
     wbList.innerHTML = '<div class="text-muted small">取り出し中…</div>';
+    wbApply.disabled = true;  // 取り出せるまで（失敗したときも）前の一覧の分は反映できない
     wbPop.classList.add("fe-show");
     wbPop.style.left = "16px"; wbPop.style.top = "16px";
     try {
@@ -13467,7 +13487,8 @@ document.addEventListener("DOMContentLoaded", function () {
         wbList.appendChild(row);
       });
     } catch (err) {
-      wbList.innerHTML = '<div class="text-danger small">取り出しに失敗しました: ' + err.message + "</div>";
+      wbList.innerHTML = "";
+      wbList.appendChild(uiEl("div", "text-danger small", "取り出しに失敗しました: " + err.message));  // 文のまま出す（< などで表示が崩れないように）
     }
   }
 
@@ -13501,7 +13522,7 @@ document.addEventListener("DOMContentLoaded", function () {
       addNode(Math.round(c.x - 60), Math.round(c.y - 20), t);
     });
   });
-  document.getElementById("fe-layout").addEventListener("click", function () { autoLayout(); fitView(); pushHistory(); });
+  document.getElementById("fe-layout").addEventListener("click", function () { if (autoLayout()) { fitView(); pushHistory(); } });  // 並べられなかったときは、画面も履歴も変えない
   document.getElementById("fe-fit").addEventListener("click", fitView);
   document.getElementById("fe-zoom-in").addEventListener("click", function () { zoomAt(1.25); });
   document.getElementById("fe-zoom-out").addEventListener("click", function () { zoomAt(1 / 1.25); });
@@ -13595,8 +13616,15 @@ document.addEventListener("DOMContentLoaded", function () {
       if (out.bindFunctions) out.bindFunctions(el);
       refit(keyOf(el));
     } catch (e) {
-      el.innerHTML = '<div class="text-danger small">図の描画に失敗しました: ' + (e && e.message ? e.message : e) + "</div>" +
-        '<pre class="small text-muted">' + def.replace(/</g, "&lt;") + "</pre>";
+      // エラーの文と図の定義は、文のまま出す（< や & で表示が崩れないように）
+      var msg = document.createElement("div"), pre = document.createElement("pre");
+      msg.className = "text-danger small";
+      msg.textContent = "図の描画に失敗しました: " + (e && e.message ? e.message : e);
+      pre.className = "small text-muted";
+      pre.textContent = def;
+      el.innerHTML = "";
+      el.appendChild(msg);
+      el.appendChild(pre);
     }
   }
 
@@ -13890,7 +13918,7 @@ body.flow-max-open { overflow: hidden; }
 .fe-hit { fill: none; stroke: transparent; stroke-width: 16px; }
 .fe-edge { fill: none; stroke: #0d6efd; stroke-width: 2px; }
 .fe-edge-group:hover .fe-edge { stroke-width: 3.5px; }
-.fe-edge-selected .fe-edge { stroke: #f08c00 !important; stroke-width: 3.5px; }
+.fe-edge-selected .fe-edge { stroke: #f08c00 !important; stroke-width: 3.5px !important; }
 .fe-edge-moving { opacity: 0.25; }
 #fe-grips, #fe-nodes { position: absolute; left: 0; top: 0; }
 .fe-grip { position: absolute; z-index: 9; width: 16px; height: 16px; margin: -8px 0 0 -8px; border: 3px solid #f08c00; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3); cursor: grab; touch-action: none; }
@@ -13905,7 +13933,7 @@ body.flow-max-open { overflow: hidden; }
 .fe-canvas.fe-linking .fe-port, .fe-container.fe-moving .fe-port, .fe-container.fe-panning .fe-port { display: none; }
 .fe-node.fe-link-ok { outline: 3px solid rgba(13, 110, 253, 0.6); outline-offset: 2px; }
 .fe-node.fe-link-bad { outline: 3px solid rgba(220, 53, 69, 0.6); outline-offset: 2px; cursor: not-allowed; }
-.fe-popover-new { width: 190px; }
+.fe-popover.fe-popover-new { width: 190px; }
 .fe-edge.fe-type-info { stroke: #5b8def; stroke-width: 1.6px; }
 .fe-edge.fe-type-work { stroke: #495057; stroke-width: 2.6px; }
 .fe-edge.fe-inferred { stroke-dasharray: 6 4; }
@@ -13914,7 +13942,7 @@ body.flow-max-open { overflow: hidden; }
 .fe-type-row { display: flex; align-items: center; }
 .fe-type-row .btn.active { background: #e7f1ff; border-color: #0d6efd; color: #052c65; }
 .fe-node.fe-manual::after { content: "手"; position: absolute; left: -7px; top: -8px; font-size: 9px; line-height: 1.4; padding: 0 4px; border-radius: 6px; background: #6f42c1; color: #fff; }
-.fe-shape-rect { border-radius: 2px; }
+.fe-node.fe-shape-rect { border-radius: 2px; }
 .fe-edge-label { font-size: 11px; fill: #343a40; paint-order: stroke; stroke: #fff; stroke-width: 3px; pointer-events: none; }
 .fe-edge-label .fe-edge-icon { font-family: "bootstrap-icons"; fill: #5b8def; }
 .fl { color: #5b8def; }
@@ -13990,7 +14018,7 @@ body.flow-max-open { overflow: hidden; }
 .member-table .member-old { display: none; }
 .member-table.show-old .member-old { display: table-cell; }
 .member-table thead th { position: relative; top: var(--member-head-shift, 0px); z-index: 2; background: #fff; vertical-align: bottom; }
-.member-month { font-size: 0.78rem; line-height: 1.15; }
+.table .member-month { font-size: 0.78rem; line-height: 1.15; }
 .member-table .member-off, .member-table.hide-months .member-mcol, .member-table.hide-months tfoot { display: none; }
 .member-cols .dropdown-menu { min-width: 26rem; font-size: 0.85rem; }
 .member-cols-list { column-count: 2; column-gap: 1rem; }
@@ -14008,7 +14036,7 @@ body.flow-max-open { overflow: hidden; }
 .member-sort::after { content: "↕"; margin-left: 0.2rem; opacity: 0.3; font-size: 0.85em; }
 .member-table th[aria-sort="ascending"] .member-sort::after { content: "▲"; opacity: 0.85; }
 .member-table th[aria-sort="descending"] .member-sort::after { content: "▼"; opacity: 0.85; }
-.member-filters th { padding-top: 0.1rem; padding-bottom: 0.4rem; font-weight: 400; }
+.table .member-filters th { padding-top: 0.1rem; padding-bottom: 0.4rem; font-weight: 400; }
 .member-filters .form-select, .member-filters .form-control { min-width: 0; width: 100%; font-size: 0.72rem; padding: 0.12rem 1.3rem 0.12rem 0.35rem; background-position: right 0.3rem center; }
 .member-filters .form-control { padding-right: 0.35rem; }
 .member-filter-btn { text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -14034,7 +14062,7 @@ body.flow-max-open { overflow: hidden; }
 .pb-name { color: #6c757d; font-size: 0.9rem; }
 .pb-title { font-weight: 600; font-size: 1.08rem; line-height: 1.35; }
 .pb-title a, .pb-waiting a { color: inherit; text-decoration: none; }
-.pb-title a:hover, .pb-waiting a:hover { text-decoration: underline; }
+.pb-title a:hover, .pb-waiting a:hover { color: inherit; text-decoration: underline; }
 .pb-note { color: #6c757d; font-size: 0.88rem; margin-top: 0.2rem; }
 .pb-pill { display: inline-block; vertical-align: middle; font-size: 0.72rem; font-weight: 600; padding: 0.1rem 0.5rem; border-radius: 999px; background: #fff3cd; color: #997404; margin-left: 0.4rem; }
 .pb-empty { color: #adb5bd; font-size: 0.9rem; padding: 0.5rem 0; }
@@ -14105,6 +14133,8 @@ h5, .card-title { font-size: 1.05rem; font-weight: 700; letter-spacing: -0.01em;
 h6 { font-size: 0.95rem; font-weight: 700; }
 a { color: var(--ui-accent); text-decoration: none; }
 a:hover { color: var(--ui-accent-hover); text-decoration: underline; }
+/* ボタン・タブの形のリンクは、ホバーで下線を付けない（上の a:hover が Bootstrap の .btn / .nav-link に勝つため。.btn-link は下線のまま） */
+.btn:not(.btn-link):hover, .nav-link:hover { text-decoration: none; }
 .text-muted { color: var(--ui-text-2) !important; }
 main.container { padding-top: 2rem !important; padding-bottom: 4rem !important; }
 /* 画面の幅いっぱいに使う（Bootstrap の段階的な固定幅をやめ、左右の余白は画面幅に合わせて 16〜40px） */
@@ -14595,7 +14625,7 @@ summary { transition: color 0.15s ease; }
 .pb-cta-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; }
 .pb-cta-text { font-weight: 700; letter-spacing: -0.01em; }
 .pb-cta-btn { background: #fff; color: var(--ui-accent); font-weight: 700; border-radius: 999px; padding: 0.45rem 1.1rem; text-decoration: none; white-space: nowrap; }
-.pb-cta-btn:hover { background: #eef4ff; color: var(--ui-accent); }
+.pb-cta-btn:hover { background: #eef4ff; color: var(--ui-accent); text-decoration: none; }
 .pb-cta-link { color: #fff; opacity: 0.9; text-decoration: none; font-size: 0.9rem; white-space: nowrap; }
 .pb-cta-link:hover { opacity: 1; text-decoration: underline; color: #fff; }
 
@@ -14605,8 +14635,12 @@ summary { transition: color 0.15s ease; }
 
 /* ---- 業務マップ: 同じアウトプット（統合候補） ---- */
 .lg-dupout { background: #ffe5d0; border-color: #fd7e14; border-style: dashed; border-width: 2px; }
-.fe-cls-dupout { --fe-fill: #ffe5d0; --fe-stroke: #fd7e14; background: #fff3cd; border-color: #fd7e14; border-style: dashed; color: #664d03; transform: skewX(-6deg); }
+.fe-cls-dupout { --fe-fill: #ffe5d0; --fe-stroke: #fd7e14; background: var(--fe-fill); border-color: var(--fe-stroke); border-style: dashed; color: #7a3a00; transform: skewX(-6deg); }
 .fe-cls-dupout .fe-text { transform: skewX(6deg); }
+/* 書類などの形の箱は、形（.fe-shape-bg）の色を使う。四角の枠・塗り・傾きは付けない */
+.fe-shape-doc.fe-cls-dupout { background: transparent; border-color: transparent; transform: none; }
+.fe-shape-doc.fe-cls-dupout .fe-text { transform: none; }
+.fe-cls-dupout .fe-shape-bg path { stroke-dasharray: 6 3; }
 
 /* ---- 自動化したい業務を登録: 業務の選択・月次アンケートからの続き・手順書を送り登録する・AI との聞き取り・流れ図の手直し ---- */
 .rq-intro { flex: 1 1 100%; }
@@ -15094,8 +15128,14 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       $("sec-task").scrollIntoView({ behavior: "smooth", block: "start" });  // 上の固定の帯に業務名の欄が隠れないように、見出しの位置まで
       $("rq-doc-title").focus({ preventScroll: true });
     });
+    var docSending = false;
     $("rq-doc-send").addEventListener("click", async function () {
-      var btn = this, box = $("rq-doc-error");
+      if (docSending) return;  // 基本情報の保存や送信を待つ間に続けて押しても、1回だけ送る（メールが2通にならないように）
+      docSending = true;
+      try { await sendDoc(this); } finally { docSending = false; }
+    });
+    async function sendDoc(btn) {
+      var box = $("rq-doc-error");
       box.classList.add("d-none");
       // 基本情報を、いま選んでいる値で保存してから送る（勤務形態を変えた直後でも、その形態で「いつやりますか」を確かめる）
       if (!(await savePerson(true))) { toast("先に「基本情報」を入力してください"); return; }
@@ -15137,7 +15177,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       docBox.classList.add("d-none");
       docDoneBox.classList.remove("d-none");
       docDoneBox.scrollIntoView({ behavior: "smooth", block: "center" });
-    });
+    }
     resetDoc();
   }
   if (CFG.emp) { empInput.value = CFG.emp; if (!CFG.monthly) lookupEmp(); }  // URL のユーザーID（月次アンケートの続きは startFromMonthly が確かめる）
@@ -15599,10 +15639,14 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     box.appendChild(button("btn btn-sm btn-outline-secondary", "やめる", function () { box.classList.add("d-none"); }));
     box.classList.remove("d-none");
   }
+  var starting = false;
   async function startIntake(skipDup, origin, monthlyName) {
     if (!CFG.ai) { toast(AI_OFF); return; }
+    if (starting) return;  // 基本情報の保存を待つ間に続けて押しても、会話は1つだけ始める
     if (!S.respondent) {
+      starting = true;
       var ok = await savePerson(true);
+      starting = false;
       if (!ok) { toast("先に「基本情報」を入力してください"); return; }
     }
     var title = titleInput.value.trim();
@@ -15629,6 +15673,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   }
   function backToPick(quiet) {
     conv = null;
+    $("rq-dup").classList.add("d-none");  // 前の会話の二重登録の確認を残さない（「別の業務として登録」が前の会話を登録しないように）
     typing(false);
     setBusy(false);  // AI の返事を待っている途中でも、次の聞き取りを始められるようにする
     showOnly(pickBox);
@@ -15670,6 +15715,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     if (!conv) return;
     finalBox.classList.add("d-none");
     $("rq-confirm-yes").disabled = false;
+    $("rq-dup").classList.add("d-none");  // 直したあとは、直す前の内容で登録しない
     setFlowDone(false);
     $("rq-progress").textContent = "直したいところを教えてください";
     input.placeholder = "例：2番は違う。先に課長に確認する";
@@ -15681,6 +15727,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     if (!conv.finalReady) {
       conv.finalReady = true;
       conv.preset = {};
+      finalBox.querySelectorAll(".rq-field").forEach(clearError);  // 前の会話の入力エラーの印を残さない
       setPill($("rq-wish"), "");
       var st = S.stance;
       var preset = !!(st && st.self_improve);
@@ -15727,7 +15774,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   async function registerTask(body, btn) {
     if (registering) return;  // 確認の「別の業務として登録」を続けて押しても、1件だけ登録する
     registering = true;
-    var box = $("rq-dup");
+    var box = $("rq-dup"), c = conv;
     box.classList.add("d-none");
     btn.disabled = true;
     btn.textContent = "登録中…";
@@ -15735,6 +15782,8 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     registering = false;
     btn.disabled = false;
     btn.innerHTML = '<i class="bi bi-plus-lg"></i> この業務を登録';
+    var same = conv === c;  // 登録を待つ間に「最初からやり直す」などで会話が変わったら、結果の画面は出さない
+    if (!j._ok && !same) { respondentLost(j); return; }
     if (!j._ok && j.duplicate) {
       box.innerHTML = "";
       box.appendChild(el("div", null, "同じ名前の業務「" + j.duplicate.name + "」を " + j.duplicate.created_at + " に登録済みです（月 " + j.duplicate.hours + " h）。別の業務として登録しますか？前の登録を取り消したいときは、改善チームに連絡してください。"));
@@ -15756,6 +15805,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     if (j.task && j.task.id && addedIds.indexOf(j.task.id) < 0) addedIds.push(j.task.id);
     S.suggested = j.suggested || []; S.suggested_wants = j.suggested_wants || [];
     renderRegistered();
+    if (!same) { renderSuggest(); updateActions(); toast("「" + j.task.name + "」を登録しました"); return; }  // 登録はできたので、一覧と下のボタンだけ新しくする
     intakeBox.classList.add("d-none");
     finalBox.classList.add("d-none");
     $("rq-result-title").textContent = "「" + j.task.name + "」を登録しました（月 約 " + j.task.hours + " 時間）";
