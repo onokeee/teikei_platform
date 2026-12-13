@@ -5924,6 +5924,19 @@ DEMO_EXTRA_EMPLOYEES = [
     ("DEMO-011", "吉田 悠", "検査・品質保証課"),
     ("DEMO-012", "松本 玲奈", "生産管理課"),
 ]
+# 人財一覧にはいるが、月次アンケートにも業務の登録にも一度も答えていない人（デモの最初の月から対象者）
+DEMO_SILENT_EMPLOYEES = [
+    ("DEMO-013", "山田 健太", "製造1課"),
+    ("DEMO-014", "斎藤 さくら", "製造2課"),
+    ("DEMO-015", "清水 隆", "組立課"),
+    ("DEMO-016", "山崎 彩", "検査・品質保証課"),
+    ("DEMO-017", "池田 友美", "生産管理課"),
+    ("DEMO-018", "橋本 陽介", "設備保全課"),
+    ("DEMO-019", "阿部 千尋", "製造1課"),
+    ("DEMO-020", "石田 大樹", "製造2課"),
+    ("DEMO-021", "前田 美穂", "組立課"),
+    ("DEMO-022", "藤田 拓也", "設備保全課"),
+]
 
 
 def recent_periods(n=4):
@@ -5943,10 +5956,18 @@ def _seed_employees_and_monthly(resp_by_name, wp_by_name, created):
             )
             db.session.add(emp)
         employees.append(emp)
+    periods = recent_periods(4)
+    since = datetime(*(int(x) for x in periods[0].split("-")), 1, 9, 0)
+    for j, (emp_id, name, wp) in enumerate(DEMO_SILENT_EMPLOYEES):
+        if find_employee(emp_id) is None:
+            workplace, (pattern, team) = wp_by_name.get(wp), _demo_shift(j)
+            db.session.add(Employee(
+                emp_id=emp_id, name=name, work_pattern=pattern, shift_team=team,
+                workplace_id=workplace.id if workplace else None, active=True, source="csv", is_demo=True, created_at=since,
+            ))
     db.session.flush()
 
     resp_by_emp = {r.emp_id: r for r in resp_by_name.values()}
-    periods = recent_periods(4)
     last = len(periods) - 1
     hours_options = list(C.MONTHLY_HOURS_OPTIONS)
     surveys = {}
@@ -13857,6 +13878,17 @@ document.addEventListener("DOMContentLoaded", function () {
 .lg-hold { background: #e7f1ff; border-color: #0d6efd; border-style: dashed; }
 .lg-abolished { background: #f1f3f5; border-color: #ced4da; color: #adb5bd; }
 .legend-row { display: flex; flex-wrap: wrap; align-items: center; row-gap: 0.25rem; }
+/* 凡例の色の札と、編集の色のボタンはボタンの形にする。日本語の字は上に寄って見えるので、上の余白を少し多くして上下の真ん中に置く */
+.legend-row .legend-chip, .fe-colors .legend-chip {
+  display: inline-flex;
+  align-items: center;
+  line-height: 1;
+  padding: 0.4rem 0.7rem 0.3rem;
+  border-radius: 0.375rem;
+  background-image: linear-gradient(rgba(255, 255, 255, 0.6), rgba(255, 255, 255, 0) 70%);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2), inset 0 -1px 0 rgba(0, 0, 0, 0.06);
+  white-space: nowrap;
+}
 .legend-title { font-size: 0.75rem; color: #6c757d; margin-right: 0.4rem; white-space: nowrap; }
 .kind-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.8rem; margin-top: 0.35rem; font-size: 0.78rem; color: #495057; }
 .kind-chip { display: inline-flex; align-items: center; gap: 0.25rem; white-space: nowrap; }
