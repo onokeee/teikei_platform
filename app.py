@@ -5015,7 +5015,7 @@ def build_intake_prompt(cfg, work_pattern=None, methods=None):
         '  "notes": ["<道具で分かったこと・確認済みのことの短いメモ>"]',
         "}",
         "",
-        "出力はこの JSON オブジェクトだけ（前後に説明を付けない）:",
+        "出力はこの JSON オブジェクトだけ（前後に説明を付けない）。相手の答えが分かりにくくて聞き返すときも、文だけで返さず、聞き返す文を reply に入れてこの形で返す:",
         '{"reply": "<相手への一言と次の質問>", "chips": ["<選択肢>"], "done": false, "remaining": <残り質問数>, "state": {...}}',
         "日本語で。",
     ]
@@ -5189,10 +5189,24 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
     else:
         pattern_note = ""
     system = _intake_prompt(work_pattern, cfg) + pattern_note + "\n\n## 現在の state\n" + json.dumps(state, ensure_ascii=False)
-    data = _extract_json(_call_ai(system, items, tools=INTAKE_TOOLS if tools is None else tools, handlers=handlers))
+    raw = _call_ai(system, items, tools=INTAKE_TOOLS if tools is None else tools, handlers=handlers)
+    data = _extract_json(raw)
+    plain = False  # AI が文だけで答えた（その文を返事にする）
+    if raw is not None and not isinstance(data, dict):
+        # AI は答えたが、決まった形（JSON）ではなかった。文だけの答えはそのまま返事にし（state は変えない）、空や崩れた形のときは1回だけ形を直してもらう
+        log.warning("ChatGPT API: 聞き取りの答えを JSON として読めませんでした: %r", raw[:300])
+        if raw.strip() and "{" not in raw:
+            data, plain = {"reply": raw.strip(), "state": state}, True
+        else:
+            again = items + ([{"role": "assistant", "content": raw}] if raw.strip() else []) + [{"role": "user", "content": "直前の答えを、指示どおりの JSON だけで返し直してください。"}]
+            raw = _call_ai(system, again)
+            data = _extract_json(raw)
+            if raw is not None and not isinstance(data, dict):
+                log.warning("ChatGPT API: 返し直してもらった答えも JSON として読めませんでした: %r", raw[:300])
+                _LAST_ERROR["text"] = "AI の答えの形を読み取れませんでした"
     if not isinstance(data, dict):
         return None
-    remaining = max(0, _int_or(data.get("remaining"), 0))
+    remaining = None if plain else max(0, _int_or(data.get("remaining"), 0))  # 文だけの返事では残りの質問数が分からない（画面は前の表示のまま）
     new_state = _clean_state(data.get("state") if isinstance(data.get("state"), dict) and data.get("state") else state, mask=False)
     reply = str(data.get("reply") or "").strip()[:400]
     chips = _limit_chips([str(c).strip()[:40] for c in _as_list(data.get("chips")) if str(c).strip()], cfg)
@@ -16508,7 +16522,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     renderChips(j.chips);
     if (conv.shownSteps > before) addNote("＋ 手順" + circled(before + 1) + (conv.shownSteps > before + 1 ? "〜" + circled(conv.shownSteps) : "") + " を流れ図に追加しました");
     if (j.done) addNote("✓ 流れができました。右上の「最初から見る」で育つ様子を再生できます");
-    $("rq-progress").textContent = j.done ? "流れができました！" : (j.remaining > 0 ? "あと " + j.remaining + " 問くらい" : "もう少しです");
+    if (j.done || j.remaining != null) $("rq-progress").textContent = j.done ? "流れができました！" : (j.remaining > 0 ? "あと " + j.remaining + " 問くらい" : "もう少しです");  // 残りが分からない返事（null）のときは前の表示のまま
     setFlowDone(!!j.done);
     if (!j.done) input.focus();
     else $("rq-confirm").scrollIntoView({ behavior: "smooth", block: "nearest" });
