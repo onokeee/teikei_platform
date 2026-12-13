@@ -11997,37 +11997,33 @@ TEMPLATES = {
     'purpose.html': r'''{% extends "base.html" %}
 {% block title %}この活動の目的{% endblock %}
 {% block content %}
-<article class="pp">
-  <h1 class="rq-title">この活動の目的</h1>
-  <section class="pp-goal" aria-label="目的">
-    <span class="pp-goal-icon" aria-hidden="true"><i class="bi bi-bullseye"></i></span>
-    <div class="pp-goal-body">
-    <p class="pp-step-kicker">目的</p>
-    <ul class="pp-goal-list">
-      <li>製造部内のわずらわしい定型業務を、人がやらずに済むように<strong>ぜんぶ自動化する</strong></li>
-      <li><strong>人員生産性を上げる</strong></li>
-    </ul>
+<article class="pv">
+  <header class="pv-hero">
+    <h1 class="pv-eyebrow">この活動の目的</h1>
+    <p class="pv-headline"><span class="pv-nb">わずらわしい</span><span class="pv-nb">定型業務を、</span><br><span class="pv-grad">ぜんぶ自動化する。</span></p>
+    <p class="pv-sub">人がやらなくていい仕事をなくし、人員生産性を上げる。</p>
+  </header>
+  <section class="pv-chapter">
+    <span class="pv-no" aria-hidden="true">01</span>
+    <div class="pv-body">
+      <h2 class="pv-title">まずは、時間をあける。</h2>
+      <p class="pv-text">改善は、主業務がきちんとこなせてこそ。<br>だから最初に、いそがしいみなさんの時間をつくる。</p>
+      <div class="pv-links">
+        <a class="pv-link is-primary" href="{{ url_for('survey.index') }}">自動化したい業務を登録する<i class="bi bi-arrow-right" aria-hidden="true"></i></a>
+        <a class="pv-link" href="{{ url_for('board.index') }}">自動化の状況を見る<i class="bi bi-arrow-right" aria-hidden="true"></i></a>
+      </div>
     </div>
   </section>
-  <ol class="pp-steps">
-    <li class="pp-step">
-      <span class="pp-step-mark" aria-hidden="true"><i class="bi bi-hourglass-split"></i></span>
-      <div class="pp-step-body">
-        <p class="pp-step-kicker">まずは</p>
-        <h2 class="pp-step-title">いそがしいみなさんの時間をあける</h2>
-        <p>改善は、主業務がきちんとこなせている上で取り組めるものです。まずは、わずらわしい定型業務を自動化して、いそがしいみなさんの時間をあけます。</p>
+  <section class="pv-chapter">
+    <span class="pv-no" aria-hidden="true">02</span>
+    <div class="pv-body">
+      <h2 class="pv-title">つながりを、見える化する。</h2>
+      <p class="pv-text">個々の改善が積み重なり、業務全体のつながりはブラックボックスに。<br>見えなければ、改善は点で終わる。<br>みなさんの仕事が、最後にどこへつながるのか。製造部の全体像を描く。</p>
+      <div class="pv-links">
+        <a class="pv-link" href="{{ url_for('bizmap.index') }}">製造部の業務マップを見る<i class="bi bi-arrow-right" aria-hidden="true"></i></a>
       </div>
-    </li>
-    <li class="pp-step">
-      <span class="pp-step-mark" aria-hidden="true"><i class="bi bi-diagram-3"></i></span>
-      <div class="pp-step-body">
-        <p class="pp-step-kicker">そして</p>
-        <h2 class="pp-step-title">製造部全体の業務のつながりを見える化する</h2>
-        <p>個々がよりよくするために改善に取り組んできた結果、やり方がそれぞれの場所に合わせてローカライズされていき、業務全体のつながりがブラックボックスになっています。現状がわからないと、どうしても点の改善にしかなりません。全体をよりよくするには、まず見える化しないと始まりません。</p>
-        <p>製造部全体のつながりを見える化し、みなさんの行っている業務が最終的にどこにつながっているのか、全体像が見えるようにします。</p>
-      </div>
-    </li>
-  </ol>
+    </div>
+  </section>
 </article>
 {% endblock %}
 ''',
@@ -14625,25 +14621,40 @@ summary { transition: color 0.15s ease; }
 .qe-orig:empty { display: none; }
 @media (max-width: 575.98px) { .qe-q.qe-sub { margin-left: 0.75rem; } .qe-choice { grid-template-columns: 1fr; } }
 /* ---- 自動化したい業務を登録（入口・AI と対話して登録・手順書を送り登録） ---- */
-/* この活動の目的 */
-.pp { max-width: 52rem; margin: 0 auto; padding-bottom: 2rem; }
-.pp .rq-title { margin-bottom: 1.25rem; }
-.pp-goal { display: flex; align-items: center; gap: 1.5rem; padding: 1.75rem 2rem; border-radius: var(--ui-radius); background: linear-gradient(135deg, #eaf3ff, #f1efff); border: 1px solid #d6e6fb; }
-.pp-goal-icon { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 3.5rem; height: 3.5rem; border-radius: 1rem; background: linear-gradient(135deg, var(--c-blue), var(--c-indigo)); color: #fff; font-size: 1.7rem; }
-.pp-goal-list { list-style: none; margin: 0.2rem 0 0; padding: 0; display: grid; gap: 0.5rem; font-size: 1.2rem; font-weight: 600; line-height: 1.55; }
-.pp-goal-list strong { color: var(--ui-accent-text); }
-.pp-steps { list-style: none; margin: 1.5rem 0 0; padding: 0; display: grid; gap: 1rem; }
-.pp-step { display: flex; gap: 1.25rem; padding: 1.5rem 1.75rem; border-radius: var(--ui-radius); background: var(--ui-surface); box-shadow: var(--ui-shadow); }
-.pp-step-mark { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 2.75rem; height: 2.75rem; border-radius: 0.8rem; background: var(--ui-accent-soft); color: var(--ui-accent-text); font-size: 1.3rem; }
-.pp-step-body { min-width: 0; }
-.pp-step-kicker { margin: 0; font-size: 0.85rem; font-weight: 600; color: var(--ui-text-2); }
-.pp-step-title { font-size: 1.25rem; margin: 0.1rem 0 0.6rem; }
-.pp-step-body p:not(.pp-step-kicker) { margin: 0 0 0.6rem; line-height: 1.85; }
-.pp-step-body p:last-child { margin-bottom: 0; }
+/* この活動の目的: 大きな文字と余白で読ませる（カード・アイコンは使わない） */
+.pv { position: relative; isolation: isolate; word-break: auto-phrase; text-wrap: pretty; max-width: 60rem; margin: 0 auto; padding: clamp(1.5rem, 5vw, 4.5rem) 0 clamp(3rem, 6vw, 5rem); }
+.pv::before { content: ""; position: absolute; z-index: -1; top: 0; right: 0; width: min(40rem, 80%); height: 30rem; pointer-events: none;
+  background: radial-gradient(closest-side at 65% 40%, rgba(94, 92, 230, 0.16), transparent), radial-gradient(closest-side at 35% 60%, rgba(10, 132, 255, 0.12), transparent); }
+.pv-eyebrow { display: inline-flex; align-items: center; gap: 0.75rem; margin: 0 0 1.5rem; font-size: 0.82rem; font-weight: 600; letter-spacing: 0.16em; color: var(--ui-text-2); }
+.pv-eyebrow::before { content: ""; width: 2rem; height: 2px; border-radius: 2px; background: linear-gradient(90deg, var(--c-blue), var(--c-indigo)); }
+.pv-headline { margin: 0; font-size: clamp(2.1rem, 5.2vw, 4.25rem); font-weight: 800; line-height: 1.22; letter-spacing: -0.045em; color: var(--ui-text); }
+.pv-nb { display: inline-block; }
+.pv-grad { background: linear-gradient(100deg, #0a84ff 0%, #5e5ce6 55%, #af52de 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.pv-sub { margin: 1.75rem 0 0; font-size: clamp(1rem, 1.5vw, 1.2rem); font-weight: 500; color: var(--ui-text-2); letter-spacing: 0.01em; }
+.pv-hero { margin-bottom: clamp(3.5rem, 9vw, 7rem); }
+.pv-chapter { display: grid; grid-template-columns: clamp(4.5rem, 10vw, 8rem) minmax(0, 1fr); gap: 1.5rem; padding: clamp(2rem, 4vw, 3rem) 0; border-top: 1px solid rgba(0, 0, 0, 0.08); }
+.pv-no { font-size: clamp(2.25rem, 4.5vw, 3.5rem); font-weight: 200; line-height: 1; letter-spacing: -0.04em; font-variant-numeric: tabular-nums;
+  background: linear-gradient(180deg, #5e5ce6, rgba(94, 92, 230, 0.35)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.pv-title { margin: 0.2rem 0 1.1rem; font-size: clamp(1.45rem, 2.6vw, 2.1rem); font-weight: 700; letter-spacing: -0.035em; line-height: 1.3; }
+.pv-text { margin: 0; font-size: clamp(0.98rem, 1.2vw, 1.08rem); line-height: 2.05; color: var(--ui-text-2); }
+.pv-links { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 1.6rem; }
+.pv-link { display: inline-flex; align-items: center; gap: 0.55rem; padding: 0.62rem 1.15rem 0.62rem 1.3rem; border-radius: 999px; font-size: 0.92rem; font-weight: 600; letter-spacing: 0.01em; color: var(--ui-text); text-decoration: none;
+  background: rgba(255, 255, 255, 0.85); border: 1px solid rgba(0, 0, 0, 0.08); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04); transition: border-color 0.2s, box-shadow 0.2s, transform 0.2s; }
+.pv-link i { font-size: 0.95em; color: var(--ui-accent); transition: transform 0.2s; }
+.pv-link:hover { color: var(--ui-text); text-decoration: none; border-color: rgba(10, 132, 255, 0.35); box-shadow: 0 4px 14px rgba(10, 132, 255, 0.12); transform: translateY(-1px); }
+.pv-link:hover i { transform: translateX(3px); }
+.pv-link.is-primary { color: #fff; border-color: transparent; background: linear-gradient(100deg, #0a84ff, #5e5ce6); box-shadow: 0 4px 14px rgba(94, 92, 230, 0.25); }
+.pv-link.is-primary i { color: #fff; }
+.pv-link.is-primary:hover { color: #fff; box-shadow: 0 8px 22px rgba(94, 92, 230, 0.32); }
+.pv-hero > *, .pv-chapter { animation: pv-in 0.9s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
+.pv-headline { animation-delay: 0.08s; }
+.pv-sub { animation-delay: 0.18s; }
+.pv-chapter:nth-of-type(1) { animation-delay: 0.3s; }
+.pv-chapter:nth-of-type(2) { animation-delay: 0.42s; }
+@keyframes pv-in { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
 @media (max-width: 767.98px) {
-  .pp-goal { flex-direction: column; align-items: flex-start; gap: 1rem; padding: 1.25rem; }
-  .pp-goal-list { font-size: 1.05rem; }
-  .pp-step { flex-direction: column; gap: 0.75rem; padding: 1.25rem; }
+  .pv-chapter { grid-template-columns: 1fr; gap: 0.75rem; }
+  .pv-text br { display: none; }
 }
 .rq { margin: 0 auto; }
 .rq-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem 1.5rem; margin-bottom: 1rem; }
