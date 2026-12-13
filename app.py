@@ -127,9 +127,9 @@ ECRS = [
     ("simplify", "簡素化（Simplify）", "もっと簡単にできないか"),
 ]
 
-# ---- 活動状況（製造部全体に公開する、案件の進み具合）----
+# ---- 案件進捗（製造部全体に公開する、案件の進み具合）----
 STAGES = [
-    ("start", "開始", "自動化したい業務の登録を受け付け、活動状況に載せる", ""),
+    ("start", "開始", "自動化したい業務の登録を受け付け、案件進捗に載せる", ""),
     ("request", "要求定義", "何に困っていて、何を実現したいかを本人と整理する", "手順1・2（アウトプットの確認・目的の明確化）"),
     ("spec", "要件定義", "ECRSで業務を最適化し、残る作業の仕様を決める", "手順3（ECRSによる最適化）"),
     ("build", "作成", "ツール・仕組みを作る。自主改善の案件は改善チームが伴走する", "手順4・5（自動化・高度化）"),
@@ -198,7 +198,7 @@ MONTHLY_KPI_LABELS = {
     "wants_tasks": "挙げられた業務（「自動化したい業務を登録」へ誘導）",
     "stance": "依頼したい率・一緒に取り組みたい率・自分で取り組みたい率",
     "new_tasks": "新規業務の件数",
-    "task_names": "挙げられた定型・定期業務",
+    "task_names": "挙げられたPCの定型・定期業務",
     "decreased_reason": "減った理由",
 }
 MONTHLY_KPI = {
@@ -440,7 +440,7 @@ class Task(db.Model):
             or "同じ情報を何度も入力する" in self.pains_list
         )
 
-    # ---- 進捗段階（活動状況） ----
+    # ---- 進捗段階（案件進捗） ----
     @property
     def stage_key(self):
         return self.stage if self.stage in C.STAGE_INDEX else "start"
@@ -480,7 +480,7 @@ class Task(db.Model):
 
     @property
     def board_note(self):
-        """活動状況に出すひとこと（進み具合のメモ。なければ、完了した案件は結果のメモ）"""
+        """案件進捗に出すひとこと（進み具合のメモ。なければ、完了した案件は結果のメモ）"""
         return self.progress_note or (self.result_note if self.status == "完了" else "")
 
     def set_stage(self, key, by=""):
@@ -879,7 +879,7 @@ def previous_choice(emp_id):
 # ===== 集計・KPI・次アクション提案 =====
 # ----- KPI・ダッシュボードのグラフ -----
 def time_totals(tasks):
-    """月間時間の合計・削減時間・年間削減工数（時間）と削減率。ダッシュボードと活動状況の成果で同じ数え方にする"""
+    """月間時間の合計・削減時間・年間削減工数（時間）と削減率。ダッシュボードと案件進捗の成果で同じ数え方にする"""
     total = sum(t.monthly_minutes or 0 for t in tasks)
     saved = sum(t.saved_minutes for t in tasks)
     return {
@@ -1390,7 +1390,7 @@ def monthly_question_stats(survey, responses):
 SURVEY_METRICS = [
     {"key": "n", "label": "回答者数", "unit": "人", "digits": 0, "better": "up", "tip": "その月度に回答した人の数（対象外の人の回答も含む）"},
     {"key": "response_rate", "label": "回答率", "unit": "%", "digits": 0, "better": "up", "tip": "回答した対象者 ÷ 対象者。対象者は人財一覧の人のうち、その月末に対象外でない人（対象者になる前の月は数えない）"},
-    {"key": "has_rate", "label": "定型・定期業務あり率", "unit": "%", "digits": 0, "better": "down", "tip": "①で「ある」と答えた人 ÷ ①に答えた人"},
+    {"key": "has_rate", "label": "PCの定型・定期業務あり率", "unit": "%", "digits": 0, "better": "down", "tip": "①で「ある」と答えた人 ÷ ①に答えた人"},
     {"key": "hours_month", "label": "推計 月間時間", "unit": "h", "digits": 0, "better": "down", "tip": f"1シフトあたりの時間（区分の中央値）× {SHIFTS_PER_MONTH}（1か月の出勤日数の目安）の合計"},
     {"key": "hours_per_person", "label": "1人あたり 月間時間", "unit": "h", "digits": 1, "better": "down", "tip": "推計 月間時間 ÷ ①で「ある」と答えた人"},
     {"key": "decreased_rate", "label": "減った率", "unit": "%", "digits": 0, "better": "up", "tip": "先月と比べて「減った」と答えた人 ÷ その設問に答えた人"},
@@ -1657,7 +1657,7 @@ def flow_detail(steps):
     return round(min(len(steps), 4) / 4 * 0.4 + sum(filled(x) for x in steps) / len(steps) * 0.6, 2)
 
 
-# ----- 活動状況のボード（開始 → 要求定義 → 要件定義 → 作成/伴走 → テスト → 確認 → 完了。順番待ちは着手の順） -----
+# ----- 案件進捗のボード（開始 → 要求定義 → 要件定義 → 作成/伴走 → テスト → 確認 → 完了。順番待ちは着手の順） -----
 def board_data(tasks):
     def since(t):
         return t.stage_since or datetime.min
@@ -2119,15 +2119,15 @@ CLS_TYPE = {"task": "work", "done": "work", "hold": "work", "abolished": "work",
 TASK_CLASSES = ("task", "done", "hold", "abolished")
 STATUS_MARKS = {"hold": "（保留）", "abolished": "（廃止済み）"}
 CLASS_DEFS = [
-    "classDef task fill:#e7f1ff,stroke:#0d6efd,color:#052c65",
+    "classDef task fill:#ecf0fd,stroke:#4a6fdc,color:#2c3f7d",
     "classDef done fill:#d1e7dd,stroke:#198754,color:#0f5132",
-    "classDef hold fill:#e7f1ff,stroke:#0d6efd,color:#052c65,stroke-dasharray:5 4",
-    "classDef abolished fill:#f1f3f5,stroke:#ced4da,color:#adb5bd",
-    "classDef work fill:#ffffff,stroke:#6c757d,color:#343a40",
-    "classDef pending fill:#f8f9fa,stroke:#adb5bd,color:#6c757d,stroke-dasharray:4 3",
+    "classDef hold fill:#ecf0fd,stroke:#4a6fdc,color:#2c3f7d,stroke-dasharray:5 4",
+    "classDef abolished fill:#f3f0eb,stroke:#d7d0c7,color:#b7b0a7",
+    "classDef work fill:#ffffff,stroke:#77716a,color:#3a3531",
+    "classDef pending fill:#f9f7f3,stroke:#b7b0a7,color:#77716a,stroke-dasharray:4 3",
     "classDef warn fill:#f8d7da,stroke:#dc3545,color:#842029",
     "classDef source fill:#fff3cd,stroke:#e0a800,color:#664d03",
-    "classDef output fill:#ffffff,stroke:#0d6efd,color:#052c65",
+    "classDef output fill:#ffffff,stroke:#4a6fdc,color:#2c3f7d",
     "classDef dupout fill:#ffe5d0,stroke:#fd7e14,color:#7a3a00,stroke-width:2px",
 ]
 INPUT_SOURCE_MAP = {
@@ -2328,8 +2328,12 @@ class Diagram:
         self.subgraphs = OrderedDict()
         self.edges = OrderedDict()
         self.clicks = OrderedDict()
+        self.owner = None  # いま描いている業務の番号（業務マップで、押した業務の流れを点滅させるため）
+        self.owned = defaultdict(set)  # 箱の id／線の (from, to) → その箱・線を描いた業務の番号
 
     def node(self, node_id, text, cls="task", subgraph=None, width=14, hint=None, medium=None, who=None, color=None):
+        if self.owner is not None:
+            self.owned[node_id].add(self.owner)
         if node_id not in self.nodes:
             ntype = CLS_TYPE.get(cls, "work")
             n = {"text": str(text or "").strip(), "cls": cls, "type": ntype, "hint": hint, "width": width, "group": None, "group_title": None,
@@ -2352,6 +2356,8 @@ class Diagram:
     def edge(self, a, b, kind="info", label="", method="", handoff="", show_method=False, inferred=False, note="", method_guess=False, method_edited=False):
         if not a or not b or a == b:
             return
+        if self.owner is not None:
+            self.owned[(a, b)].add(self.owner)
         new = {"type": kind, "label": label, "method": method or "", "handoff": handoff or "", "show_method": bool(show_method), "inferred": bool(inferred), "note": (note or "").strip(),
                "method_guess": bool(method_guess and method), "method_edited": bool(method_edited)}
         old = self.edges.get((a, b))
@@ -2439,7 +2445,7 @@ class Diagram:
         if self.edges:
             lines.append("  linkStyle default stroke:#5b8def,stroke-width:1.4px")
         if work_links:
-            lines.append(f"  linkStyle {','.join(work_links)} stroke:#495057,stroke-width:2.6px")
+            lines.append(f"  linkStyle {','.join(work_links)} stroke:#57514b,stroke-width:2.6px")
         for i, (url, tip) in self.clicks.items():
             lines.append(f'  click {i} "{url}" "{esc(tip)}"')
         return "\n".join(lines)
@@ -2468,6 +2474,21 @@ class Diagram:
             )
         return {"nodes": nodes, "edges": edges}
 
+    def task_flows(self, shown=None):
+        """業務ごとの流れ（その業務の登録から描いた箱と線。線の両はしの箱も含める）。shown（表示する図）にある箱・線だけ"""
+        flows = defaultdict(lambda: {"nodes": set(), "edges": set()})
+        for key, owners in self.owned.items():
+            for tid in owners:
+                if isinstance(key, tuple):
+                    flows[tid]["edges"].add(key)
+                    flows[tid]["nodes"].update(key)
+                else:
+                    flows[tid]["nodes"].add(key)
+        ids = {n["id"] for n in shown["nodes"]} if shown else set(self.nodes)
+        # 線は図に描く向きで渡す（向きを反転した線は to → from。Mermaid の線の id もこの向き）
+        drawn = {(e["from"], e["to"]): shown_pair(e) for e in shown["edges"]} if shown else {k: k for k in self.edges}
+        return {str(tid): {"nodes": sorted(f["nodes"] & ids), "edges": [list(drawn[e]) for e in sorted(f["edges"]) if e in drawn]} for tid, f in flows.items()}
+
 def _node_type(n):
     return n.get("type") if n.get("type") in ("work", "info") else CLS_TYPE.get(n.get("cls"), "work")
 
@@ -2490,7 +2511,7 @@ def graph_to_diagram(graph):
         if n.get("same"):
             d.nodes[n["id"]]["same"] = True
         if n.get("url"):
-            d.click(n["id"], n["url"], "案件詳細を開く")
+            d.click(n["id"], n["url"], "押すと、業務の中身を横に出します")
     for e in graph.get("edges", []):
         a, b = shown_pair(e)
         if a in d.nodes and b in d.nodes:
@@ -3396,7 +3417,7 @@ def _task_node(d, t):
     tid = f"t{t.id}"
     d.node(tid, t.name, task_cls(t), subgraph=_frame(t.workplace_id, _wp_name(t)),
            who={"actor": "team", "label": task_doer(t), "state": "ok"})
-    d.click(tid, url_for("cases.detail", task_id=t.id), "案件詳細を開く")
+    d.click(tid, url_for("cases.detail", task_id=t.id), "押すと、業務の中身を横に出します")
     return tid
 
 def _task_output(d, t, tid, dups=None):
@@ -3878,13 +3899,16 @@ def build_info_flow(tasks):
     dups = {name_key(grp["output"]) for grp in duplicate_output_groups()}
     outs = []
     for t in tasks:
+        d.owner = t.id
         tid = _task_node(d, t)
         if (t.output or "").strip():
             outs.append((t, _task_output(d, t, tid, dups)))
     for t in tasks:
+        d.owner = t.id
         _add_task_info(d, t, f"t{t.id}", outs, frame=_frame(t.workplace_id, _wp_name(t)))
     written = written_links()
     for t in tasks:
+        d.owner = t.id
         tid = f"t{t.id}"
         for other in _match_tasks(t.next_task, tasks, exclude=t):
             _name_link(d, tid, f"t{other.id}", written, _task_handoff(t, other, d))
@@ -3894,6 +3918,7 @@ def build_info_flow(tasks):
             for other in tasks:
                 if other is not t and same_name(t.output, other.prev_task):
                     d.edge(f"o{t.id}", f"t{other.id}", "info", inferred=True)
+    d.owner = None
     return d
 
 PENDING_MONTHS = 6
@@ -3938,10 +3963,12 @@ def add_pending_tasks(d, workplace_id=None, tasks=()):
         for t in tasks:
             if t.workplace_id != p["workplace_id"]:
                 continue
+            d.owner = t.id  # 未登録の業務へのつながりも、その業務の流れ（押したときに点滅させる範囲）に入れる
             if key in links[t.id][0]:
                 _name_link(d, f"t{t.id}", node, written)
             if key in links[t.id][1]:
                 _name_link(d, node, f"t{t.id}", written)
+    d.owner = None
     return d
 
 # ----- 図に添える表: 職場・部署の間の受け渡し、システム・情報源ごとの業務 -----
@@ -6427,10 +6454,34 @@ def _resolve_urls(suggestions):
     return suggestions
 
 
-@bp_main.route("/")
-def index():
-    if not session.get("user"):
-        return redirect(url_for("board.index"))
+# ダッシュボードの項目（区分, [(キー, 名前)]）。管理者のダッシュボードにはいつも全部、利用者向けには 管理 → 利用者向けダッシュボード で選んだものだけ出す
+DASH_ITEMS = [
+    ("活動の成果", [("saved_annual", "年間削減工数"), ("completed", "完了した改善"), ("routine_hours", "PCの定型・定期業務"), ("self_improvers", "自主改善者"),
+                ("progress_chart", "進み具合の推移（グラフ）")]),
+    ("柱① 業務改革", [("inventory", "棚卸し（登録業務）"), ("in_progress", "対応中の案件"), ("completion_rate", "案件完了率"), ("done_decisions", "廃止・統合・簡素化・自動化"),
+                  ("stages_chart", "改善案件の段階（グラフ）"), ("decisions_chart", "改善の方向（グラフ）")]),
+    ("柱② AI活用（業務の見える化）", [("sufficient", "業務情報の充足率"), ("verified", "確認済みの業務"), ("ai_analyzed", "AIで分析した業務")]),
+    ("柱③ 人材育成", [("accompanied", "伴走中の案件"), ("self_done", "自主改善で完了"), ("self_rate", "自分で・一緒に取り組みたい率"), ("wish", "意欲（グラフ）")]),
+    ("活動定着", [("response_rate", "月次アンケート回答率"), ("responses", "月次アンケートの回答"), ("new_this_month", "今月の新しい業務"),
+              ("active_workplaces", "参加している Gr・役割"), ("survey_chart", "アンケートの推移（グラフ）"), ("workplace_table", "Gr・役割別の参加状況（表）")]),
+]
+DASH_KEYS = [key for _group, items in DASH_ITEMS for key, _label in items]
+PUBLIC_DASH_KEY = "public_dashboard_items"
+PUBLIC_DASH_DEFAULT = ["saved_annual", "completed", "routine_hours", "progress_chart", "inventory", "completion_rate", "decisions_chart",
+                       "sufficient", "response_rate", "new_this_month", "active_workplaces"]
+
+
+def public_dashboard_items():
+    """利用者向けダッシュボードに出す項目のキー（ダッシュボードの並び順）。まだ選んでいなければ既定。空なら利用者向けは出さない"""
+    raw = Setting.get(PUBLIC_DASH_KEY)
+    chosen = set(_json_typed(raw, []) if raw else PUBLIC_DASH_DEFAULT)
+    return [key for key in DASH_KEYS if key in chosen]
+
+
+def _dashboard(items=None):
+    """items が None なら管理者のダッシュボード（全部と次のアクション）、リストなら利用者向け（その項目だけ）"""
+    full = items is None
+    shown = set(DASH_KEYS if full else items)
     k = kpis()
     progress = dashboard_progress()
     charts = {"timeline": progress["timeline"], "stages": progress["stages"], "decisions": progress["decisions"]}
@@ -6439,25 +6490,121 @@ def index():
         k=k,
         pr=progress,
         charts_json=_script_json(charts),
-        suggestions=_resolve_urls(suggest_actions()),
-        ai_suggestions=_json_column(Setting.get("ai_suggestions"), []),
+        suggestions=_resolve_urls(suggest_actions()) if full else [],
+        ai_suggestions=_json_column(Setting.get("ai_suggestions"), []) if full else [],
         wish_counts=people_summary(dx_people()),
+        full=full,
+        show=lambda *keys: any(key in shown for key in keys),
     )
 
+
+@bp_main.route("/")
+def index():
+    if not session.get("user"):
+        return redirect(url_for("board.index"))
+    return _dashboard()
+
+
+@bp_main.route("/dashboard")
+def public_dashboard():
+    """利用者向けのダッシュボード（ログインなしで見られる）"""
+    return _dashboard(public_dashboard_items())
+
 # ----- 活動目的（文は 管理 → 活動目的 で変えられる。設定 purpose_page） -----
+# ----- ヘッダーのタブと「自動化したい業務を登録」の入口の文言（管理 →「画面の文言とタブ」で変える） -----
+NAV_TABS = [  # (キー, 既定の名前, 管理者用か)。既定の並びもこの順
+    ("purpose", "活動目的", False), ("board", "案件進捗", False), ("dashboard", "ダッシュボード", False),
+    ("survey", "自動化したい業務を登録", False), ("monthly", "月次アンケート", False), ("bizmap", "業務マップ", False),
+    ("admin_dashboard", "ダッシュボード", True), ("cases", "改善案件一覧", True), ("admin_bizmap", "業務マップ", True),
+    ("results", "アンケート結果分析", True), ("people", "人財一覧", True), ("export", "CSV出力", True), ("admin", "管理", True),
+]
+NAV_DEFAULT = {key: label for key, label, _admin in NAV_TABS}
+NAV_NOTE = {"dashboard": "利用者向けの項目だけ。出す項目がないときはタブを出しません", "bizmap": "人の名前を除いた図",
+            "admin_dashboard": "全部の項目と次のアクション", "admin_bizmap": "氏名つきの図と編集"}
+ENTRY_TEXTS = [  # (キー, 管理の画面に出す名前, 既定の文, 長さの上限)
+    ("ai_title", "「AI と対話して登録」のボタンの名前", "AI と対話して登録", 30),
+    ("ai_text", "「AI と対話して登録」のボタンの説明", "手順書がなくても、AI と対話すると、自動化に必要な情報がまとまり登録できます", 120),
+    ("doc_title", "「手順書を送り登録」のボタンの名前", "手順書を送り登録", 30),
+    ("doc_text", "「手順書を送り登録」のボタンの説明", "手順書がある方は、こちらで簡単に登録できます。受け取った推進メンバーが登録します", 120),
+]
+ENTRY_DEFAULT = {key: text for key, _name, text, _limit in ENTRY_TEXTS}
+SCREEN_TEXTS_KEY = "screen_texts"
+TAB_LIMIT = 20
+
+
+def screen_texts():
+    """管理で変えたタブの名前・並びと入口の文言（{"tabs": {キー: 名前}, "order_user": [...], "order_admin": [...], "entry": {キー: 文}}）"""
+    store = request.environ if has_request_context() else {}  # 1回のリクエストの中だけ覚える（g はアプリのコンテキストごとなので、テストで持ち越す）
+    if "app.screen_texts" in store:
+        return store["app.screen_texts"]
+    raw = Setting.get(SCREEN_TEXTS_KEY)
+    data = _json_typed(raw, {}) if raw else {}
+    data = data if isinstance(data, dict) else {}
+    store["app.screen_texts"] = data
+    return data
+
+
+def _saved_text(group, key, default):
+    saved = screen_texts().get(group)
+    value = saved.get(key) if isinstance(saved, dict) else None
+    return value.strip() if isinstance(value, str) and value.strip() else default
+
+
+def tab(key):
+    """ヘッダーのタブの名前（管理で変えていなければ既定）。そのタブで開くページの見出しにも使う"""
+    return _saved_text("tabs", key, NAV_DEFAULT[key])
+
+
+def entry_text(key):
+    """「自動化したい業務を登録」の入口の文言（管理で変えていなければ既定）"""
+    return _saved_text("entry", key, ENTRY_DEFAULT[key])
+
+
+def tab_order(admin):
+    """タブの並び（利用者向けか管理者用か）。管理で並べた順に、知らないキーは除き、足りないキーは既定の順で後ろに足す"""
+    keys = [key for key, _label, is_admin in NAV_TABS if is_admin == admin]
+    saved = screen_texts().get("order_admin" if admin else "order_user")
+    order = list(dict.fromkeys(k for k in (saved if isinstance(saved, list) else []) if k in keys))
+    return order + [k for k in keys if k not in order]
+
+
+def nav_tabs(admin):
+    """ヘッダーに出すタブ（名前・行き先・選ばれているか）。admin=False は利用者向け、True は管理者用（ログイン中だけ出す）"""
+    user = session.get("user")
+    bp, ep = request.blueprint, request.endpoint
+    map_public = bp == "bizmap" and (not user or request.args.get("public") == "1")
+    links = {
+        "purpose": (url_for("main.purpose"), ep == "main.purpose"),
+        "board": (url_for("board.index"), bp == "board"),
+        "dashboard": (url_for("main.public_dashboard"), ep == "main.public_dashboard"),
+        "survey": (url_for("survey.index"), bp == "survey"),
+        "monthly": (url_for("monthly.form"), ep in ("monthly.form", "monthly.done")),
+        "bizmap": (url_for("bizmap.index", public=1) if user else url_for("bizmap.index"), map_public),
+        "admin_dashboard": (url_for("main.index"), ep == "main.index"),
+        "cases": (url_for("cases.index"), bp == "cases"),
+        "admin_bizmap": (url_for("bizmap.index"), bp == "bizmap" and not map_public),
+        "results": (url_for("monthly.results"), ep in ("monthly.results", "monthly.survey_admin")),
+        "people": (url_for("admin.employees"), ep == "admin.employees"),
+        "export": (url_for("export.index"), bp == "export"),
+        "admin": (url_for("admin.index"), bp == "admin" and ep != "admin.employees"),
+    }
+    hide = set() if public_dashboard_items() else {"dashboard"}
+    return [{"key": k, "label": tab(k), "href": links[k][0], "active": links[k][1]} for k in tab_order(admin) if k not in hide]
+
+
 PURPOSE_KEY = "purpose_page"
 PURPOSE_CHAPTERS, PURPOSE_LINKS_PER = 3, 3  # 章の数・章ごとのリンクの数（空の章・リンクは出さない）
-PURPOSE_TARGETS = [("survey", "自動化したい業務を登録", "survey.index"), ("board", "活動状況", "board.index"),
+PURPOSE_TARGETS = [("survey", "自動化したい業務を登録", "survey.index"), ("board", "案件進捗", "board.index"),
                    ("bizmap", "業務マップ", "bizmap.index"), ("monthly", "月次アンケート", "monthly.form")]
 PURPOSE_MAX = {"headline": 40, "accent": 40, "lead": 120, "vision": 80, "vision_text": 400, "closing": 80, "title": 40, "text": 800, "label": 30}
 PURPOSE_DEFAULT = {
     "headline": "わずらわしい定型業務を、", "accent": "ぜんぶ自動化する。", "lead": "人がやらなくていい仕事をなくし、人員生産性を上げる。",
-    "vision": "定型業務は、仕組みがこなす。\n人は、人にしかできない仕事へ。",
+    "vision": "PCの定型・定期業務は、仕組みがこなす。\n人は、人にしかできない仕事へ。",
     "vision_text": "業務全体のつながりが見え、製造部全体で改善が回り続ける。\nそんな製造部をつくる。",
     "chapters": [
         {"title": "まずは、時間をあける。",
          "text": "改善は、主業務がきちんとこなせてこそ。\n自動化したい業務を登録すると、推進メンバーが一緒に見直して自動化する。\n空いた時間は、主業務と次の改善へ。",
-         "links": [{"label": "自動化したい業務を登録する", "to": "survey", "primary": True}, {"label": "自動化の状況を見る", "to": "board"}]},
+         "links": [{"label": "自動化したい業務を登録する", "to": "survey"}, {"label": "案件進捗を見る", "to": "board"}]},
         {"title": "つながりを、見える化する。",
          "text": "個々の改善が積み重なり、業務全体のつながりはブラックボックスに。\n登録された業務から、製造部全体の業務マップを描く。\nみなさんの仕事が、最後にどこへつながるのか。見えれば、点の改善が全体の改善に変わる。",
          "links": [{"label": "製造部の業務マップを見る", "to": "bizmap"}]},
@@ -6483,8 +6630,8 @@ def _clean_purpose(data):
         ch = ch if isinstance(ch, dict) else {}
         links = [x if isinstance(x, dict) else {} for x in (ch.get("links") if isinstance(ch.get("links"), list) else [])[:PURPOSE_LINKS_PER]]
         out["chapters"].append({"title": line(ch.get("title"), PURPOSE_MAX["title"]), "text": _purpose_lines(ch.get("text"), PURPOSE_MAX["text"]),
-                                "links": [{"label": line(x.get("label"), PURPOSE_MAX["label"]), "to": str(x.get("to") or "") if str(x.get("to") or "") in targets else "",
-                                           "primary": bool(x.get("primary"))} for x in links]})
+                                "links": [{"label": line(x.get("label"), PURPOSE_MAX["label"]), "to": str(x.get("to") or "") if str(x.get("to") or "") in targets else ""}
+                                          for x in links]})
     return out
 
 
@@ -7388,7 +7535,7 @@ def set_stage(task_id):
     changed = task.set_stage(key, (f.get("by") or task.assignee or "").strip())
     db.session.commit()
     if changed:
-        flash(f"「{task.name}」を「{task.stage_name}」にしました。活動状況に反映されます。", "success")
+        flash(f"「{task.name}」を「{task.stage_name}」にしました。案件進捗に反映されます。", "success")
     else:
         flash("段階は変わっていません。", "secondary")
     return redirect(f.get("next") or url_for("cases.detail", task_id=task.id))
@@ -7403,7 +7550,7 @@ def toggle_hold(task_id):
         flash("完了した案件は保留にできません。", "warning")
     else:
         task.status = "保留"
-        flash("保留にしました。活動状況では「保留中」に表示されます。", "success")
+        flash("保留にしました。案件進捗では「保留中」に表示されます。", "success")
     db.session.commit()
     return redirect(url_for("cases.detail", task_id=task.id))
 
@@ -7474,10 +7621,12 @@ def _graph_data(row):
 def _merged_graph(kind, workplace_id, scoped=None):
     tasks, truncated = scoped or _drawn_tasks(_filtered_tasks(workplace_id))
     with show_names():
-        auto = _build(tasks, workplace_id).to_graph()
+        built = _build(tasks, workplace_id)
+        auto = built.to_graph()
     scope = scope_key(workplace_id)
     row = _flow_row(kind, scope)
     merged = merge_graph(auto, _graph_data(row))
+    merged["flows"] = built.task_flows(merged)  # 業務ごとの流れ（押した業務の箱と線を点滅させる。番号と id だけなので、利用者の図にもそのまま渡す）
     with show_names():
         merged["same"] = same_candidates(merged, tasks)
     merged["meta"] = {
@@ -7510,7 +7659,7 @@ def public_graph(merged, tasks, workplace_id=None):
         if m.get("type") == "work":
             m["who"] = base["who"] if base and not n.get("who_edited") else _mask_lines(n.get("who"))
         tid = _task_id_of(n["id"]) if n.get("url") else None
-        m["url"] = url_for("board.task_detail", task_id=tid) if tid else None  # 案件詳細はログインが要るので、活動状況の案件のページへ
+        m["url"] = url_for("board.task_detail", task_id=tid) if tid else None  # 案件詳細はログインが要るので、案件進捗の案件のページへ
         nodes.append(m)
     edges = [dict(e, label=mask_person_names(e.get("label") or ""), note=mask_person_names(e.get("note") or "")) for e in merged["edges"]]
     return dict(merged, nodes=nodes, edges=edges, same=[])
@@ -7527,7 +7676,7 @@ def index():
     if public:  # 図だけ（表と「同じものかもしれない箱」の欄は出さない）。箱は推進メンバーの図と同じなので、未登録の業務の数も同じ
         shown = public_graph(merged, tasks, workplace_id)
         flow, legend = flow_view(graph_to_diagram(shown) if shown["nodes"] else None)
-        return render_template("bizmap/index.html", **page, flow=flow, legend=legend, saved_at=None, focus_label="")
+        return render_template("bizmap/index.html", **page, flow=flow, legend=legend, saved_at=None, focus_label="", task_flows=shown.get("flows") or {})
     shown, focus_label = merged, ""
     if request.args.get("focus") == "same" and merged["same"]:
         pair = (request.args.get("pair") or "").strip()
@@ -7551,7 +7700,27 @@ def index():
         same_done=same_done(),
         same_ai_at=_map_same_ai()["at"],
         focus_label=focus_label,
+        task_flows=merged.get("flows") or {},
     )
+
+@bp_bizmap.route("/task/<int:task_id>")
+def task_panel(task_id):
+    """業務マップのサイドバーに出す業務の中身（読み取りだけ）。ログインしていない人と public=1 には、人の名前を出さない"""
+    task = _get_or_404(Task, task_id)
+    public = not session.get("user") or request.args.get("public") == "1"
+    txt = (lambda s: mask_person_names(s or "")) if public else (lambda s: s or "")
+    return render_template("bizmap/_panel.html", task=task, public=public, txt=txt, plan=start_plan().get(task.id))
+
+
+@bp_bizmap.route("/mine")
+def mine():
+    """ユーザーIDで登録された業務の番号（業務マップで、その人の業務の箱を点滅させる）"""
+    emp_id = (request.args.get("emp_id") or "").strip()
+    if not emp_id:
+        return jsonify({"ids": []})
+    tasks = Task.query.join(Respondent, Task.respondent_id == Respondent.id).filter(same_emp_id(Respondent.emp_id, emp_id)).all()
+    return jsonify({"ids": [t.id for t in tasks]})
+
 
 def _back_to_same(f):
     """「同じものかもしれない箱」の欄へ戻る（絞り込みと、！の箱の流れだけの表示を引き継ぐ）"""
@@ -8033,10 +8202,59 @@ def intake_preview():
 # ----- 活動目的 -----
 def _purpose_form(content):
     """編集の欄: 章とリンクを決まった数まで空きで埋める"""
-    blank = {"label": "", "to": "", "primary": False}
+    blank = {"label": "", "to": ""}
     chapters = [dict(ch, links=ch["links"] + [blank] * (PURPOSE_LINKS_PER - len(ch["links"]))) for ch in content["chapters"]]
     chapters += [{"title": "", "text": "", "links": [blank] * PURPOSE_LINKS_PER}] * (PURPOSE_CHAPTERS - len(chapters))
     return render_template("admin/purpose.html", p=dict(content, chapters=chapters), targets=PURPOSE_TARGETS, limits=PURPOSE_MAX)
+
+
+# ----- 画面の文言とタブ（ヘッダーのタブの名前・並び、「自動化したい業務を登録」の入口の文言） -----
+@bp_admin.route("/screen")
+def screen_page():
+    rows = lambda admin: [{"key": k, "default": NAV_DEFAULT[k], "value": _saved_text("tabs", k, ""), "note": NAV_NOTE.get(k, "")} for k in tab_order(admin)]
+    entry = [{"key": k, "name": name, "default": text, "limit": limit, "value": _saved_text("entry", k, "")} for k, name, text, limit in ENTRY_TEXTS]
+    return render_template("admin/screen.html", user_tabs=rows(False), admin_tabs=rows(True), entry=entry, tab_limit=TAB_LIMIT)
+
+
+@bp_admin.post("/screen")
+def save_screen():
+    f = request.form
+    if f.get("reset"):
+        Setting.set(SCREEN_TEXTS_KEY, "")
+        db.session.commit()
+        flash("ヘッダーのタブと入口の文言を、最初の名前と並びに戻しました。", "success")
+        return redirect(url_for("admin.screen_page"))
+    tabs = {k: (f.get("tab_" + k) or "").strip()[:TAB_LIMIT] for k in NAV_DEFAULT}
+    entry = {k: (f.get("entry_" + k) or "").strip()[:limit] for k, _name, _text, limit in ENTRY_TEXTS}
+    data = {
+        "tabs": {k: v for k, v in tabs.items() if v and v != NAV_DEFAULT[k]},
+        "order_user": [k for k in f.getlist("order_user") if k in NAV_DEFAULT],
+        "order_admin": [k for k in f.getlist("order_admin") if k in NAV_DEFAULT],
+        "entry": {k: v for k, v in entry.items() if v and v != ENTRY_DEFAULT[k]},
+    }
+    Setting.set(SCREEN_TEXTS_KEY, json.dumps(data, ensure_ascii=False))
+    db.session.commit()
+    flash("ヘッダーのタブと入口の文言を保存しました。", "success")
+    return redirect(url_for("admin.screen_page"))
+
+
+# ----- 利用者向けダッシュボード -----
+@bp_admin.route("/dashboard")
+def public_dashboard_page():
+    return render_template("admin/dashboard.html", groups=DASH_ITEMS, chosen=set(public_dashboard_items()))
+
+
+@bp_admin.post("/dashboard")
+def save_public_dashboard():
+    if request.form.get("reset"):
+        Setting.set(PUBLIC_DASH_KEY, "")
+        flash("利用者向けダッシュボードを、最初の選び方に戻しました。", "success")
+    else:
+        chosen = [key for key in DASH_KEYS if key in set(request.form.getlist("items"))]
+        Setting.set(PUBLIC_DASH_KEY, json.dumps(chosen, ensure_ascii=False))
+        flash("利用者向けダッシュボードに出す項目を保存しました。" if chosen else "利用者向けダッシュボードに出す項目がないので、利用者のナビに「ダッシュボード」は出しません。", "success")
+    db.session.commit()
+    return redirect(url_for("admin.public_dashboard_page"))
 
 
 @bp_admin.route("/purpose")
@@ -8056,7 +8274,7 @@ def save_purpose():
         "headline": f.get("headline"), "accent": f.get("accent"), "lead": f.get("lead"), "closing": f.get("closing"),
         "vision": f.get("vision"), "vision_text": f.get("vision_text"),
         "chapters": [{"title": f.get(f"ch{i}_title"), "text": f.get(f"ch{i}_text"),
-                      "links": [{"label": f.get(f"ch{i}_link{j}_label"), "to": f.get(f"ch{i}_link{j}_to"), "primary": f.get(f"ch{i}_link{j}_primary")}
+                      "links": [{"label": f.get(f"ch{i}_link{j}_label"), "to": f.get(f"ch{i}_link{j}_to")}
                                 for j in range(PURPOSE_LINKS_PER)]} for i in range(PURPOSE_CHAPTERS)]})
     problem = ""
     if not (content["headline"] or content["accent"]):
@@ -8075,7 +8293,8 @@ def save_purpose():
 @bp_admin.post("/demo/load")
 def load_demo():
     n = seed_demo()
-    flash(f"デモデータを投入しました（業務 {n} 件、人財一覧のデモの12人と月次アンケート4か月分を含む）。", "success")
+    people = Employee.query.filter_by(is_demo=True).count()
+    flash(f"デモデータを投入しました（業務 {n} 件、人財一覧のデモの{people}人と月次アンケート4か月分を含む）。", "success")
     return redirect(url_for("main.index"))
 
 @bp_admin.post("/demo/clear")
@@ -8516,7 +8735,7 @@ def export_tasks():
         "ID", "業務名", "回答者", "Gr・役割", "目的", "アウトプット", "利用者", "利用者補足", "入力情報", "入力情報補足",
         "前の業務", "後の業務", "関わる人・部署", "情報の受取元",
         "頻度", "1回あたり時間", "担当人数", "月間時間(分)", "使用ツール", "作業の性質", "困りごと", "困りごと補足",
-        "改善の希望", "自分で改善", "ステータス", "進捗段階", "段階更新日", "活動状況のひとこと", "改善方針", "担当区分", "担当者", "手順完了", "改善後月間時間(分)", "削減(分/月)",
+        "改善の希望", "自分で改善", "ステータス", "進捗段階", "段階更新日", "案件進捗のひとこと", "改善方針", "担当区分", "担当者", "手順完了", "改善後月間時間(分)", "削減(分/月)",
         "担当者確認", "AI優先度", "AIフラグ", "AI要約", "登録日", "勤務", "手順（聞き取り）", "AI推定の項目",
         "分からなかったこと", "改善後の流れ（AI案）", *[f"ECRSメモ {label}" for _key, label, _q in C.ECRS], "改善内容・結果", "確認者",
     ]
@@ -8688,7 +8907,7 @@ def download_all():
             z.writestr(f"{key}_{stamp}.csv", _csv_bytes(header, rows))
     return Response(mem.getvalue(), mimetype="application/zip", headers={"Content-Disposition": f"attachment; filename=portal_csv_{stamp}.zip"})
 
-# ===== 画面: 活動状況 =====
+# ===== 画面: 案件進捗 =====
 bp_board = Blueprint("board", __name__, url_prefix="/board")
 
 
@@ -8704,7 +8923,6 @@ def index():
     return render_template(
         "board/index.html",
         b=board_data(tasks),
-        hl=highlights(tasks),
         workplaces=workplaces,
         selected_wp=selected,
         show_names=board_shows_names(),
@@ -8721,22 +8939,18 @@ def task_detail(task_id):
 def board_shows_names():
     return Setting.get("board_show_names", "1") != "0"
 
-def highlights(tasks):
-    completed = [t for t in tasks if t.status == "完了"]
-    recent = sorted(completed, key=lambda t: (t.completed_at or datetime.min, t.id), reverse=True)[:2]
-    return {"tasks": len(tasks), **time_totals(tasks), "recent": recent}
 
 # ===== テンプレート =====
 TEMPLATES = {
     'admin/employees.html': r'''{% extends "base.html" %}
-{% block title %}人財一覧{% endblock %}
+{% block title %}{{ C.tab('people') }}{% endblock %}
 {% block content %}
 {% macro member_mark(st, ans) %}{% if st == 'yes' %}<i class="bi bi-check-lg member-yes" title="回答あり"></i>{% elif st == 'out' %}<span class="member-out" title="月末時点で対象外{{ '（回答はありますが数えません）' if ans else '' }}">対象外</span>{% elif st == 'before' %}<span class="member-before" title="対象者になる前の月">－</span>{% endif %}{% endmacro %}
 {% macro multi_filter(key, label, options, selected) %}<th><div class="dropdown member-filter" data-filter="{{ key }}"><button type="button" class="form-select form-select-sm member-filter-btn" data-bs-toggle="dropdown" data-bs-auto-close="outside" data-bs-popper-config='{"strategy":"fixed"}' aria-expanded="false" aria-label="{{ label }}で絞り込む">すべて</button>
 <div class="dropdown-menu member-filter-menu">{% for value, text in options %}<label class="form-check"><input class="form-check-input" type="checkbox" value="{{ value }}"{% if value in selected %} checked{% endif %}><span class="form-check-label">{{ text }}</span></label>{% endfor %}<button type="button" class="btn btn-link btn-sm p-0 member-filter-clear">すべて表示</button></div></div></th>{% endmacro %}
 <div class="d-flex flex-wrap justify-content-between align-items-end gap-2 mb-3">
   <div>
-    <h2 class="mb-1">人財一覧{{ C.tip("月次アンケートか「自動化したい業務を登録」に一度でも回答した人が、ユーザーIDごとに1行で自動で載ります。一人ひとりの回答の中身を1列に1つずつ出しているので、列名で並べ替え、見出しの下の欄で絞り込んで、目的に合わせて人を探してください（出す列は「表示する列」で選べます）。退職や他部門への異動で回答率の分母から外す人は「対象外」にチェックします。") }}</h2>
+    <h2 class="mb-1">{{ C.tab('people') }}{{ C.tip("月次アンケートか「自動化したい業務を登録」に一度でも回答した人が、ユーザーIDごとに1行で自動で載ります。一人ひとりの回答の中身を1列に1つずつ出しているので、列名で並べ替え、見出しの下の欄で絞り込んで、目的に合わせて人を探してください（出す列は「表示する列」で選べます）。退職や他部門への異動で回答率の分母から外す人は「対象外」にチェックします。") }}</h2>
   </div>
 </div>
 
@@ -9033,7 +9247,7 @@ TEMPLATES = {
 {% macro rule_input(key, label, col='col-6 col-md-3 col-xl-2', type='number', max=none) %}<div class="{{ col }}"><label class="form-label small mb-0" for="iq-{{ key }}">{{ label }}</label><input type="{{ type }}" class="form-control form-control-sm" id="iq-{{ key }}"{% if max %} maxlength="{{ max }}"{% endif %}></div>{% endmacro %}
 {% block content %}
 <nav aria-label="breadcrumb"><ol class="breadcrumb small mb-2">
-  <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">管理</a></li>
+  <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">{{ C.tab('admin') }}</a></li>
   <li class="breadcrumb-item active">AI の聞き取りの設定</li>
 </ol></nav>
 <h2 class="mb-3">AI の聞き取りの設定{{ C.tip("「自動化したい業務を登録」で AI が本人に聞くときの、項目・順番・聞き方・ルール・道具を決めます。保存するとすぐ効きます（再起動は不要）。ここで変えられないのは、1回に1問だけ聞くこと、答えの形（JSON と state）、推測で手順を作らないこと、返事に氏名を書かないこと、「分からない」を unknowns に入れて先へ進むことです。") }}</h2>
@@ -9217,14 +9431,14 @@ TEMPLATES = {
 {% endblock %}
 ''',
     'admin/purpose.html': r'''{% extends "base.html" %}
-{% block title %}活動目的の編集{% endblock %}
+{% block title %}{{ C.tab('purpose') }}の編集{% endblock %}
 {% block content %}
 <nav aria-label="breadcrumb"><ol class="breadcrumb small mb-2">
-  <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">管理</a></li>
-  <li class="breadcrumb-item active">活動目的</li>
+  <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">{{ C.tab('admin') }}</a></li>
+  <li class="breadcrumb-item active">{{ C.tab('purpose') }}</li>
 </ol></nav>
 <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
-  <h2 class="mb-0 me-auto">活動目的{{ C.tip("ログインなしで見られる「活動目的」のページの文を変えます。保存するとすぐ変わります。空にした章・リンク・メッセージは出しません。") }}</h2>
+  <h2 class="mb-0 me-auto">{{ C.tab('purpose') }}{{ C.tip("ログインなしで見られる「活動目的」のページの文を変えます。保存するとすぐ変わります。空にした章・リンク・メッセージは出しません。") }}</h2>
   <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('main.purpose') }}" target="_blank" rel="noopener"><i class="bi bi-box-arrow-up-right"></i> ページを開く</a>
 </div>
 <form method="post" action="{{ url_for('admin.save_purpose') }}">
@@ -9246,15 +9460,14 @@ TEMPLATES = {
     <h5 class="card-title">やること {{ no }}{% if loop.first %}{{ C.tip("「そのために、やること」の下に番号を付けて並べます。見出し・文・リンクがすべて空のものは出しません。番号は出すものに上から付きます。") }}{% endif %}</h5>
     <div class="mb-2"><label class="form-label small mb-0" for="pv-ch{{ i }}-title">見出し</label><input type="text" class="form-control form-control-sm" id="pv-ch{{ i }}-title" name="ch{{ i }}_title" maxlength="{{ limits.title }}" value="{{ ch.title }}"></div>
     <div class="mb-2"><label class="form-label small mb-0" for="pv-ch{{ i }}-text">文{{ C.tip("改行したところで行を分けて出します（スマホでは続けて出します）。") }}</label><textarea class="form-control form-control-sm" id="pv-ch{{ i }}-text" name="ch{{ i }}_text" rows="3" maxlength="{{ limits.text }}">{{ ch.text }}</textarea></div>
-    <div class="form-label small mb-1">リンク{{ C.tip("表示する文字を空にすると出しません。「色付き」にしたリンクは、色の付いた目立つボタンになります。") }}</div>
+    <div class="form-label small mb-1">リンク{{ C.tip("表示する文字を空にすると出しません。ボタンはどれも同じ色です。") }}</div>
     {% for ln in ch.links %}{% set j = loop.index0 %}
     <div class="row g-2 align-items-center mb-1">
       <div class="col-md-6"><input type="text" class="form-control form-control-sm" name="ch{{ i }}_link{{ j }}_label" maxlength="{{ limits.label }}" value="{{ ln.label }}" placeholder="表示する文字" aria-label="{{ no }} のリンク {{ j + 1 }} の文字"></div>
-      <div class="col-8 col-md-4"><select class="form-select form-select-sm" name="ch{{ i }}_link{{ j }}_to" aria-label="{{ no }} のリンク {{ j + 1 }} の行き先">
+      <div class="col-md-6"><select class="form-select form-select-sm" name="ch{{ i }}_link{{ j }}_to" aria-label="{{ no }} のリンク {{ j + 1 }} の行き先">
         <option value="">（行き先を選ぶ）</option>
         {% for key, label, _endpoint in targets %}<option value="{{ key }}"{% if ln.to == key %} selected{% endif %}>{{ label }}</option>{% endfor %}
       </select></div>
-      <div class="col-4 col-md-2"><div class="form-check mb-0"><input class="form-check-input" type="checkbox" id="pv-ch{{ i }}-l{{ j }}-primary" name="ch{{ i }}_link{{ j }}_primary" value="1"{% if ln.primary %} checked{% endif %}><label class="form-check-label small" for="pv-ch{{ i }}-l{{ j }}-primary">色付き</label></div></div>
     </div>
     {% endfor %}
   </div></div>
@@ -9270,11 +9483,142 @@ TEMPLATES = {
 </form>
 {% endblock %}
 ''',
+    'bizmap/_panel.html': r'''{% from "board/_macros.html" import stepper with context %}
+{# 業務マップのサイドバーの中身。public のときは人の名前を出さない（txt で名前を伏せる） #}
+<div class="bm-panel-meta">{{ task.workplace.name if task.workplace else 'Gr・役割未設定' }}{% if not public and task.respondent and task.respondent.name %}／{{ task.respondent.name }}{% endif %}</div>
+<h3 class="bm-panel-name">{{ txt(task.name) }}</h3>
+<div class="mb-2">
+  <span class="badge text-bg-{{ C.STATUS_BADGE.get(task.status, 'secondary') }}">{{ '順番待ち' if task.status == '受付' else task.status }}</span>
+  {% if task.decision and task.decision != '未定' %}<span class="badge text-bg-dark">{{ task.decision }}</span>{% endif %}
+</div>
+<section class="bm-panel-sec">
+  <h4>進み具合</h4>
+  {{ stepper(task, small=True) }}
+  <p class="small mt-2 mb-0">いまは <b>{{ task.stage_name }}</b>{% if task.is_on_hold %}（保留）{% endif %}</p>
+  {% if plan %}<p class="small mt-2 mb-0">着手順番 <b>{{ plan.rank }} 番目</b>（順番待ち {{ plan.total }} 件中）・着手の予定時期 <b>{{ plan.month }}</b></p>{% endif %}
+  {% set note = task.board_note %}{% if note %}<p class="small mt-2 mb-0">{{ txt(note) }}</p>{% endif %}
+</section>
+{% if task.status == '完了' %}
+<section class="bm-panel-sec">
+  <h4>改善の結果</h4>
+  <p class="mb-1">月 {{ C.fmt_num(task.monthly_minutes or 0) }} 分 → {% if task.after_minutes is not none %}{{ C.fmt_num(task.after_minutes) }} 分{% else %}－{% endif %}{% if task.saved_minutes %}<b class="ms-2 text-success">−{{ C.fmt_num(task.saved_minutes) }} 分</b>{% endif %}</p>
+  {% if task.result_note %}<p class="small mb-0">{{ txt(task.result_note) }}</p>{% endif %}
+</section>
+{% endif %}
+<section class="bm-panel-sec">
+  <h4>業務の内容</h4>
+  <dl class="bm-panel-dl">
+    <dt>時間</dt><dd>月間 <b>{{ task.monthly_minutes|hours }} 時間</b>{% set parts = [C.FREQUENCY_HINTS.get(task.frequency, task.frequency) if task.frequency == '不定期' else task.frequency, task.duration, (task.headcount or 1)|string ~ '人']|select|list %}（{{ parts|join('／') }}）</dd>
+    {% if task.steps %}<dt>手順</dt><dd><ol class="mb-0 ps-3">{% for x in task.steps %}<li>{{ txt(x.action) }}</li>{% endfor %}</ol></dd>{% endif %}
+    <dt>目的</dt><dd>{{ txt(task.purpose) or '－' }}</dd>
+    <dt>できるもの</dt><dd>{{ txt(task.output) or '－' }}</dd>
+    <dt>使う人</dt><dd>{{ txt(task.output_users_list|join('・')) or '－' }}</dd>
+    <dt>困りごと</dt><dd>{{ task.pains_list|join('・') or '－' }}</dd>
+    <dt>改善の希望</dt><dd>{{ txt(task.wish) or '－' }}</dd>
+  </dl>
+</section>
+{% if not public %}<a class="btn btn-sm btn-outline-primary" href="{{ url_for('cases.detail', task_id=task.id) }}" target="_blank" rel="noopener"><i class="bi bi-box-arrow-up-right"></i> 案件詳細を開く</a>{% endif %}
+''',
+    'admin/screen.html': r'''{% extends "base.html" %}
+{% block title %}画面の文言とタブ{% endblock %}
+{% macro tab_rows(rows, group) %}
+<ol class="list-group list-group-numbered sc-tabs" data-group="{{ group }}">
+  {% for r in rows %}
+  <li class="list-group-item sc-tab">
+    <input type="hidden" name="order_{{ group }}" value="{{ r.key }}">
+    <div class="sc-tab-name">
+      <input type="text" class="form-control form-control-sm" name="tab_{{ r.key }}" value="{{ r.value if r.value != r.default else '' }}" placeholder="{{ r.default }}" maxlength="{{ tab_limit }}" aria-label="「{{ r.default }}」のタブの名前">
+      {% if r.note %}{{ C.tip(r.note) }}{% endif %}
+    </div>
+    <div class="btn-group btn-group-sm sc-move" role="group" aria-label="並びを変える">
+      <button type="button" class="btn btn-outline-secondary" data-move="up" title="ひとつ左へ（上へ）"><i class="bi bi-arrow-up"></i></button>
+      <button type="button" class="btn btn-outline-secondary" data-move="down" title="ひとつ右へ（下へ）"><i class="bi bi-arrow-down"></i></button>
+    </div>
+  </li>
+  {% endfor %}
+</ol>
+{% endmacro %}
+{% block content %}
+<nav aria-label="breadcrumb"><ol class="breadcrumb">
+  <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">{{ C.tab('admin') }}</a></li>
+  <li class="breadcrumb-item active">画面の文言とタブ</li>
+</ol></nav>
+<h2 class="mb-3">画面の文言とタブ{{ C.tip("ヘッダーのタブの名前と並び、「自動化したい業務を登録」の入口の文言を変えます。空の欄は最初の名前（薄い字）のままです。保存するとすぐ全員の画面に出ます。") }}</h2>
+<form method="post">
+  <div class="row g-3 mb-3">
+    <div class="col-lg-6"><div class="card h-100"><div class="card-body">
+      <h5 class="card-title">ヘッダーのタブ（だれでも見られる）{{ C.tip("上から順に、ヘッダーの左から並びます。矢印で並びを変えます。タブの名前は、そのタブで開くページの見出しにも使います。") }}</h5>
+      {{ tab_rows(user_tabs, "user") }}
+    </div></div></div>
+    <div class="col-lg-6"><div class="card h-100"><div class="card-body">
+      <h5 class="card-title">ヘッダーのタブ（管理者用）{{ C.tip("ログイン中だけ、🔒 の右に並びます。上から順に左から並びます。") }}</h5>
+      {{ tab_rows(admin_tabs, "admin") }}
+    </div></div></div>
+  </div>
+  <div class="card mb-3"><div class="card-body">
+    <h5 class="card-title">「自動化したい業務を登録」の入口{{ C.tip("タブを開いたときの、2つの大きなボタンの文言です。見出しはタブの名前と同じです。ボタンの名前は、その先のページの見出しにも使います（手順書のページ）。") }}</h5>
+    <div class="row g-3">
+      {% for e in entry %}
+      <div class="{{ 'col-md-4' if e.key.endswith('_title') else 'col-md-8' }}">
+        <label class="form-label small mb-1" for="entry-{{ e.key }}">{{ e.name }}</label>
+        <input type="text" class="form-control" id="entry-{{ e.key }}" name="entry_{{ e.key }}" value="{{ e.value if e.value != e.default else '' }}" placeholder="{{ e.default }}" maxlength="{{ e.limit }}">
+      </div>
+      {% endfor %}
+    </div>
+  </div></div>
+  <div class="d-flex flex-wrap gap-2">
+    <button class="btn btn-primary">保存</button>
+    <button class="btn btn-outline-secondary" name="reset" value="1" data-confirm="タブの名前・並びと入口の文言を、最初に戻しますか？">最初に戻す</button>
+  </div>
+</form>
+{% endblock %}
+{% block scripts %}
+<script>
+// 矢印で行を上下に動かす（送る順番が、タブの並びになる）
+document.addEventListener("click", function (e) {
+  var b = e.target.closest ? e.target.closest("[data-move]") : null;
+  if (!b) return;
+  var row = b.closest(".sc-tab"), list = row.parentNode;
+  if (b.dataset.move === "up" && row.previousElementSibling) list.insertBefore(row, row.previousElementSibling);
+  if (b.dataset.move === "down" && row.nextElementSibling) list.insertBefore(row.nextElementSibling, row);
+  b.focus();
+});
+</script>
+{% endblock %}
+''',
+    'admin/dashboard.html': r'''{% extends "base.html" %}
+{% block title %}利用者向けダッシュボード{% endblock %}
+{% block content %}
+<nav aria-label="breadcrumb"><ol class="breadcrumb">
+  <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">{{ C.tab('admin') }}</a></li>
+  <li class="breadcrumb-item active">利用者向けダッシュボード</li>
+</ol></nav>
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+  <h2 class="mb-0">利用者向けダッシュボード{{ C.tip("ログインしていない人のナビに出る「ダッシュボード」に、どの項目を出すかを選びます。管理者のダッシュボードには、いつも全部の項目と「次のアクション」が出ます。1つも選ばないと、利用者のナビに「ダッシュボード」は出ません。") }}</h2>
+  <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('main.public_dashboard') }}" target="_blank" rel="noopener"><i class="bi bi-box-arrow-up-right"></i> 利用者向けを開く</a>
+</div>
+<form method="post">
+  <div class="row g-3 mb-3">
+  {% for group, items in groups %}
+    <div class="col-md-6 col-xl-4"><div class="card h-100"><div class="card-body">
+      <h5 class="card-title">{{ group }}</h5>
+      {% for key, label in items %}<div class="form-check mb-1"><input class="form-check-input" type="checkbox" name="items" value="{{ key }}" id="dash-{{ key }}"{% if key in chosen %} checked{% endif %}><label class="form-check-label" for="dash-{{ key }}">{{ label }}</label></div>
+      {% endfor %}
+    </div></div></div>
+  {% endfor %}
+  </div>
+  <div class="d-flex flex-wrap gap-2">
+    <button class="btn btn-primary">保存</button>
+    <button class="btn btn-outline-secondary" name="reset" value="1" data-confirm="最初の選び方に戻しますか？">最初の選び方に戻す</button>
+  </div>
+</form>
+{% endblock %}
+''',
     'admin/mail.html': r'''{% extends "base.html" %}
 {% block title %}メール設定{% endblock %}
 {% block content %}
 <nav aria-label="breadcrumb"><ol class="breadcrumb small mb-2">
-  <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">管理</a></li>
+  <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">{{ C.tab('admin') }}</a></li>
   <li class="breadcrumb-item active">メール設定</li>
 </ol></nav>
 <h2 class="mb-3">メール設定{{ C.tip("「手順書を送り登録」で送られた手順書を、推進メンバーへメールで届けます。config.py の SMTP_〜・MAIL_〜 が初期値で、ここで保存した値が優先されます。保存するとすぐ効きます（再起動は不要）。") }}</h2>
@@ -9353,7 +9697,7 @@ TEMPLATES = {
 {%- endmacro %}
 {% block content %}
 <nav aria-label="breadcrumb"><ol class="breadcrumb small mb-2">
-  <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">管理</a></li>
+  <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">{{ C.tab('admin') }}</a></li>
   <li class="breadcrumb-item active">業務マップの区分</li>
 </ol></nav>
 <h2 class="mb-3">業務マップの区分{{ C.tip("業務マップは「作業」「情報」の箱と、「仕事の流れ」「情報の流れ」の線だけで描きます。ここでは、作業のだれ・情報の媒体・情報の流れの方法・仕事の流れの引き継ぎ方の区分と、名前から見分けるための語を決めます。業務マップ・案件の流れ図・聞き取り中の図・編集画面の判定がそろって変わります（編集画面で手で選んだものは残ります）。\n判定に使う語は「、」で区切ります。英字の語は単語として見分け、全角の英数字は半角とみなします。「～課」のように「～」で始めると語尾だけで見分けます（後ろが文末・かっこ・ひらがなのとき）。「除く語」の部分は判定に使いません（例: Word の除く語に「パスワード」）。上から順に見て、最初に当てはまった区分になります（▲▼で順番を変えられます）。「組み込み」の行は判定と書き戻しに使うため消せませんが、名前や語は変えられます。") }}</h2>
@@ -9523,9 +9867,9 @@ TEMPLATES = {
 {% endblock %}
 ''',
     'admin/index.html': r'''{% extends "base.html" %}
-{% block title %}管理{% endblock %}
+{% block title %}{{ C.tab('admin') }}{% endblock %}
 {% block content %}
-<h2 class="mb-3">管理</h2>
+<h2 class="mb-3">{{ C.tab('admin') }}</h2>
 
 <div class="row g-3">
   <div class="col-lg-6">
@@ -9535,7 +9879,7 @@ TEMPLATES = {
       <div class="mb-2"><label class="form-label small mb-0" for="project-subtitle">サブタイトル{{ C.tip("画面の左上、プロジェクト名の下に小さく出す一言です。空にすると出しません。") }}</label><input type="text" name="project_subtitle" id="project-subtitle" class="form-control form-control-sm" maxlength="40" value="{{ settings.project_subtitle }}"></div>
       <div class="form-check mb-2">
         <input class="form-check-input" type="checkbox" name="board_show_names" value="1" id="board-show-names" {% if settings.board_show_names != '0' %}checked{% endif %}>
-        <label class="form-check-label small" for="board-show-names">活動状況に登録者の氏名を表示する（外すとGr・役割名のみ）</label>
+        <label class="form-check-label small" for="board-show-names">案件進捗に登録者の氏名を表示する（外すとGr・役割名のみ）</label>
       </div>
       <div class="mb-2"><label class="form-label small mb-0" for="starts-per-month">1か月に着手できる件数{{ C.tip("順番待ちの案件の「着手の予定時期」の目安を計算するのに使います。順番が早い案件から、来月に N 件、その次の月に N 件…と割り当てます。") }}</label><input type="number" name="starts_per_month" id="starts-per-month" class="form-control form-control-sm" style="max-width: 7rem" min="1" max="99" value="{{ C.starts_per_month() }}"></div>
       <button class="btn btn-primary btn-sm">保存</button>
@@ -9544,6 +9888,16 @@ TEMPLATES = {
     <div class="card mb-3"><div class="card-body">
       <h5 class="card-title">活動目的{{ C.tip("ナビの一番左「活動目的」のページの見出し・目指す姿・やること・リンク・一番下のメッセージを変えます。保存するとすぐ変わります。") }}</h5>
       <a class="btn btn-sm btn-outline-primary" href="{{ url_for('admin.purpose_page') }}"><i class="bi bi-flag"></i> 活動目的を編集</a>
+    </div></div>
+
+    <div class="card mb-3"><div class="card-body">
+      <h5 class="card-title">画面の文言とタブ{{ C.tip("ヘッダーのタブの名前と並び、「自動化したい業務を登録」の入口の2つのボタンの文言を変えます。") }}</h5>
+      <a class="btn btn-sm btn-outline-primary" href="{{ url_for('admin.screen_page') }}"><i class="bi bi-input-cursor-text"></i> タブと文言を編集</a>
+    </div></div>
+
+    <div class="card mb-3"><div class="card-body">
+      <h5 class="card-title">利用者向けダッシュボード{{ C.tip("ログインしていない人に見せるダッシュボードに、どの項目を出すかを選びます。") }}</h5>
+      <a class="btn btn-sm btn-outline-primary" href="{{ url_for('admin.public_dashboard_page') }}"><i class="bi bi-speedometer2"></i> 表示する項目を選ぶ</a>
     </div></div>
 
     <div class="card mb-3"><div class="card-body">
@@ -9631,7 +9985,7 @@ TEMPLATES = {
   <div class="card login-card"><div class="card-body">
     <div class="login-mark"><i class="bi bi-person-lock"></i></div>
     <h1 class="login-title">ログイン</h1>
-    <p class="login-sub">推進メンバー用です。「活動目的」「活動状況」「自動化したい業務を登録」「月次アンケート」「業務マップ（人の名前なし）」はログインなしで使えます。</p>
+    <p class="login-sub">推進メンバー用です。{% for t in C.nav_tabs(False) %}「{{ t.label }}{% if t.key == 'bizmap' %}（人の名前なし）{% endif %}」{% endfor %}はログインなしで使えます。</p>
     {% if error %}<div class="alert alert-danger py-2 small">{{ error }}</div>{% endif %}
     <form method="post" action="{{ url_for('auth.login') }}">
       <input type="hidden" name="next" value="{{ next }}">
@@ -9646,7 +10000,7 @@ TEMPLATES = {
       <button class="btn btn-primary btn-lg w-100">ログイン</button>
     </form>
   </div></div>
-  <p class="text-center small mt-3"><a href="{{ url_for('board.index') }}">活動状況へ戻る</a></p>
+  <p class="text-center small mt-3"><a href="{{ url_for('board.index') }}">{{ C.tab('board') }}へ戻る</a></p>
 </div>
 {% endblock %}
 ''',
@@ -9655,7 +10009,7 @@ TEMPLATES = {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#f5f5f7">
+  <meta name="theme-color" content="#f7f5f1">
   <title>{% block title %}{% endblock %} | {{ settings.project_name or C.DEFAULT_SETTINGS.project_name }}</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -9675,21 +10029,14 @@ TEMPLATES = {
     <div class="collapse navbar-collapse" id="nav">
       {% set bp = request.blueprint %}
       <ul class="navbar-nav me-auto">
-        <li class="nav-item"><a class="nav-link {% if request.endpoint == 'main.purpose' %}active{% endif %}" href="{{ url_for('main.purpose') }}">活動目的</a></li>
-        <li class="nav-item"><a class="nav-link {% if bp == 'board' %}active{% endif %}" href="{{ url_for('board.index') }}">活動状況</a></li>
-        <li class="nav-item"><a class="nav-link {% if bp == 'survey' %}active{% endif %}" href="{{ url_for('survey.index') }}">自動化したい業務を登録</a></li>
-        <li class="nav-item"><a class="nav-link {% if request.endpoint in ('monthly.form', 'monthly.done') %}active{% endif %}" href="{{ url_for('monthly.form') }}">月次アンケート</a></li>
-        {% if not current_user %}<li class="nav-item"><a class="nav-link {% if bp == 'bizmap' %}active{% endif %}" href="{{ url_for('bizmap.index') }}">業務マップ</a></li>{% endif %}
+        {# タブの名前と並びは 管理 →「画面の文言とタブ」で変える（C.nav_tabs） #}
+        {% for t in C.nav_tabs(False) %}<li class="nav-item"><a class="nav-link {% if t.active %}active{% endif %}" href="{{ t.href }}">{{ t.label }}</a></li>
+        {% endfor %}
         {% if current_user %}
         <li class="nav-sep" aria-hidden="true"></li>
         <li class="nav-lock" title="管理者メニュー"><i class="bi bi-lock-fill"></i></li>
-        <li class="nav-item"><a class="nav-link nav-link-admin {% if request.endpoint == 'main.index' %}active{% endif %}" href="{{ url_for('main.index') }}">ダッシュボード</a></li>
-        <li class="nav-item"><a class="nav-link nav-link-admin {% if bp == 'cases' %}active{% endif %}" href="{{ url_for('cases.index') }}">改善案件一覧</a></li>
-        <li class="nav-item"><a class="nav-link nav-link-admin {% if bp == 'bizmap' %}active{% endif %}" href="{{ url_for('bizmap.index') }}">業務マップ</a></li>
-        <li class="nav-item"><a class="nav-link nav-link-admin {% if request.endpoint in ('monthly.results', 'monthly.survey_admin') %}active{% endif %}" href="{{ url_for('monthly.results') }}">アンケート結果分析</a></li>
-        <li class="nav-item"><a class="nav-link nav-link-admin {% if request.endpoint == 'admin.employees' %}active{% endif %}" href="{{ url_for('admin.employees') }}">人財一覧</a></li>
-        <li class="nav-item"><a class="nav-link nav-link-admin {% if bp == 'export' %}active{% endif %}" href="{{ url_for('export.index') }}">CSV出力</a></li>
-        <li class="nav-item"><a class="nav-link nav-link-admin {% if bp == 'admin' and request.endpoint != 'admin.employees' %}active{% endif %}" href="{{ url_for('admin.index') }}">管理</a></li>
+        {% for t in C.nav_tabs(True) %}<li class="nav-item"><a class="nav-link nav-link-admin {% if t.active %}active{% endif %}" href="{{ t.href }}">{{ t.label }}</a></li>
+        {% endfor %}
         {% endif %}
       </ul>
       {% if current_user %}
@@ -9739,14 +10086,14 @@ TEMPLATES = {
 </html>
 ''',
     'bizmap/edit.html': r'''{% extends "base.html" %}
-{% block title %}{{ kind_label }}の編集{% endblock %}
+{% block title %}{{ C.tab('admin_bizmap') }}の編集{% endblock %}
 {% block content %}
 <div id="fe-app" class="fe-wrap"
      data-kind="{{ kind }}" data-workplace="{{ workplace_id or '' }}"
      data-api="{{ url_for('bizmap.api_graph_get') }}">
   <div class="fe-toolbar">
     <div class="fe-title">
-      <strong>{{ kind_label }}</strong> <span class="text-muted">— {{ scope_label }}</span>{{ C.tip("操作:\n箱をつまんで動かす（何もない所をつまむと画面が動く。ホイールで拡大・縮小）\n箱のふちの ● から引っぱると線を引く（相手の箱の上で離す。何もない所で離すと、そこに新しい箱ができる）\n線をクリックして、端の ● をつまむと別の箱につなぎ替える\n箱をダブルクリックで名前を直す。何もない所をダブルクリックで箱を足す\n箱や線をクリックして Delete で消す\n箱をクリックして ⚙ で種類・だれ・媒体・色。線をクリックで方法・引き継ぎ方・向き\nShift を押しながらつまむと、まとめて選ぶ\n作業どうしは仕事の流れ、作業と情報は情報の流れ。情報どうしは結べません") }}
+      <strong>{{ C.tab('admin_bizmap') }}</strong> <span class="text-muted">— {{ scope_label }}</span>{{ C.tip("操作:\n箱をつまんで動かす（何もない所をつまむと画面が動く。ホイールで拡大・縮小）\n箱のふちの ● から引っぱると線を引く（相手の箱の上で離す。何もない所で離すと、そこに新しい箱ができる）\n線をクリックして、端の ● をつまむと別の箱につなぎ替える\n箱をダブルクリックで名前を直す。何もない所をダブルクリックで箱を足す\n箱や線をクリックして Delete で消す\n箱をクリックして ⚙ で種類・だれ・媒体・色。線をクリックで方法・引き継ぎ方・向き\nShift を押しながらつまむと、まとめて選ぶ\n作業どうしは仕事の流れ、作業と情報は情報の流れ。情報どうしは結べません") }}
       <span id="fe-status" class="fe-status text-muted"></span>
     </div>
     <div class="fe-buttons">
@@ -9779,7 +10126,7 @@ TEMPLATES = {
       <svg class="fe-svg" id="fe-svg">
         <defs>
           <marker id="fe-arrow-info" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#5b8def"/></marker>
-          <marker id="fe-arrow-work" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#495057"/></marker>
+          <marker id="fe-arrow-work" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#57514b"/></marker>
           <marker id="fe-arrow-temp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#f08c00"/></marker>
         </defs>
         <g id="fe-edges"></g>
@@ -9848,7 +10195,7 @@ TEMPLATES = {
 ''',
     'bizmap/index.html': r'''{% extends "base.html" %}
 {% from "flow/_macros.html" import zoom_toolbar, flow_canvas %}
-{% block title %}業務マップ{% endblock %}
+{% block title %}{{ C.tab('bizmap' if public else 'admin_bizmap') }}{% endblock %}
 {% macro same_form(action, kind, a='', b='', task_id='', label='', cls='btn-outline-primary') -%}
 <form method="post" action="{{ url_for('bizmap.same') }}" class="d-inline">
   <input type="hidden" name="action" value="{{ action }}"><input type="hidden" name="kind" value="{{ kind }}">
@@ -9860,7 +10207,7 @@ TEMPLATES = {
 {%- endmacro %}
 {% block content %}
 {% set wp = args.get('workplace_id') or None %}
-<h2 class="mb-3">業務マップ{% if public %}{{ C.tip("登録された業務から、仕事の流れ（作業 → 作業）と情報の流れ（情報 → 作業 → 情報）を1枚の図にしています。案件が増えるほど製造部の業務全体像が描かれていきます。人の名前は出しません（Gr・役割・役職・部署で表します）。") }}{% if current_user %} <span class="badge text-bg-secondary align-middle">利用者に見える図</span>{% endif %}{% else %}{{ C.tip("登録された業務から、仕事の流れ（作業 → 作業）と情報の流れ（情報 → 作業 → 情報）を1枚の図に自動生成します。案件が増えるほど製造部の業務全体像が描かれていきます。間違いは「この図を編集する」で手で直せ、直した内容は保存され、新しい業務を取り込んで再生成しても残ります。ログインしていない人には、人の名前を除いた同じ図だけが見えます。") }}{% endif %}</h2>
+<h2 class="mb-3">{{ C.tab('bizmap' if public else 'admin_bizmap') }}{% if public %}{{ C.tip("登録された業務から、仕事の流れ（作業 → 作業）と情報の流れ（情報 → 作業 → 情報）を1枚の図にしています。案件が増えるほど製造部の業務全体像が描かれていきます。人の名前は出しません（Gr・役割・役職・部署で表します）。") }}{% if current_user %} <span class="badge text-bg-secondary align-middle">利用者に見える図</span>{% endif %}{% else %}{{ C.tip("登録された業務から、仕事の流れ（作業 → 作業）と情報の流れ（情報 → 作業 → 情報）を1枚の図に自動生成します。案件が増えるほど製造部の業務全体像が描かれていきます。間違いは「この図を編集する」で手で直せ、直した内容は保存され、新しい業務を取り込んで再生成しても残ります。ログインしていない人には、人の名前を除いた同じ図だけが見えます。") }}{% endif %}</h2>
 
 <form method="get" class="card mb-3"><div class="card-body py-2">
   {% if public and current_user %}<input type="hidden" name="public" value="1">{% endif %}
@@ -9872,7 +10219,16 @@ TEMPLATES = {
         {% for w in workplaces %}<option value="{{ w.id }}" {% if args.get('workplace_id')|string == w.id|string %}selected{% endif %}>{{ w.name }}</option>{% endfor %}
       </select>
     </div>
-    <div class="col-6 col-md-9 small text-muted text-end">
+    {% if flow %}<div class="col-12 col-md-5">
+      <label class="form-label small mb-0" for="map-me">自分の業務を確認{{ C.tip("ユーザーIDを入れると、その人が登録した業務の箱が図の中で点滅します。自分の仕事が、全体のどの部分を担っているかを確かめられます。") }}</label>
+      <div class="input-group input-group-sm">
+        <input type="text" id="map-me" class="form-control" placeholder="ユーザーID" autocomplete="off" aria-describedby="map-me-msg">
+        <button type="button" class="btn btn-primary" id="map-me-go">確認</button>
+        <button type="button" class="btn btn-outline-secondary d-none" id="map-me-clear">消す</button>
+      </div>
+      <div class="small mt-1" id="map-me-msg" aria-live="polite"></div>
+    </div>{% endif %}
+    <div class="col-12 {{ 'col-md-4' if flow else 'col-md-9' }} small text-muted text-end">
       図に載せた業務 {{ task_count }} 件{% if pending_count %}・月次で挙がった未登録の業務 {{ pending_count }} 件{% endif %}
     </div>
   </div>
@@ -9886,7 +10242,7 @@ TEMPLATES = {
     <div class="card" id="map-info"><div class="card-body">
       <div class="d-flex justify-content-between align-items-start flex-wrap gap-2">
         <div>
-          <h5 class="mb-1">業務マップ{{ C.tip("取り出し元の情報 → 業務 → できるもの → 渡す相手の作業。箱は作業（四角・だれつき）と情報（媒体の形とアイコン）の2種類、線は仕事の流れ（濃い太い線）と情報の流れ（青い細い線）の2種類で、名前から推定したつながりはそれぞれ点線です。聞き取りで答えた名前で描き、同じ名前は1つの箱にまとめます。Gr・役割ごとの枠に業務を置き、点線は名前から推定したつながり（ある業務のできるものを別の業務が使っている、前後の業務）です。灰色の点線の箱は、月次アンケートで挙がったものの、まだ流れを登録していない業務です。保留中の業務は点線の枠に「（保留）」、廃止した業務は薄い色に「（廃止済み）」を付けます。" ~ ("\n業務の箱をクリックすると" ~ ("活動状況の案件のページ" if public else "案件詳細") ~ "を開きます。" if flow else "")) }}
+          <h5 class="mb-1">{{ C.tab('bizmap' if public else 'admin_bizmap') }}{{ C.tip("取り出し元の情報 → 業務 → できるもの → 渡す相手の作業。箱は作業（四角・だれつき）と情報（媒体の形とアイコン）の2種類、線は仕事の流れ（濃い太い線）と情報の流れ（青い細い線）の2種類で、名前から推定したつながりはそれぞれ点線です。聞き取りで答えた名前で描き、同じ名前は1つの箱にまとめます。Gr・役割ごとの枠に業務を置き、点線は名前から推定したつながり（ある業務のできるものを別の業務が使っている、前後の業務）です。灰色の点線の箱は、月次アンケートで挙がったものの、まだ流れを登録していない業務です。保留中の業務は点線の枠に「（保留）」、廃止した業務は薄い色に「（廃止済み）」を付けます。" ~ ("\n業務の箱を押すと、画面を移らずに右のサイドバーへ業務の中身を出します。" if flow else "")) }}
             {% if saved_at %}<span class="badge text-bg-warning align-middle" title="編集画面で直した名前・だれ・媒体・色・線・追加・削除を反映しています（配置は編集画面だけで使います）">手修正あり（{{ saved_at }}）</span>{% endif %}
             {% if focus_label %}<span class="badge text-bg-warning align-middle"><i class="bi bi-exclamation-circle-fill"></i> {{ focus_label }}だけ</span>{% endif %}
           </h5>
@@ -10070,10 +10426,20 @@ TEMPLATES = {
   </div>
   {% endif %}
 </div>
+<script type="application/json" id="bm-flows">{{ task_flows|tojson }}</script>
+<aside class="offcanvas offcanvas-end bm-panel" tabindex="-1" id="bm-panel" data-bs-backdrop="false" data-bs-scroll="true" aria-labelledby="bm-panel-title"
+  data-url="{{ url_for('bizmap.task_panel', task_id=0) }}" data-mine-url="{{ url_for('bizmap.mine') }}" data-public="{{ '1' if public else '0' }}">
+  <div class="offcanvas-header">
+    <h2 class="offcanvas-title bm-panel-title" id="bm-panel-title">業務の中身</h2>
+    <button type="button" class="btn-close" data-bs-dismiss="offcanvas" aria-label="閉じる"></button>
+  </div>
+  <div class="offcanvas-body" id="bm-panel-body"></div>
+</aside>
 {% endblock %}
 {% block scripts %}
 <script src="{{ C.MERMAID_JS }}"></script>
 <script src="{{ url_for('static', filename='flows.js') }}"></script>
+<script src="{{ url_for('static', filename='bizmap.js') }}"></script>
 {% endblock %}
 ''',
     'board/_macros.html': r'''
@@ -10116,7 +10482,7 @@ TEMPLATES = {
 {% block title %}{{ task.name }}{% endblock %}
 {% block content %}
 <nav aria-label="breadcrumb"><ol class="breadcrumb small mb-2">
-  <li class="breadcrumb-item"><a href="{{ url_for('board.index') }}">活動状況</a></li>
+  <li class="breadcrumb-item"><a href="{{ url_for('board.index') }}">{{ C.tab('board') }}</a></li>
   <li class="breadcrumb-item active">{{ task.name }}</li>
 </ol></nav>
 
@@ -10186,7 +10552,7 @@ TEMPLATES = {
 ''',
     'board/index.html': r'''{% extends "base.html" %}
 {% from "board/_macros.html" import row with context %}
-{% block title %}活動状況{% endblock %}
+{% block title %}{{ C.tab('board') }}{% endblock %}
 {% block content %}
 {% set n_done, n_active, n_hold, n_wait = b.done|length, b.active|length, b.hold|length, b.waiting|length %}
 <header class="pb-head">
@@ -10196,7 +10562,7 @@ TEMPLATES = {
       <select name="workplace_id" class="pb-scope-select" aria-label="Gr・役割で絞り込む" onchange="this.form.submit()">
         <option value="">全体</option>
         {% for w in workplaces %}<option value="{{ w.id }}" {% if selected_wp and selected_wp.id == w.id %}selected{% endif %}>{{ w.name }}</option>{% endfor %}
-      </select>活動状況
+      </select>{{ C.tab('board') }}
     </h1>
   </form>
   <div class="pb-summary">
@@ -10223,27 +10589,6 @@ TEMPLATES = {
     </div>
   </div>
 </header>
-
-{% if hl.tasks %}
-<section class="pb-wins" aria-label="これまでの成果">
-  <div class="pb-strip">
-    <div class="card pb-stat"><div class="card-body">
-      <div class="stat-head"><span class="stat-tile tile-green"><i class="bi bi-hourglass-split"></i></span><span class="stat-label">年間削減工数</span></div>
-      <div class="stat-value">{{ C.fmt_num(hl.saved_annual_hours) }}<span class="stat-unit">時間</span></div>
-      <div class="stat-sub">月 {{ C.fmt_num(hl.saved_hours) }} 時間 ・ 削減率 {{ C.fmt_num(hl.reduction_rate, 1) }}%（棚卸し月間 {{ C.fmt_num(hl.total_hours, 1) }} 時間に対して）</div>
-    </div></div>
-    {% for t in hl.recent %}
-    <div class="card pb-case"><div class="card-body">
-      <div class="stat-head"><span class="stat-tile tile-teal"><i class="bi bi-trophy"></i></span><span class="stat-label">改善事例</span></div>
-      <div class="pb-case-name"><a href="{{ url_for('cases.detail' if current_user else 'board.task_detail', task_id=t.id) }}">{{ t.name }}</a></div>
-      <div class="pb-case-meta">{{ t.workplace.name if t.workplace else '' }}{% if show_names and (t.assignee or t.respondent) %} · {{ t.assignee or t.respondent.name }}{% endif %}{% if t.decision and t.decision != '未定' %} · {{ t.decision }}{% endif %}</div>
-      <div class="pb-case-num">月 {{ C.fmt_num(t.monthly_minutes or 0) }} 分 → {% if t.after_minutes is not none %}{{ C.fmt_num(t.after_minutes) }} 分{% else %}－{% endif %}{% if t.saved_minutes %}<b class="pb-case-save">−{{ C.fmt_num(t.saved_minutes) }} 分</b>{% endif %}</div>
-      {% if t.result_note %}<div class="pb-case-note">{{ t.result_note }}</div>{% endif %}
-    </div></div>
-    {% endfor %}
-  </div>
-</section>
-{% endif %}
 
 <section>
   <h2 class="pb-section">進行中 <span class="pb-n">{{ n_active }}</span></h2>
@@ -10284,7 +10629,7 @@ TEMPLATES = {
 {% block title %}{{ task.name }}{% endblock %}
 {% block content %}
 <nav aria-label="breadcrumb"><ol class="breadcrumb small mb-2">
-  <li class="breadcrumb-item"><a href="{{ url_for('cases.index') }}">改善案件一覧</a></li>
+  <li class="breadcrumb-item"><a href="{{ url_for('cases.index') }}">{{ C.tab('cases') }}</a></li>
   <li class="breadcrumb-item active">{{ task.name }}</li>
 </ol></nav>
 
@@ -10429,7 +10774,7 @@ TEMPLATES = {
     <div class="card mb-3"><div class="card-body">
       <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
         <h5 class="card-title mb-0">進捗（製造部全体に公開）</h5>
-        <a class="small" href="{{ url_for('board.index') }}">活動状況を見る</a>
+        <a class="small" href="{{ url_for('board.index') }}">{{ C.tab('board') }}を見る</a>
       </div>
       {{ stepper(task) }}
       <div class="d-flex justify-content-between align-items-center mt-2 gap-2 flex-wrap">
@@ -10463,7 +10808,7 @@ TEMPLATES = {
           <input type="text" name="assignee" class="form-control form-control-sm" value="{{ task.assignee or '' }}">
         </div>
         <div class="col-12">
-          <label class="form-label small mb-0">活動状況のひとこと（今の状況・次の予定）</label>
+          <label class="form-label small mb-0">案件進捗のひとこと（今の状況・次の予定）</label>
           <input type="text" name="progress_note" class="form-control form-control-sm" value="{{ task.progress_note or '' }}" placeholder="例：11月中旬にテスト予定" maxlength="120">
         </div>
       </div>
@@ -10594,7 +10939,7 @@ TEMPLATES = {
 
     <form method="post" action="{{ url_for('cases.withdraw_task', task_id=task.id) }}" class="card mt-3" data-confirm="「{{ task.name }}」の登録を取り消しますか？AI の聞き取りの記録・流れ図・段階の記録も消え、元に戻せません。"><div class="card-body">
       <h5 class="card-title">登録の取り消し（管理者）{{ C.tip("間違えて登録された業務や、同じ業務の二重登録を消します。本人は「自動化したい業務を登録」の画面から取り消せません。") }}</h5>
-      <p class="small text-muted">取り消すと活動状況・ダッシュボード・業務マップからも消え、元に戻せません。続けるか迷うときは「保留」にしてください。</p>
+      <p class="small text-muted">取り消すと案件進捗・ダッシュボード・業務マップからも消え、元に戻せません。続けるか迷うときは「保留」にしてください。</p>
       <button class="btn btn-outline-danger btn-sm w-100">この登録を取り消す</button>
     </div></form>
   </div>
@@ -10607,7 +10952,7 @@ TEMPLATES = {
 ''',
     'cases/index.html': r'''{% extends "base.html" %}
 {% from "board/_macros.html" import stepper with context %}
-{% block title %}改善案件一覧{% endblock %}
+{% block title %}{{ C.tab('cases') }}{% endblock %}
 {% macro opt(name, value, text, default=none) -%}<option value="{{ value }}" {% if args.get(name, default) == value|string %}selected{% endif %}>{{ text }}</option>{%- endmacro %}
 {% macro pick(label, name) -%}
 <div class="col-6 col-md-4 col-xl">
@@ -10620,7 +10965,7 @@ TEMPLATES = {
 {%- endmacro %}
 {% block content %}
 <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
-  <h2 class="mb-0">改善案件一覧{{ C.tip("登録された業務はすべて改善案件です。まだ手を付けていない（受付の）業務のうち、希望が「なくしたい・減らしたい」か、困りごとのある業務を「案件候補」として数えます。") }}</h2>
+  <h2 class="mb-0">{{ C.tab('cases') }}{{ C.tip("登録された業務はすべて改善案件です。まだ手を付けていない（受付の）業務のうち、希望が「なくしたい・減らしたい」か、困りごとのある業務を「案件候補」として数えます。") }}</h2>
   <div class="d-flex gap-2">
     <a class="btn btn-primary btn-sm" href="{{ url_for('survey.index') }}">自動化したい業務を登録する</a>
   </div>
@@ -10652,7 +10997,7 @@ TEMPLATES = {
 <div class="table-responsive">
 <table class="table table-sm table-hover align-middle bg-white">
   <thead><tr>
-    <th>業務名</th><th>Gr・役割／登録者</th><th class="text-end">月間</th><th>改善の希望</th><th>自分で</th><th>ステータス</th><th>進捗（活動状況）</th><th>手順</th><th>確認</th><th>AI</th>
+    <th>業務名</th><th>Gr・役割／登録者</th><th class="text-end">月間</th><th>改善の希望</th><th>自分で</th><th>ステータス</th><th>進捗</th><th>手順</th><th>確認</th><th>AI</th>
   </tr></thead>
   <tbody>
   {% for t in tasks %}
@@ -10704,58 +11049,67 @@ TEMPLATES = {
 {%- endmacro %}
 ''',
     'index.html': r'''{% extends "base.html" %}
-{% block title %}ダッシュボード{% endblock %}
+{% block title %}{{ C.tab('admin_dashboard' if full else 'dashboard') }}{% endblock %}
 {% from "stats/_macros.html" import num, pct, delta, card, chart_card with context %}
 {% macro vs_prev(key, unit, better='up') -%}
 {% set sl, sp = pr.survey_last, pr.survey_prev %}{% if sl %}{{ sl.label }}{% if sp %} {{ delta(sl[key], sp[key], unit, better) }}<span class="text-muted"> 前の月度と比べて</span>{% endif %}{% else %}月次アンケートの回答はまだありません{% endif %}
 {%- endmacro %}
 {% block content %}
-{% if k.task_count == 0 %}
+{% if full and k.task_count == 0 %}
 <div class="alert alert-info">
   まだ業務が登録されていません。<a href="{{ url_for('monthly.form') }}">月次アンケート</a>・<a href="{{ url_for('survey.index') }}">自動化したい業務を登録</a>から始めるか、
-  <a href="{{ url_for('admin.index') }}">管理</a>画面からデモデータを投入すると画面の動きを確認できます。
+  <a href="{{ url_for('admin.index') }}">{{ C.tab('admin') }}</a>画面からデモデータを投入すると画面の動きを確認できます。
 </div>
 {% endif %}
-<h2 class="mb-2">ダッシュボード{{ C.tip("3本柱（業務改革・AI活用・人材育成）と活動定着の進み具合と成果を、1か所で見るページです。詳しい内容は、改善案件一覧・業務マップ・アンケート結果分析・人財一覧で見られます。") }}</h2>
+<h2 class="mb-2">{{ C.tab('admin_dashboard' if full else 'dashboard') }}{% if full %}{{ C.tip("3本柱（業務改革・AI活用・人材育成）と活動定着の進み具合と成果を、1か所で見るページです。詳しい内容は、改善案件一覧・業務マップ・アンケート結果分析・人財一覧で見られます。利用者向けのダッシュボードに出す項目は、管理 →「利用者向けダッシュボード」で選べます。") }}{% else %}{{ C.tip("PCの定型・定期業務をなくす活動の、進み具合と成果をまとめたページです。") }}{% endif %}</h2>
+{% if not show(*C.DASH_KEYS) %}<p class="text-muted">いまは表示する項目がありません。</p>{% endif %}
 {% set sl = pr.survey_last %}
 
+{% if show('saved_annual', 'completed', 'routine_hours', 'self_improvers', 'progress_chart') %}
 <h2 class="section-title">活動の成果</h2>
-<div class="row g-3 mb-2">
-  {% call card('bi-hourglass-split', 'tile-green', '年間削減工数', C.fmt_num(k.saved_annual_hours), '時間', '完了した案件の、改善前後の月間時間の差 × 12') %}削減率 {{ C.fmt_num(k.reduction_rate, 1) }}%（棚卸し月間 {{ C.fmt_num(k.total_hours, 1) }} 時間に対して）{% endcall %}
-  {% call card('bi-trophy', 'tile-teal', '完了した改善', k.completed_count, '件', '活動状況で「完了」になった案件') %}案件完了率 {{ pct(pr.completion_rate) }}（全 {{ k.task_count }} 件）{% endcall %}
-  {% call card('bi-list-check', 'tile-orange', 'PCの定型・定期業務', num(sl.hours_month) if sl else '－', '時間/月', '月次アンケートの推計 月間時間（いちばん新しい月度）。減っていけば効果あり') %}{{ vs_prev('hours_month', ' 時間', 'down') }}{% endcall %}
-  {% call card('bi-people', 'tile-indigo', '自主改善者', k.self_improver_count, '人', '自ら改善に取り組みたい人') %}回答した人 {{ k.respondent_count }} 人中{% endcall %}
-</div>
-<div class="card mb-2"><div class="card-body">
+{% if show('saved_annual', 'completed', 'routine_hours', 'self_improvers') %}<div class="row g-3 mb-2">
+  {% if show('saved_annual') %}{% call card('bi-hourglass-split', 'tile-green', '年間削減工数', C.fmt_num(k.saved_annual_hours), '時間', '完了した案件の、改善前後の月間時間の差 × 12') %}削減率 {{ C.fmt_num(k.reduction_rate, 1) }}%（棚卸し月間 {{ C.fmt_num(k.total_hours, 1) }} 時間に対して）{% endcall %}{% endif %}
+  {% if show('completed') %}{% call card('bi-trophy', 'tile-teal', '完了した改善', k.completed_count, '件', '案件進捗で「完了」になった案件') %}案件完了率 {{ pct(pr.completion_rate) }}（全 {{ k.task_count }} 件）{% endcall %}{% endif %}
+  {% if show('routine_hours') %}{% call card('bi-list-check', 'tile-orange', 'PCの定型・定期業務', num(sl.hours_month) if sl else '－', '時間/月', '月次アンケートの推計 月間時間（いちばん新しい月度）。減っていけば効果あり') %}{{ vs_prev('hours_month', ' 時間', 'down') }}{% endcall %}{% endif %}
+  {% if show('self_improvers') %}{% call card('bi-people', 'tile-indigo', '自主改善者', k.self_improver_count, '人', '自ら改善に取り組みたい人') %}回答した人 {{ k.respondent_count }} 人中{% endcall %}{% endif %}
+</div>{% endif %}
+{% if show('progress_chart') %}<div class="card mb-2"><div class="card-body">
   <h5 class="card-title">進み具合の推移{{ C.tip("月ごとに登録された業務と完了した案件の件数、完了した案件の年間削減工数の累計") }}</h5>
   <div class="chart-box" style="height: 260px"><canvas id="dash-progress"></canvas></div>
-</div></div>
+</div></div>{% endif %}
+{% endif %}
 
+{% if show('inventory', 'in_progress', 'completion_rate', 'done_decisions', 'stages_chart', 'decisions_chart') %}
 <h2 class="section-title">柱① 業務改革{{ C.tip("業務を棚卸しし、ECRS で最適化してから自動化・高度化する活動の進み具合") }}</h2>
-<div class="row g-3 mb-2">
-  {% call card('bi-kanban', 'tile-blue', '棚卸し（登録業務）', k.task_count, '件', '「自動化したい業務を登録」で登録された業務') %}月間 {{ C.fmt_num(k.total_hours, 1) }} 時間・案件候補 {{ k.candidate_count }} 件{% endcall %}
-  {% call card('bi-arrow-repeat', 'tile-purple', '対応中の案件', k.status_counts.get('対応中', 0), '件', '要求定義から確認までの段階にある案件') %}順番待ち {{ k.status_counts.get('受付', 0) }} 件・保留 {{ k.status_counts.get('保留', 0) }} 件{% endcall %}
-  {% call card('bi-check2-all', 'tile-green', '案件完了率', num(pr.completion_rate), '%', '完了した案件 ÷ 登録された業務') %}完了 {{ k.completed_count }} 件／全 {{ k.task_count }} 件{% endcall %}
-  {% call card('bi-lightning-charge', 'tile-orange', '廃止・統合・簡素化・自動化', pr.done_decisions|sum(attribute=1), '件', '完了した案件のうち、決めた改善の方向（ECRS と自動化・高度化）ごとの件数') %}{% for d, n in pr.done_decisions %}{{ d }} {{ n }}{% if not loop.last %}・{% endif %}{% else %}完了した改善はまだありません{% endfor %}{% endcall %}
-</div>
-<div class="row g-3 mb-2">
-  {% call chart_card('dash-stages', 'col-lg-7') %}改善案件の段階{{ C.tip("いまどの段階にある案件が何件あるか（開始 → 要求定義 → 要件定義 → 作成 → テスト → 確認 → 完了）") }}{% endcall %}
-  {% call chart_card('dash-decisions', 'col-lg-5') %}改善の方向{{ C.tip("改善の方向を決めた案件（完了していないものも含む）の内訳") }}{% endcall %}
-</div>
+{% if show('inventory', 'in_progress', 'completion_rate', 'done_decisions') %}<div class="row g-3 mb-2">
+  {% if show('inventory') %}{% call card('bi-kanban', 'tile-blue', '棚卸し（登録業務）', k.task_count, '件', '「自動化したい業務を登録」で登録された業務') %}月間 {{ C.fmt_num(k.total_hours, 1) }} 時間・案件候補 {{ k.candidate_count }} 件{% endcall %}{% endif %}
+  {% if show('in_progress') %}{% call card('bi-arrow-repeat', 'tile-purple', '対応中の案件', k.status_counts.get('対応中', 0), '件', '要求定義から確認までの段階にある案件') %}順番待ち {{ k.status_counts.get('受付', 0) }} 件・保留 {{ k.status_counts.get('保留', 0) }} 件{% endcall %}{% endif %}
+  {% if show('completion_rate') %}{% call card('bi-check2-all', 'tile-green', '案件完了率', num(pr.completion_rate), '%', '完了した案件 ÷ 登録された業務') %}完了 {{ k.completed_count }} 件／全 {{ k.task_count }} 件{% endcall %}{% endif %}
+  {% if show('done_decisions') %}{% call card('bi-lightning-charge', 'tile-orange', '廃止・統合・簡素化・自動化', pr.done_decisions|sum(attribute=1), '件', '完了した案件のうち、決めた改善の方向（ECRS と自動化・高度化）ごとの件数') %}{% for d, n in pr.done_decisions %}{{ d }} {{ n }}{% if not loop.last %}・{% endif %}{% else %}完了した改善はまだありません{% endfor %}{% endcall %}{% endif %}
+</div>{% endif %}
+{% if show('stages_chart', 'decisions_chart') %}<div class="row g-3 mb-2">
+  {% if show('stages_chart') %}{% call chart_card('dash-stages', 'col-lg-7') %}改善案件の段階{{ C.tip("いまどの段階にある案件が何件あるか（開始 → 要求定義 → 要件定義 → 作成 → テスト → 確認 → 完了）") }}{% endcall %}{% endif %}
+  {% if show('decisions_chart') %}{% call chart_card('dash-decisions', 'col-lg-5') %}改善の方向{{ C.tip("改善の方向を決めた案件（完了していないものも含む）の内訳") }}{% endcall %}{% endif %}
+</div>{% endif %}
+{% endif %}
 
+{% if show('sufficient', 'verified', 'ai_analyzed') %}
 <h2 class="section-title">柱② AI活用（業務の見える化）{{ C.tip("登録した業務の情報がそろい、業務の全体像が見えてきているか") }}</h2>
 <div class="row g-3 mb-2">
-  {% call card('bi-check2-circle', 'tile-purple', '業務情報の充足率', C.fmt_num(k.sufficient_rate), '%', '必要な項目がそろい、推進メンバーの確認が済んだ業務の割合', 'col-6 col-lg-4') %}必要な項目がそろった業務 {{ C.fmt_num(k.filled_rate) }}%{% endcall %}
-  {% call card('bi-patch-check', 'tile-teal', '確認済みの業務', C.fmt_num(k.verified_rate), '%', '担当者確認が済んだ業務の割合', 'col-6 col-lg-4') %}登録された業務 {{ k.task_count }} 件のうち{% endcall %}
-  {% call card('bi-cpu', 'tile-blue', 'AIで分析した業務', pr.ai_analyzed, '件', '登録時や再分析で、AI が分類・改善案を出した業務', 'col-6 col-lg-4') %}案件候補 {{ k.candidate_count }} 件{% endcall %}
+  {% if show('sufficient') %}{% call card('bi-check2-circle', 'tile-purple', '業務情報の充足率', C.fmt_num(k.sufficient_rate), '%', '必要な項目がそろい、推進メンバーの確認が済んだ業務の割合', 'col-6 col-lg-4') %}必要な項目がそろった業務 {{ C.fmt_num(k.filled_rate) }}%{% endcall %}{% endif %}
+  {% if show('verified') %}{% call card('bi-patch-check', 'tile-teal', '確認済みの業務', C.fmt_num(k.verified_rate), '%', '担当者確認が済んだ業務の割合', 'col-6 col-lg-4') %}登録された業務 {{ k.task_count }} 件のうち{% endcall %}{% endif %}
+  {% if show('ai_analyzed') %}{% call card('bi-cpu', 'tile-blue', 'AIで分析した業務', pr.ai_analyzed, '件', '登録時や再分析で、AI が分類・改善案を出した業務', 'col-6 col-lg-4') %}案件候補 {{ k.candidate_count }} 件{% endcall %}{% endif %}
 </div>
+{% endif %}
 
+{% if show('accompanied', 'self_done', 'self_rate', 'wish') %}
 <h2 class="section-title">柱③ 人材育成{{ C.tip("自ら改善できる人を増やす活動の進み具合") }}</h2>
-<div class="row g-3 mb-2">
-  {% call card('bi-person-workspace', 'tile-indigo', '伴走中の案件', pr.accompanied, '件', '担当区分が「自主改善」で、改善チームが伴走している案件（完了を除く）', 'col-6 col-lg-4') %}自主改善を希望した人と一緒に進めています{% endcall %}
-  {% call card('bi-award', 'tile-green', '自主改善で完了', pr.self_done, '件', '担当区分が「自主改善」で完了した案件', 'col-6 col-lg-4') %}完了した改善のうち {{ pct(pr.independent_rate) }}（改善チームの直接開発によらない割合）{% endcall %}
-  {% call card('bi-hand-thumbs-up', 'tile-blue', '自分で・一緒に取り組みたい率', num(sl.self_rate) if sl else '－', '%', '月次アンケートで「自分で取り組みたい」か「学びながら改善チームと一緒に取り組みたい」と答えた人の割合（いちばん新しい月度）', 'col-6 col-lg-4') %}{{ vs_prev('self_rate', 'pt') }}{% endcall %}
-</div>
+{% if show('accompanied', 'self_done', 'self_rate') %}<div class="row g-3 mb-2">
+  {% if show('accompanied') %}{% call card('bi-person-workspace', 'tile-indigo', '伴走中の案件', pr.accompanied, '件', '担当区分が「自主改善」で、改善チームが伴走している案件（完了を除く）', 'col-6 col-lg-4') %}自主改善を希望した人と一緒に進めています{% endcall %}{% endif %}
+  {% if show('self_done') %}{% call card('bi-award', 'tile-green', '自主改善で完了', pr.self_done, '件', '担当区分が「自主改善」で完了した案件', 'col-6 col-lg-4') %}完了した改善のうち {{ pct(pr.independent_rate) }}（改善チームの直接開発によらない割合）{% endcall %}{% endif %}
+  {% if show('self_rate') %}{% call card('bi-hand-thumbs-up', 'tile-blue', '自分で・一緒に取り組みたい率', num(sl.self_rate) if sl else '－', '%', '月次アンケートで「自分で取り組みたい」か「学びながら改善チームと一緒に取り組みたい」と答えた人の割合（いちばん新しい月度）', 'col-6 col-lg-4') %}{{ vs_prev('self_rate', 'pt') }}{% endcall %}{% endif %}
+</div>{% endif %}
+{% if show('wish') %}
 <h5 class="sub-title mt-3 mb-2"><span>意欲{{ C.tip("回答した人（対象外を除く）で数えます。月次アンケートの改善の進め方は、直近" ~ C.STANCE_MONTHS ~ "か月の答えで数えます。") }}</span></h5>
 <div class="row g-3 mb-4">
   <div class="col-lg-8">
@@ -10772,17 +11126,20 @@ TEMPLATES = {
     </div></div>
   </div>
 </div>
+{% endif %}
+{% endif %}
 
+{% if show('response_rate', 'responses', 'new_this_month', 'active_workplaces', 'survey_chart', 'workplace_table') %}
 <h2 class="section-title">活動定着{{ C.tip("アンケートへの参加と、Gr・役割ごとの活動の広がり") }}</h2>
-<div class="row g-3 mb-2">
-  {% call card('bi-envelope-paper', 'tile-pink', '月次アンケート回答率', num(k.response_rate), '%', '人財一覧のいちばん新しい月度の回答率（回答した対象者 ÷ 対象者）') %}{% if k.response_period %}{{ k.response_period }} 対象 {{ k.response_members }} 人中 {{ k.response_answered }} 人 {{ delta(k.response_rate, k.response_prev_rate, 'pt') }}{% else %}回答はまだありません{% endif %}{% endcall %}
-  {% call card('bi-chat-square-text', 'tile-blue', '月次アンケートの回答', sl.n if sl else 0, '人', 'いちばん新しい月度に回答した人の数（対象外の人の回答も含む）') %}{% if sl %}{{ sl.label }}{% if sl.member_answered != sl.n %}（うち対象者 {{ sl.member_answered }} 人）{% endif %}{% else %}回答はまだありません{% endif %}{% endcall %}
-  {% call card('bi-plus-circle', 'tile-teal', '今月の新しい業務', pr.new_this_month, '件', '今月、「自動化したい業務を登録」で登録された業務') %}登録された業務の合計 {{ k.task_count }} 件{% endcall %}
-  {% call card('bi-diagram-3', 'tile-purple', '参加している Gr・役割', pr.active_workplaces, '', '回答した人か、登録された業務がある Gr・役割') %}全 {{ pr.workplaces|length }} の Gr・役割のうち{% endcall %}
-</div>
-<div class="row g-3 mb-2">
-  {% call chart_card('dash-survey', 'col-lg-5') %}アンケートの推移{{ C.tip("月次アンケートの回答率・PCの定型・定期業務あり率・自分で・一緒に取り組みたい率") }}{% endcall %}
-  <div class="col-lg-7"><div class="card h-100"><div class="card-body">
+{% if show('response_rate', 'responses', 'new_this_month', 'active_workplaces') %}<div class="row g-3 mb-2">
+  {% if show('response_rate') %}{% call card('bi-envelope-paper', 'tile-pink', '月次アンケート回答率', num(k.response_rate), '%', '人財一覧のいちばん新しい月度の回答率（回答した対象者 ÷ 対象者）') %}{% if k.response_period %}{{ k.response_period }} 対象 {{ k.response_members }} 人中 {{ k.response_answered }} 人 {{ delta(k.response_rate, k.response_prev_rate, 'pt') }}{% else %}回答はまだありません{% endif %}{% endcall %}{% endif %}
+  {% if show('responses') %}{% call card('bi-chat-square-text', 'tile-blue', '月次アンケートの回答', sl.n if sl else 0, '人', 'いちばん新しい月度に回答した人の数（対象外の人の回答も含む）') %}{% if sl %}{{ sl.label }}{% if sl.member_answered != sl.n %}（うち対象者 {{ sl.member_answered }} 人）{% endif %}{% else %}回答はまだありません{% endif %}{% endcall %}{% endif %}
+  {% if show('new_this_month') %}{% call card('bi-plus-circle', 'tile-teal', '今月の新しい業務', pr.new_this_month, '件', '今月、「自動化したい業務を登録」で登録された業務') %}登録された業務の合計 {{ k.task_count }} 件{% endcall %}{% endif %}
+  {% if show('active_workplaces') %}{% call card('bi-diagram-3', 'tile-purple', '参加している Gr・役割', pr.active_workplaces, '', '回答した人か、登録された業務がある Gr・役割') %}全 {{ pr.workplaces|length }} の Gr・役割のうち{% endcall %}{% endif %}
+</div>{% endif %}
+{% if show('survey_chart', 'workplace_table') %}<div class="row g-3 mb-2">
+  {% if show('survey_chart') %}{% call chart_card('dash-survey', 'col-lg-5') %}アンケートの推移{{ C.tip("月次アンケートの回答率・PCの定型・定期業務あり率・自分で・一緒に取り組みたい率") }}{% endcall %}{% endif %}
+  {% if show('workplace_table') %}<div class="col-lg-7"><div class="card h-100"><div class="card-body">
     <h5 class="card-title">Gr・役割別の参加状況{{ C.tip("回答した人は、業務を1件以上登録したか、月次アンケートに回答した人（対象外は除く）を、いまのGr・役割（月次アンケートか「自動化したい業務を登録」のいちばん新しい回答で選んだGr・役割）で1人1回数えます。自主改善者はそのうち自ら改善に取り組みたい人です。回答率はいちばん新しい月度のもの（人財一覧のGr・役割で数えます）。業務・完了・年間削減工数は、業務を登録したときのGr・役割で数えます。") }}</h5>
     <div class="table-responsive">
     <table class="table table-sm align-middle mb-0">
@@ -10802,9 +11159,11 @@ TEMPLATES = {
       </tbody>
     </table>
     </div>
-  </div></div></div>
-</div>
+  </div></div></div>{% endif %}
+</div>{% endif %}
+{% endif %}
 
+{% if full %}
 <h2 class="section-title">次のアクション</h2>
 <div class="row g-3">
   <div class="col-12">
@@ -10846,6 +11205,7 @@ TEMPLATES = {
     </div></div>
   </div>
 </div>
+{% endif %}
 {% endblock %}
 
 {% block scripts %}
@@ -10873,15 +11233,15 @@ TEMPLATES = {
 {% endblock %}
 ''',
     'monthly/admin.html': r'''{% extends "base.html" %}
-{% block title %}月次アンケートの設問{% endblock %}
+{% block title %}{{ C.tab('monthly') }}の設問{% endblock %}
 {% block content %}
 <nav aria-label="breadcrumb"><ol class="breadcrumb small mb-2">
-  <li class="breadcrumb-item"><a href="{{ url_for('monthly.results', view='month', period=period) }}">アンケート結果分析</a></li>
+  <li class="breadcrumb-item"><a href="{{ url_for('monthly.results', view='month', period=period) }}">{{ C.tab('results') }}</a></li>
   <li class="breadcrumb-item active">設問の編集</li>
 </ol></nav>
 <div class="d-flex flex-wrap justify-content-between align-items-end gap-2 mb-3">
   <div>
-    <h2 class="mb-0">月次アンケートの設問{{ C.tip("月度ごとに設問を決めます。変えられるのは来月以降の月度だけです（今月と過去の月度は、すでに回答した人のデータと対応が取れなくなるため変えられません）。基本設問（鍵マーク）は毎月の推移に使うため、設問の文面と選択肢の表現だけ変えられます（選択肢の数・順番・意味と必須は固定）。") }}</h2>
+    <h2 class="mb-0">{{ C.tab('monthly') }}の設問{{ C.tip("月度ごとに設問を決めます。変えられるのは来月以降の月度だけです（今月と過去の月度は、すでに回答した人のデータと対応が取れなくなるため変えられません）。基本設問（鍵マーク）は毎月の推移に使うため、設問の文面と選択肢の表現だけ変えられます（選択肢の数・順番・意味と必須は固定）。") }}</h2>
   </div>
   <form method="get" class="d-flex gap-2 align-items-center">
     <input type="month" name="period" class="form-control form-control-sm" value="{{ period }}" onchange="this.form.submit()">
@@ -11193,12 +11553,12 @@ TEMPLATES = {
     </div>
     {% endif %}
   </div></div>
-  <p class="text-center small mt-3"><a href="{{ url_for('board.index') }}">活動状況へ</a></p>
+  <p class="text-center small mt-3"><a href="{{ url_for('board.index') }}">{{ C.tab('board') }}へ</a></p>
 </div>
 {% endblock %}
 ''',
     'monthly/form.html': r'''{% extends "base.html" %}
-{% block title %}月次アンケート {{ period_label }}{% endblock %}
+{% block title %}{{ C.tab('monthly') }} {{ period_label }}{% endblock %}
 {% block content %}
 <div class="mq-wrap">
   <div class="mq-head">
@@ -11521,22 +11881,21 @@ TEMPLATES = {
 {% endblock %}
 ''',
     'export/index.html': r'''{% extends "base.html" %}
-{% block title %}CSV出力{% endblock %}
+{% block title %}{{ C.tab('export') }}{% endblock %}
 {% block content %}
 <div class="d-flex flex-wrap justify-content-between align-items-end gap-2 mb-3">
   <div>
-    <h2 class="mb-1">CSV出力{{ C.tip("このアプリのデータを CSV で出力します。画面の絞り込みに関係なく、いま入っている全件を出します（デモデータを投入しているときはデモデータも含みます）。文字コードは UTF-8（BOM 付き）で、Excel でそのまま開けます。\nファイル名は「データの名前_出力した日.csv」です。ZIP には下の表の CSV がすべて入ります。") }}</h2>
+    <h2 class="mb-1">{{ C.tab('export') }}{{ C.tip("このアプリのデータを CSV で出力します。画面の絞り込みに関係なく、いま入っている全件を出します（デモデータを投入しているときはデモデータも含みます）。文字コードは UTF-8（BOM 付き）で、Excel でそのまま開けます。\nファイル名は「データの名前_出力した日.csv」です。ZIP には下の表の CSV がすべて入ります。") }}</h2>
   </div>
   <a class="btn btn-primary btn-sm text-nowrap" href="{{ url_for('export.download_all') }}"><i class="bi bi-file-earmark-zip"></i> すべてまとめて出力（ZIP）</a>
 </div>
 <div class="card"><div class="card-body">
   <table class="table align-middle mb-0 export-table">
-    <thead><tr><th>データ</th><th>中身</th><th class="text-end">件数</th><th></th></tr></thead>
+    <thead><tr><th>データ</th><th class="text-end">件数</th><th></th></tr></thead>
     <tbody>
     {% for x in items %}
     <tr>
-      <td class="fw-semibold">{{ x.title }}</td>
-      <td class="small text-muted">{{ x.desc }}</td>
+      <td class="fw-semibold">{{ x.title }}{{ C.tip(x.desc) }}</td>
       <td class="text-end text-nowrap">{{ x.count }} 行</td>
       <td class="text-end"><a class="btn btn-outline-secondary btn-sm text-nowrap" href="{{ url_for('export.download', key=x.key) }}"><i class="bi bi-download"></i> CSV</a></td>
     </tr>
@@ -11547,7 +11906,7 @@ TEMPLATES = {
 {% endblock %}
 ''',
     'monthly/results.html': r'''{% extends "base.html" %}
-{% block title %}アンケート結果分析{% endblock %}
+{% block title %}{{ C.tab('results') }}{% endblock %}
 {% from "stats/_macros.html" import num, delta, card, chart_card with context %}
 {% macro val(v, m) -%}{{ num(v, m.digits) }}{% if v is not none and m.unit != '人' %}{{ m.unit }}{% endif %}{%- endmacro %}
 {% macro kpi(m, cur, prev, note) -%}
@@ -11582,7 +11941,7 @@ TEMPLATES = {
 {%- endmacro %}
 {% block content %}
 <div class="d-flex flex-wrap justify-content-between align-items-end gap-2 mb-2">
-  <h2 class="mb-0">アンケート結果分析{{ C.tip("月次アンケートの回答を、時系列分析（期間を選んで推移を見る）と月別分析（1つの月度を詳しく見る）で分析します。") }}</h2>
+  <h2 class="mb-0">{{ C.tab('results') }}{{ C.tip("月次アンケートの回答を、時系列分析（期間を選んで推移を見る）と月別分析（1つの月度を詳しく見る）で分析します。") }}</h2>
   <a class="btn btn-outline-primary btn-sm" href="{{ url_for('monthly.survey_admin', period=selected if view == 'month' else None) }}">設問を編集</a>
 </div>
 <ul class="nav nav-tabs sa-tabs mb-3">
@@ -11606,7 +11965,7 @@ TEMPLATES = {
     </div>
   </div>
   <button class="btn btn-sm btn-primary">表示</button>
-  <div class="d-flex flex-wrap gap-1">{% for label, f in ranges %}<a class="btn btn-sm {% if f == start and to == periods[-1] %}btn-secondary{% else %}btn-outline-secondary{% endif %}" href="{{ url_for('monthly.results') }}?view=trend&amp;from={{ f }}&amp;to={{ periods[-1] }}">{{ label }}</a>{% endfor %}</div>
+  <div class="d-flex flex-wrap gap-1">{% for label, f in ranges %}<a class="btn btn-sm {% if f == start and to == periods[-1] %}btn-primary{% else %}btn-outline-secondary{% endif %}" href="{{ url_for('monthly.results') }}?view=trend&amp;from={{ f }}&amp;to={{ periods[-1] }}">{{ label }}</a>{% endfor %}</div>
 </div></form>
 
 {% if not ms %}
@@ -11629,7 +11988,7 @@ TEMPLATES = {
   {% call chart_card('sa-change', 'col-lg-6') %}本人どうしで比べた時間の増減（人）{% endcall %}
 </div>
 
-<h2 class="section-title">割合の推移{{ C.tip("定型・定期業務あり率、先月比（減った・増えた）、自動化したい率、進め方の割合") }}</h2>
+<h2 class="section-title">割合の推移{{ C.tip("PCの定型・定期業務あり率、先月比（減った・増えた）、自動化したい率、進め方の割合") }}</h2>
 <div class="card mb-2"><div class="card-body">
   <div class="chart-box" style="height: 300px"><canvas id="sa-rates"></canvas></div>
 </div></div>
@@ -11731,7 +12090,7 @@ TEMPLATES = {
     </div>
   </div></div></div>
   <div class="col-lg-4"><div class="card h-100"><div class="card-body">
-    <h5 class="card-title">定型・定期業務の有無の移り変わり</h5>
+    <h5 class="card-title">PCの定型・定期業務の有無の移り変わり</h5>
     {{ moves(month.has_moves) }}
   </div></div></div>
   <div class="col-lg-4"><div class="card h-100"><div class="card-body">
@@ -11840,7 +12199,7 @@ TEMPLATES = {
   var METRIC = {};
   (d.metrics || []).forEach(function (m) { METRIC[m.key] = m; });
   function fmt(v, m) { return v === null || v === undefined ? "－" : v.toFixed(m.digits) + (m.unit === "人" ? "" : m.unit); }
-  function heat(v, max) { return typeof v === "number" && max > 0 ? "background: rgba(10, 132, 255, " + (0.06 + 0.4 * v / max).toFixed(3) + ")" : ""; }
+  function heat(v, max) { return typeof v === "number" && max > 0 ? "background: rgba(91, 127, 227, " + (0.06 + 0.4 * v / max).toFixed(3) + ")" : ""; }
 
   // ---- 時系列分析 ----
   if (d.months && d.months.length) {
@@ -11856,11 +12215,11 @@ TEMPLATES = {
     draw("sa-change", { type: "bar", data: { labels: L, datasets: [bar("減った", col(ms, "change_down"), COL.green, "c"), bar("同じ", col(ms, "change_same"), COL.gray, "c"), bar("増えた", col(ms, "change_up"), COL.red, "c")] },
       options: stacked() });
     draw("sa-rates", { type: "line", data: { labels: L, datasets: [
-      line("定型・定期業務あり", col(ms, "has_rate"), COL.red), line("減った", col(ms, "decreased_rate"), COL.green), line("増えた", col(ms, "increased_rate"), COL.pink),
+      line("PCの定型・定期業務あり", col(ms, "has_rate"), COL.red), line("減った", col(ms, "decreased_rate"), COL.green), line("増えた", col(ms, "increased_rate"), COL.pink),
       line("自動化したい", col(ms, "wants_rate"), COL.orange), line("改善チームに依頼したい", col(ms, "ask_rate"), COL.purple),
       line("一緒に取り組みたい", col(ms, "together_rate"), COL.blue), line("自分で取り組みたい", col(ms, "self_only_rate"), COL.teal)] },
       options: opts({ scales: { x: X, y: Y(PCT) } }) });
-    var palette = ["#0a84ff", "#4da3ff", "#8ec3ff", "#b5d6ff", "#d2e5fb", "#e4edf8", "#eef3fa"];
+    var palette = ["#5b7fe3", "#7d98e9", "#a3b5ef", "#c2cdf4", "#dce3fa", "#e8ecfb", "#f1f3fd"];
     (d.questions || []).forEach(function (q) {
       draw("chart-q-" + q.key, { type: "bar", data: { labels: q.labels.map(short), datasets: q.options.map(function (o, i) { return bar(o, q.percents[i], palette[i % palette.length], "s"); }) },
         options: opts({ plugins: { legend: { position: "bottom" }, tooltip: { callbacks: { label: function (c) { return c.dataset.label + ": " + c.parsed.y + "%"; } } } },
@@ -11967,7 +12326,7 @@ TEMPLATES = {
 ''',
     'survey/index.html': r'''{% extends "base.html" %}
 {# mode: ai（AI と対話して登録）／doc（手順書を送り登録）。基本情報の欄と survey.js は同じものを使う #}
-{% block title %}{{ "手順書を送り登録" if mode == "doc" else "自動化したい業務を登録" }}{% endblock %}
+{% block title %}{{ C.entry_text('doc_title') if mode == "doc" else C.tab('survey') }}{% endblock %}
 {% macro pill_fields(prefix) -%}
 <div class="rq-field" data-key="frequency"><div class="rq-label"><span>頻度</span><span class="rq-req">必須</span></div><div class="rq-pills" id="{{ prefix }}frequency"></div><div class="rq-err"></div></div>
         <div class="rq-field" data-key="duration"><div class="rq-label"><span>1回の時間</span><span class="rq-req">必須</span></div><div class="rq-pills" id="{{ prefix }}duration"></div><div class="rq-err"></div></div>
@@ -11978,9 +12337,9 @@ TEMPLATES = {
 <div class="rq" id="rq">
   <div class="rq-top">
     {% if mode == "doc" %}
-    <h1 class="rq-title">手順書を送り登録{{ C.tip("手順書（Word・Excel・PowerPoint・PDF・写真など）を送ると、受け取った推進メンバーが手順書から手順を抜き出して、この業務を登録します。AI とは話しません。") }}</h1>
+    <h1 class="rq-title">{{ C.entry_text('doc_title') }}{{ C.tip("手順書（Word・Excel・PowerPoint・PDF・写真など）を送ると、受け取った推進メンバーが手順書から手順を抜き出して、この業務を登録します。AI とは話しません。") }}</h1>
     {% else %}
-    <h1 class="rq-title">自動化したい業務を登録</h1>
+    <h1 class="rq-title">{{ C.tab('survey') }}</h1>
     <div class="rq-intro">
       <p class="rq-lead">AI と対話して、現在の業務の流れを登録しよう</p>
       <p class="rq-sub">なるべく正確に、詳細に書けば書くほど、自動化の着手優先度を AI が高く判定します。</p>
@@ -12098,7 +12457,7 @@ TEMPLATES = {
           <div class="rq-plan-item"><div class="rq-plan-label">着手順番</div><div class="rq-plan-value" id="rq-plan-rank"></div><div class="rq-plan-note" id="rq-plan-total"></div></div>
           <div class="rq-plan-item"><div class="rq-plan-label">着手の予定時期{{ C.tip(C.start_plan_tip()) }}</div><div class="rq-plan-value" id="rq-plan-month"></div></div>
         </div>
-        <div class="small text-muted mt-1">改善チームが内容を確認して連絡します。活動状況にも載ります。</div>
+        <div class="small text-muted mt-1">改善チームが内容を確認して連絡します。案件進捗にも載ります。</div>
         <div class="d-flex flex-wrap justify-content-center gap-2 mt-3">
           <button type="button" class="btn btn-primary d-none" id="rq-next-monthly"></button>
           <button type="button" class="btn btn-outline-primary" id="rq-another"><i class="bi bi-plus-lg"></i> 続けて別の業務を登録する</button>
@@ -12106,8 +12465,7 @@ TEMPLATES = {
       </div>
 
       <details class="rq-history d-none" id="rq-history">
-        <summary>これまでに登録した業務（<span id="rq-history-count">0</span> 件）</summary>
-        <p class="rq-history-note">確認用です（ここから選ぶ必要はありません）。同じ名前の業務を登録しようとすると、その場でお知らせします。進み具合は「活動状況」でも見られます。</p>
+        <summary>これまでに登録した業務（<span id="rq-history-count">0</span> 件）{{ C.tip("確認用です（ここから選ぶ必要はありません）。同じ名前の業務を登録しようとすると、その場でお知らせします。進み具合は「" ~ C.tab('board') ~ "」でも見られます。") }}</summary>
         <div id="rq-registered" class="rq-registered"></div>
       </details>
     </div>
@@ -12123,7 +12481,7 @@ TEMPLATES = {
       <div class="rq-check"><i class="bi bi-check-lg"></i></div>
       <h2 class="h4 mb-1">受け付けました</h2>
       <p class="text-muted mb-3" id="rq-done-sum"></p>
-      <a class="btn btn-primary" href="{{ url_for('board.index') }}">活動状況を見る</a>
+      <a class="btn btn-primary" href="{{ url_for('board.index') }}">{{ C.tab('board') }}を見る</a>
     </div>
   </section>
   {% endif %}
@@ -12157,12 +12515,12 @@ TEMPLATES = {
 {% endblock %}
 ''',
     'purpose.html': r'''{% extends "base.html" %}
-{% block title %}活動目的{% endblock %}
+{% block title %}{{ C.tab('purpose') }}{% endblock %}
 {% macro lines(items) %}{% for line in items %}{{ line }}{% if not loop.last %}<br>{% endif %}{% endfor %}{% endmacro %}
 {% block content %}
 <article class="pv">
   <header class="pv-hero">
-    <h1 class="pv-kicker">活動目的</h1>
+    <h1 class="pv-kicker">{{ C.tab('purpose') }}</h1>
     {% if p.headline or p.accent %}<p class="pv-headline">{{ p.headline }}{% if p.headline and p.accent %}<br>{% endif %}{% if p.accent %}<span class="pv-grad">{{ p.accent }}</span>{% endif %}</p>{% endif %}
     {% if p.lead %}<p class="pv-sub">{{ p.lead }}</p>{% endif %}
   </header>
@@ -12183,7 +12541,7 @@ TEMPLATES = {
         {% if ch.title %}<h3 class="pv-title">{{ ch.title }}</h3>{% endif %}
         {% if ch.lines %}<p class="pv-text">{{ lines(ch.lines) }}</p>{% endif %}
         {% if ch.links %}<div class="pv-links">
-          {% for ln in ch.links %}<a class="pv-link{% if ln.primary %} is-primary{% endif %}" href="{{ ln.href }}">{{ ln.label }}<i class="bi bi-arrow-right" aria-hidden="true"></i></a>
+          {% for ln in ch.links %}<a class="pv-link" href="{{ ln.href }}">{{ ln.label }}<i class="bi bi-arrow-right" aria-hidden="true"></i></a>
           {% endfor %}</div>{% endif %}
       </div>
     </div>
@@ -12195,7 +12553,7 @@ TEMPLATES = {
 {% endblock %}
 ''',
     'survey/choose.html': r'''{% extends "base.html" %}
-{% block title %}自動化したい業務を登録{% endblock %}
+{% block title %}{{ C.tab('survey') }}{% endblock %}
 {# 大きなボタン1つ分。off（使えない理由）があれば押せない形で出し、管理者には直す画面へのリンク（fix）を添える #}
 {% macro way(kind, icon, title, text, href, off="", fix=none) -%}
 {% if off %}<div class="rq-way is-{{ kind }} is-off" aria-disabled="true">{% else %}<a class="rq-way is-{{ kind }}" href="{{ href }}">{% endif %}
@@ -12210,12 +12568,12 @@ TEMPLATES = {
 {%- endmacro %}
 {% block content %}
 <div class="rq rq-choose">
-  <div class="rq-top"><h1 class="rq-title">自動化したい業務を登録</h1></div>
+  <div class="rq-top"><h1 class="rq-title">{{ C.tab('survey') }}</h1></div>
   <div class="rq-ways">
-    {{ way("ai", "bi-chat-dots", "AI と対話して登録", "手順書がなくても、AI と対話すると、自動化に必要な情報がまとまり登録できます", url_for("survey.ai_page"),
+    {{ way("ai", "bi-chat-dots", C.entry_text("ai_title"), C.entry_text("ai_text"), url_for("survey.ai_page"),
            "" if ai_enabled else ("AI の設定がまだのため、いまは使えません。" if current_user else "いまは AI の聞き取りを使えません。改善チームに連絡してください"),
            ("管理を開く", url_for("admin.index")) if current_user else none) }}
-    {{ way("doc", "bi-file-earmark-arrow-up", "手順書を送り登録", "手順書がある方は、こちらで簡単に登録できます。受け取った推進メンバーが登録します", url_for("survey.doc_page"),
+    {{ way("doc", "bi-file-earmark-arrow-up", C.entry_text("doc_title"), C.entry_text("doc_text"), url_for("survey.doc_page"),
            "" if doc else ("メールの設定がまだのため、いまは使えません。" if current_user else "いまは手順書を送れません。推進メンバーに知らせてください"),
            ("メール設定を開く", url_for("admin.mail_page")) if current_user else none) }}
   </div>
@@ -12251,12 +12609,12 @@ window.chartTheme = function () {
   var d = Chart.defaults;
   d.font.family = getComputedStyle(document.body).fontFamily;
   d.font.size = 12;
-  d.color = "#6e6e73";
-  d.borderColor = "#ececf0";
+  d.color = "#6f6a64";
+  d.borderColor = "#eee9e2";
   d.plugins.legend.labels.usePointStyle = true;
   d.plugins.legend.labels.boxWidth = 8;
   d.plugins.legend.labels.boxHeight = 8;
-  d.plugins.tooltip.backgroundColor = "#1d1d1f";
+  d.plugins.tooltip.backgroundColor = "#2f2c29";
   d.plugins.tooltip.padding = 10;
   d.plugins.tooltip.cornerRadius = 8;
   d.animation.duration = 900;
@@ -12267,7 +12625,7 @@ window.chartTheme = function () {
 window.chartKit = (function () {
   var X = { grid: { display: false }, border: { display: false } };
   var PCT = { suggestedMax: 100, ticks: { callback: function (v) { return v + "%"; } } };
-  function Y(extra) { return Object.assign({ beginAtZero: true, grid: { color: "#ececf0" }, border: { display: false } }, extra || {}); }
+  function Y(extra) { return Object.assign({ beginAtZero: true, grid: { color: "#eee9e2" }, border: { display: false } }, extra || {}); }
   function opts(extra) { return Object.assign({ responsive: true, maintainAspectRatio: false, plugins: { legend: { position: "bottom" } } }, extra || {}); }
   function draw(id, cfg) { var el = document.getElementById(id); if (el) new Chart(el, cfg); }
   function round(v, n) { if (v === null || v === undefined) return null; var k = Math.pow(10, n || 0); return Math.round(v * k) / k; }
@@ -12277,7 +12635,7 @@ window.chartKit = (function () {
   }
   function bar(label, data, color, stack, axis) { return { type: "bar", label: label, data: data, backgroundColor: color, borderRadius: 4, borderSkipped: false, barPercentage: 0.6, stack: stack, yAxisID: axis || "y" }; }
   function short(label) { return label.replace("年", "/").replace("月度", ""); }
-  var COL = { blue: "#0a84ff", sky: "#64d2ff", green: "#30d158", orange: "#ff9f0a", purple: "#bf5af2", red: "#ff453a", pink: "#ff6482", teal: "#00a99d", gray: "#aeaeb2", indigo: "#5e5ce6" };
+  var COL = { blue: "#5b7fe3", sky: "#7cc8ec", green: "#4cc27a", orange: "#f5a742", purple: "#b98ae6", red: "#ee6a5f", pink: "#f08ea2", teal: "#3aaea4", gray: "#ada79f", indigo: "#7a6fe0" };
   return { COL: COL, X: X, PCT: PCT, Y: Y, opts: opts, draw: draw, col: col, lineOf: lineOf, bar: bar, short: short };
 })();
 
@@ -12452,7 +12810,7 @@ document.addEventListener("DOMContentLoaded", function () {
     var dpr = window.devicePixelRatio || 1, W = window.innerWidth, H = window.innerHeight;
     c.width = W * dpr; c.height = H * dpr;
     ctx.scale(dpr, dpr);
-    var colors = ["#0a84ff", "#30d158", "#ff9f0a", "#bf5af2", "#ff375f", "#5ac8fa", "#ffd60a", "#5e5ce6"];
+    var colors = ["#5b7fe3", "#4cc27a", "#f5a742", "#b98ae6", "#ec6b86", "#7cc8ec", "#f6cf55", "#7a6fe0"];
     var parts = [];
     for (var i = 0; i < 150; i++) {
       var left = i % 2 === 0;
@@ -13775,6 +14133,196 @@ document.addEventListener("DOMContentLoaded", function () {
   load();
 })();
 ''',
+    'bizmap.js': r'''// 業務マップ: 箱を押すと、画面を移らずにサイドバーへ業務の中身を出す（図を見ながら見比べる）。ユーザーIDを入れると、その人の業務の箱を点滅させる
+(function () {
+  var panelEl = document.getElementById("bm-panel");
+  if (!panelEl) return;
+  var body = document.getElementById("bm-panel-body");
+  var pub = panelEl.dataset.public === "1";
+  var picked = null, seq = 0;
+  var panel = window.bootstrap ? bootstrap.Offcanvas.getOrCreateInstance(panelEl) : null;
+  var wide = window.matchMedia("(min-width: 992px)");
+
+  // 本文をサイドバーの分だけ狭くし、幅に合わせた図を描き直す。押した箱が画面の同じ高さに残るように、ページを動かす
+  // 図だけの全画面のあいだは何もしない（幅を変えると全画面の図が合わせ直され、拡大が戻ってしまう）。全画面を出たときに合わせる
+  var wantRoom = false, wasMax = false;
+  function inMax() { return document.body.classList.contains("flow-max-open"); }
+  new MutationObserver(function () {
+    var max = inMax();
+    if (max === wasMax) return;
+    wasMax = max;
+    if (!max) setTimeout(function () { makeRoom(wantRoom); }, 120);
+  }).observe(document.body, { attributes: true, attributeFilter: ["class"] });
+  function makeRoom(on) {
+    wantRoom = on;
+    if (inMax()) return;
+    if (document.body.classList.contains("bm-side-open") === on) return;
+    var keep = on && picked && wide.matches ? picked : null;
+    var before = keep ? keep.getBoundingClientRect().top : 0;
+    document.body.classList.toggle("bm-side-open", on);
+    window.dispatchEvent(new Event("resize"));
+    if (keep) requestAnimationFrame(function () { requestAnimationFrame(function () {
+      var after = keep.getBoundingClientRect().top;
+      window.scrollBy(0, after - before);
+    }); });
+  }
+  // 図だけの全画面のときは、サイドバーを全画面の中に入れる（外にあると見えない）
+  function placePanel() {
+    var fs = document.fullscreenElement;
+    var host = fs && fs.contains(document.querySelector("#map-info .flow-inner")) ? fs : document.body;
+    if (panelEl.parentNode !== host) host.appendChild(panelEl);
+  }
+  document.addEventListener("fullscreenchange", placePanel);
+
+  // 箱（Mermaid の g.node）の業務の番号。箱の id（…-t12-3）か、押すと開くリンク（/cases/12・/board/12）から読む
+  function taskIdOf(node) {
+    var m = (node.id || "").match(/(?:^|-)t(\d+)-\d+$/);
+    if (m) return m[1];
+    var a = node.closest("a");
+    var h = a ? (a.getAttribute("href") || a.getAttribute("xlink:href") || "") : "";
+    m = h.match(/\/(?:cases|board)\/(\d+)/);
+    return m ? m[1] : null;
+  }
+  function nodes() { return Array.prototype.slice.call(document.querySelectorAll("#map-info .flow-inner g.node")); }
+  // 箱の色は Mermaid が箱の形に直接 !important で書くので、CSS では変えられない。印を付けた箱だけ、形の色を書き換え、外したら元に戻す
+  var PAINT = { "bm-picked": ["#c3d2fb", "#3a5bc0"], "bm-mine": ["#ffd9a8", "#f08c00"], "bm-flow": ["#e3eafc", "#4a6fdc"] };
+  function mark(node, cls, on) {
+    node.classList.toggle(cls, on);
+    var key = ["bm-picked", "bm-mine", "bm-flow"].filter(function (c) { return node.classList.contains(c); })[0] || null;
+    node.querySelectorAll(":scope > rect, :scope > path, :scope > polygon, :scope > circle, :scope > g > rect, :scope > g > path, :scope > g > polygon, :scope > g > circle").forEach(function (s) {
+      if (s.dataset.bmStyle == null) s.dataset.bmStyle = s.getAttribute("style") || "";
+      if (!key) { s.setAttribute("style", s.dataset.bmStyle); delete s.dataset.bmStyle; return; }
+      s.style.setProperty("fill", PAINT[key][0], "important");
+      s.style.setProperty("stroke", PAINT[key][1], "important");
+    });
+  }
+
+  // ---------- 押した業務の流れ（その登録から描いた箱と線）を点滅させる ----------
+  var FLOWS = {};
+  try { FLOWS = JSON.parse((document.getElementById("bm-flows") || {}).textContent || "{}"); } catch (e) { FLOWS = {}; }
+  var flowEdges = [];
+  function nodeOf(nid) {
+    var hit = null;
+    nodes().some(function (n) { var m = (n.id || "").match(/^(?:.*-)?flowchart-(.+)-\d+$/); if (m && m[1] === nid) { hit = n; return true; } return false; });
+    return hit;
+  }
+  function edgesOf(a, b) {
+    var head = "L_" + a + "_" + b + "_";
+    return Array.prototype.filter.call(document.querySelectorAll("#map-info .flow-inner .edgePaths path"), function (pth) {
+      return pth.id.indexOf(head) === 0 && /^\d+$/.test(pth.id.slice(head.length));
+    });
+  }
+  function clearFlow() {
+    nodes().forEach(function (n) { if (n.classList.contains("bm-flow")) mark(n, "bm-flow", false); });
+    flowEdges.forEach(function (pth) {
+      pth.classList.remove("bm-flow-edge");
+      if (pth.dataset.bmStyle != null) { pth.setAttribute("style", pth.dataset.bmStyle); delete pth.dataset.bmStyle; }
+    });
+    flowEdges = [];
+  }
+  function showFlow(id) {
+    clearFlow();
+    var f = FLOWS[id];
+    if (!f) return;
+    (f.nodes || []).forEach(function (nid) { var n = nodeOf(nid); if (n) mark(n, "bm-flow", true); });
+    (f.edges || []).forEach(function (ab) {
+      edgesOf(ab[0], ab[1]).forEach(function (pth) {
+        if (pth.dataset.bmStyle == null) pth.dataset.bmStyle = pth.getAttribute("style") || "";
+        pth.style.setProperty("stroke", "#4a6fdc", "important");
+        pth.classList.add("bm-flow-edge");
+        flowEdges.push(pth);
+      });
+    });
+  }
+
+  // ---------- 箱を押したら、サイドバーに出す ----------
+  document.addEventListener("click", function (e) {
+    if (e.defaultPrevented || !e.target.closest) return;  // 図を引っぱったあとの押し上げは flows.js が止める
+    var node = e.target.closest("#map-info .flow-inner g.node");
+    var id = node && taskIdOf(node);
+    if (!id) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (picked) mark(picked, "bm-picked", false);
+    picked = node;
+    showFlow(id);
+    mark(node, "bm-picked", true);
+    var mine = ++seq;
+    body.innerHTML = '<div class="text-muted small py-3">読み込み中…</div>';
+    placePanel();
+    makeRoom(true);
+    if (panel) panel.show();
+    fetch(panelEl.dataset.url.replace(/\/0$/, "/" + id) + (pub ? "?public=1" : ""), { headers: { "X-Requested-With": "fetch" } })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.text(); })
+      .then(function (html) { if (mine === seq) { body.innerHTML = html; body.scrollTop = 0; } })
+      .catch(function () { if (mine === seq) body.innerHTML = '<div class="text-danger small py-3">業務の中身を読み込めませんでした。</div>'; });
+  }, true);
+  panelEl.addEventListener("hidden.bs.offcanvas", function () {
+    if (panelEl.classList.contains("show") || panelEl.classList.contains("showing")) return;  // 閉じる途中で別の箱を押して開き直した
+    clearFlow();
+    if (picked) mark(picked, "bm-picked", false);
+    picked = null;
+    makeRoom(false);
+  });
+
+  // ---------- ユーザーIDで、自分の業務を点滅させる ----------
+  var input = document.getElementById("map-me"), go = document.getElementById("map-me-go"), clear = document.getElementById("map-me-clear"), msg = document.getElementById("map-me-msg");
+  if (!input) return;
+  var KEY = "bizmap-me";
+  function say(text, bad) { msg.textContent = text; msg.className = "small mt-1 " + (bad ? "text-danger" : "text-muted"); }
+  function unmark() { nodes().forEach(function (n) { if (n.classList.contains("bm-mine")) mark(n, "bm-mine", false); }); }
+  function whenDrawn(cb) {
+    var inner = document.querySelector("#map-info .flow-inner");
+    if (!inner) return;
+    if (inner.querySelector("svg")) { cb(); return; }
+    var ob = new MutationObserver(function () { if (inner.querySelector("svg")) { ob.disconnect(); cb(); } });
+    ob.observe(inner, { childList: true });
+  }
+  var lightSeq = 0;  // 続けて確認したとき、前の応答で上書きしない
+  function light(empId) {
+    empId = (empId || "").trim();
+    if (!empId) { say("ユーザーIDを入れてください。", true); input.focus(); return; }
+    var mine = ++lightSeq;
+    fetch(panelEl.dataset.mineUrl + "?emp_id=" + encodeURIComponent(empId), { headers: { "X-Requested-With": "fetch" } })
+      .then(function (r) { return r.json(); })
+      .then(function (data) {
+        if (mine !== lightSeq) return;
+        whenDrawn(function () {
+          if (mine !== lightSeq) return;
+          unmark();
+          var ids = {}, first = null, found = 0;
+          (data.ids || []).forEach(function (i) { ids[String(i)] = true; });
+          nodes().forEach(function (n) {
+            var id = taskIdOf(n);
+            if (id && ids[id]) { mark(n, "bm-mine", true); found += 1; if (!first) first = n; }
+          });
+          var total = (data.ids || []).length;
+          try { sessionStorage.setItem(KEY, empId); } catch (e) { /* 保存できなくても点滅させる */ }
+          clear.classList.remove("d-none");
+          if (!total) { say("このユーザーIDで登録された業務はありません。", true); return; }
+          if (!found) { say("登録した業務 " + total + " 件は、いまの図にはありません（Gr・役割の絞り込みを「製造部全体」にすると出ることがあります）。", true); return; }
+          say("登録した業務 " + found + " 件が点滅しています。" + (found < total ? "（ほかの " + (total - found) + " 件は、いまの図にはありません）" : ""));
+          first.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
+        });
+      })
+      .catch(function () { if (mine === lightSeq) say("業務を探せませんでした。もう一度お試しください。", true); });
+  }
+  go.addEventListener("click", function () { light(input.value); });
+  input.addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); light(input.value); } });
+  clear.addEventListener("click", function () {
+    lightSeq += 1;
+    unmark();
+    input.value = "";
+    say("");
+    clear.classList.add("d-none");
+    try { sessionStorage.removeItem(KEY); } catch (e) { /* なにもしない */ }
+  });
+  // Gr・役割を切り替えて開き直しても、同じ人の業務を点滅させたままにする
+  var saved = null;
+  try { saved = sessionStorage.getItem(KEY); } catch (e) { saved = null; }
+  if (saved) { input.value = saved; light(saved); }
+})();
+''',
     'flows.js': r'''// 流れ図（Mermaid）の描画と、つまんで移動・ホイールで拡大縮小・図だけの全画面表示
 (function () {
   if (!window.mermaid) return;
@@ -14000,7 +14548,7 @@ document.addEventListener("DOMContentLoaded", function () {
   // ---------- ホイールで拡大縮小（全画面ではそのまま、ふつうの表示では Ctrl を押しながら。ページのスクロールを止めないため） ----------
   document.addEventListener("wheel", function (e) {
     var canvas = e.target.closest ? e.target.closest(".flow-canvas") : null;
-    if (!canvas || e.target.closest(".flow-fullbar")) return;
+    if (!canvas || e.target.closest(".flow-fullbar, .bm-panel")) return;
     if (!isMax(canvas) && !e.ctrlKey) return;
     var el = canvas.querySelector(".flow-inner");
     if (!el || !el.querySelector("svg")) return;
@@ -14015,7 +14563,7 @@ document.addEventListener("DOMContentLoaded", function () {
   document.addEventListener("pointerdown", function (e) {
     if (e.button !== 0 || e.pointerType === "touch" || !e.target.closest) return;
     var canvas = e.target.closest(".flow-canvas");
-    if (!canvas || e.target.closest(".flow-fullbar")) return;
+    if (!canvas || e.target.closest(".flow-fullbar, .bm-panel")) return;
     drag = { canvas: canvas, x: e.clientX, y: e.clientY, left: canvas.scrollLeft, top: topOf(canvas), moved: false };
   });
   document.addEventListener("pointermove", function (e) {
@@ -14050,7 +14598,7 @@ document.addEventListener("DOMContentLoaded", function () {
 ''',
     'style.css': r'''.step-list .step-done {
   text-decoration: line-through;
-  color: #6c757d;
+  color: #77716a;
 }
 .chart-box {
   position: relative;
@@ -14081,21 +14629,49 @@ document.addEventListener("DOMContentLoaded", function () {
 .flow-inner .node.clickable {
   cursor: pointer;
 }
+/* 管理: 画面の文言とタブ（名前の欄と、並びを変える矢印） */
+.sc-tab { display: flex; align-items: center; gap: 0.75rem; }
+.sc-tab::before { flex: 0 0 auto; }
+.sc-tab-name { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 0.35rem; }
+.sc-move { flex: 0 0 auto; }
+/* 業務マップ: 押した箱（サイドバーに出している業務）と、ユーザーIDで探した自分の業務（点滅） */
+.flow-inner .bm-mine { animation: bm-blink 0.9s ease-in-out infinite; }
+/* 色は bizmap.js が箱の形に書く（Mermaid が形に直接 !important で書くため）。ここでは太さだけ。縮小した図でも同じ太さに見せる */
+.flow-inner .bm-mine :is(rect, path, polygon, circle) { stroke-width: 4px !important; vector-effect: non-scaling-stroke; }
+@keyframes bm-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
+.flow-inner .bm-picked :is(rect, path, polygon, circle) { stroke-width: 5px !important; vector-effect: non-scaling-stroke; }
+/* 押した業務の流れ（その登録から描いた箱と線）は青で点滅 */
+.flow-inner .bm-flow:not(.bm-picked):not(.bm-mine) { animation: bm-blink 0.9s ease-in-out infinite; }
+.flow-inner .bm-flow:not(.bm-picked):not(.bm-mine) :is(rect, path, polygon, circle) { stroke-width: 3px !important; vector-effect: non-scaling-stroke; }
+.flow-inner path.bm-flow-edge { stroke-width: 3.5px !important; vector-effect: non-scaling-stroke; animation: bm-blink 0.9s ease-in-out infinite; }
+@media (min-width: 992px) { body.bm-side-open main.container { padding-right: calc(min(440px, 100vw) + clamp(16px, 2.5vw, 40px)); } }
+body.flow-max-open .bm-panel, :fullscreen .bm-panel { top: 0 !important; }
+.bm-panel { z-index: 1060; --bs-offcanvas-width: min(440px, 100vw); top: var(--ui-header-h, 56px) !important; border-left: 0 !important; background: var(--ui-surface); box-shadow: -12px 0 32px rgba(60, 44, 28, 0.12); }
+.bm-panel .offcanvas-header { padding: 1rem 1.25rem 0.25rem; }
+.bm-panel .offcanvas-body { padding: 0.25rem 1.25rem 1.5rem; }
+.bm-panel-title { font-size: 0.8rem; font-weight: 700; color: var(--ui-text-2); letter-spacing: 0.06em; margin: 0; }
+.bm-panel-meta { font-size: 0.82rem; color: var(--ui-text-2); }
+.bm-panel-name { font-size: 1.25rem; font-weight: 700; letter-spacing: -0.02em; margin: 0.15rem 0 0.5rem; }
+.bm-panel-sec { padding: 0.85rem 0; border-top: 1px solid var(--ui-line); }
+.bm-panel-sec h4 { font-size: 0.78rem; font-weight: 700; color: var(--ui-text-2); letter-spacing: 0.04em; margin: 0 0 0.5rem; }
+.bm-panel-dl { display: grid; grid-template-columns: 5.5em minmax(0, 1fr); gap: 0.4rem 0.75rem; margin: 0; font-size: 0.88rem; }
+.bm-panel-dl dt { font-weight: 600; color: var(--ui-text-2); }
+.bm-panel-dl dd { margin: 0; }
 .legend-chip {
   display: inline-block;
   padding: 0.05rem 0.5rem;
   border-radius: 0.3rem;
-  border: 1px solid #adb5bd;
+  border: 1px solid #b7b0a7;
   margin-right: 0.3rem;
   font-size: 0.78rem;
 }
-.lg-task { background: #e7f1ff; border-color: #0d6efd; }
+.lg-task { background: var(--ui-accent-soft); border-color: var(--ui-accent); }
 .lg-done { background: #d1e7dd; border-color: #198754; }
 .lg-system, .lg-source { background: #fff3cd; border-color: #e0a800; }
 .lg-warn { background: #f8d7da; border-color: #dc3545; }
-.lg-pending { background: #f8f9fa; border-color: #adb5bd; border-style: dashed; color: #6c757d; }
-.lg-hold { background: #e7f1ff; border-color: #0d6efd; border-style: dashed; }
-.lg-abolished { background: #f1f3f5; border-color: #ced4da; color: #adb5bd; }
+.lg-pending { background: #f9f7f3; border-color: #b7b0a7; border-style: dashed; color: #77716a; }
+.lg-hold { background: var(--ui-accent-soft); border-color: var(--ui-accent); border-style: dashed; }
+.lg-abolished { background: #f3f0eb; border-color: #d7d0c7; color: #b7b0a7; }
 .legend-row { display: flex; flex-wrap: wrap; align-items: center; row-gap: 0.25rem; }
 /* 凡例の色の札と、編集の色のボタンはボタンの形にする。日本語の字は上に寄って見えるので、上の余白を少し多くして上下の真ん中に置く */
 .legend-row .legend-chip, .fe-colors .legend-chip {
@@ -14105,14 +14681,14 @@ document.addEventListener("DOMContentLoaded", function () {
   padding: 0.4rem 0.7rem 0.3rem;
   border-radius: 0.375rem;
   background-image: linear-gradient(rgba(255, 255, 255, 0.6), rgba(255, 255, 255, 0) 70%);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2), inset 0 -1px 0 rgba(0, 0, 0, 0.06);
+  box-shadow: 0 1px 2px rgba(60, 44, 28, 0.2), inset 0 -1px 0 rgba(60, 44, 28, 0.06);
   white-space: nowrap;
 }
-.legend-title { font-size: 0.75rem; color: #6c757d; margin-right: 0.4rem; white-space: nowrap; }
-.kind-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.8rem; margin-top: 0.35rem; font-size: 0.78rem; color: #495057; }
+.legend-title { font-size: 0.75rem; color: #77716a; margin-right: 0.4rem; white-space: nowrap; }
+.kind-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.8rem; margin-top: 0.35rem; font-size: 0.78rem; color: #57514b; }
 .kind-chip { display: inline-flex; align-items: center; gap: 0.25rem; white-space: nowrap; }
 .ks { width: 18px; height: 14px; flex: 0 0 auto; }
-.ks rect, .ks path { fill: #fff; stroke: #6c757d; stroke-width: 1.2; }
+.ks rect, .ks path { fill: #fff; stroke: #77716a; stroke-width: 1.2; }
 .kind-chip .fi { margin-right: 0; }
 .fi { margin-right: 0.2em; }
 .fi.m-excel { color: #1d6f42; }
@@ -14120,23 +14696,23 @@ document.addEventListener("DOMContentLoaded", function () {
 .fi.m-ppt { color: #c43e1c; }
 .fi.m-pdf { color: #d93025; }
 .fi.m-csv, .fi.done { color: #198754; }
-.fi.m-paper, .fi.m-doc { color: #6c757d; }
+.fi.m-paper, .fi.m-doc { color: #77716a; }
 .fi.m-photo, .fi.m-board { color: #6f42c1; }
-.fi.m-system { color: #495057; }
+.fi.m-system { color: #57514b; }
 .fi.m-web { color: #0aa2c0; }
-.fi.m-mail { color: #0d6efd; }
+.fi.m-mail { color: var(--ui-accent); }
 .fi.m-chat { color: #5b5fc7; }
 .fi.m-verbal { color: #b35c00; }
-.fi.m-unknown, .fi.who-unconfirmed, .fi.pending { color: #adb5bd; }
+.fi.m-unknown, .fi.who-unconfirmed, .fi.pending { color: #b7b0a7; }
 .map-legend { margin-top: 0.15rem; }
-.lg-item { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.78rem; color: #495057; margin-right: 0.85rem; white-space: nowrap; }
+.lg-item { display: inline-flex; align-items: center; gap: 0.3rem; font-size: 0.78rem; color: #57514b; margin-right: 0.85rem; white-space: nowrap; }
 .lg-line { display: inline-block; width: 26px; height: 0; vertical-align: middle; }
-.lg-line-work { border-top: 3px solid #495057; }
+.lg-line-work { border-top: 3px solid #57514b; }
 .lg-line-info { border-top: 1.5px solid #5b8def; }
-.lg-line-work-guess { border-top: 3px dashed #495057; }
+.lg-line-work-guess { border-top: 3px dashed #57514b; }
 .lg-line-info-guess { border-top: 1.5px dashed #5b8def; }
-.lg-work { background: #fff; border-color: #6c757d; }
-.lg-output { background: #fff; border-color: #0d6efd; border-style: solid; }
+.lg-work { background: #fff; border-color: #77716a; }
+.lg-output { background: #fff; border-color: var(--ui-accent); border-style: solid; }
 .flow-max-btn { white-space: nowrap; }
 .flow-canvas { cursor: grab; }
 .flow-canvas.is-panning, .flow-canvas.is-panning * { cursor: grabbing !important; }
@@ -14145,9 +14721,9 @@ document.addEventListener("DOMContentLoaded", function () {
 .flow-canvas.flow-max .flow-inner { flex: 0 0 auto; margin: auto; }
 .flow-max-host { animation: none !important; transform: none !important; }
 .flow-fullbar { display: none; }
-.flow-canvas.flow-max .flow-fullbar { position: fixed; top: 12px; right: 16px; z-index: 2; display: flex; gap: 2px; padding: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.94); box-shadow: 0 2px 14px rgba(0, 0, 0, 0.18); cursor: default; }
-.flow-fullbar button { border: 0; border-radius: 999px; background: transparent; padding: 0.3rem 0.75rem; font-size: 0.85rem; color: #343a40; white-space: nowrap; }
-.flow-fullbar button:hover { background: #eef1f4; }
+.flow-canvas.flow-max .flow-fullbar { position: fixed; top: 12px; right: 16px; z-index: 2; display: flex; gap: 2px; padding: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.94); box-shadow: 0 2px 14px rgba(60, 44, 28, 0.18); cursor: default; }
+.flow-fullbar button { border: 0; border-radius: 999px; background: transparent; padding: 0.3rem 0.75rem; font-size: 0.85rem; color: #3a3531; white-space: nowrap; }
+.flow-fullbar button:hover { background: #f1ede8; }
 body.flow-max-open { overflow: hidden; }
 /* ---- 業務マップ 編集エディタ ---- */
 .fe-wrap { display: flex; flex-direction: column; height: calc(100vh - 150px); min-height: 520px; }
@@ -14155,11 +14731,11 @@ body.flow-max-open { overflow: hidden; }
 .fe-kind-legend { margin: 0 0 0.3rem; }
 .fe-toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.5rem; margin-bottom: 0.4rem; }
 .fe-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem; }
-.fe-sep { width: 1px; height: 1.4rem; background: #dee2e6; margin: 0 0.2rem; }
+.fe-sep { width: 1px; height: 1.4rem; background: #e5dfd7; margin: 0 0.2rem; }
 .fe-status { font-size: 0.8rem; margin-left: 0.6rem; }
-.fe-mode { display: none; position: absolute; left: 50%; top: 10px; z-index: 60; transform: translateX(-50%); max-width: calc(100% - 24px); font-size: 0.85rem; background: #e7f1ff; color: #052c65; border: 1px solid #b6d4fe; border-radius: 999px; padding: 0.25rem 0.9rem; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12); pointer-events: none; }
-.fe-container { position: relative; flex: 1; overflow: hidden; border: 1px solid #dee2e6; border-radius: 0.5rem; background: #fff;
-  background-image: linear-gradient(#f1f3f5 1px, transparent 1px), linear-gradient(90deg, #f1f3f5 1px, transparent 1px); background-size: 24px 24px; cursor: grab; }
+.fe-mode { display: none; position: absolute; left: 50%; top: 10px; z-index: 60; transform: translateX(-50%); max-width: calc(100% - 24px); font-size: 0.85rem; background: var(--ui-accent-soft); color: #2c3f7d; border: 1px solid #c5d1f6; border-radius: 999px; padding: 0.25rem 0.9rem; box-shadow: 0 2px 8px rgba(60, 44, 28, 0.12); pointer-events: none; }
+.fe-container { position: relative; flex: 1; overflow: hidden; border: 1px solid #e5dfd7; border-radius: 0.5rem; background: #fff;
+  background-image: linear-gradient(#f3f0eb 1px, transparent 1px), linear-gradient(90deg, #f3f0eb 1px, transparent 1px); background-size: 24px 24px; cursor: grab; }
 .fe-container { touch-action: none; }
 .fe-container.fe-panning, .fe-container.fe-moving, .fe-container.fe-moving .fe-node { cursor: grabbing; }
 .fe-canvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
@@ -14167,84 +14743,84 @@ body.flow-max-open { overflow: hidden; }
 .fe-svg { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
 .fe-svg .fe-edge-group { pointer-events: auto; cursor: pointer; }
 .fe-hit { fill: none; stroke: transparent; stroke-width: 16px; }
-.fe-edge { fill: none; stroke: #0d6efd; stroke-width: 2px; }
+.fe-edge { fill: none; stroke: var(--ui-accent); stroke-width: 2px; }
 .fe-edge-group:hover .fe-edge { stroke-width: 3.5px; }
 .fe-edge-selected .fe-edge { stroke: #f08c00 !important; stroke-width: 3.5px !important; }
 .fe-edge-moving { opacity: 0.25; }
 #fe-grips, #fe-nodes { position: absolute; left: 0; top: 0; }
-.fe-grip { position: absolute; z-index: 9; width: 16px; height: 16px; margin: -8px 0 0 -8px; border: 3px solid #f08c00; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3); cursor: grab; touch-action: none; }
+.fe-grip { position: absolute; z-index: 9; width: 16px; height: 16px; margin: -8px 0 0 -8px; border: 3px solid #f08c00; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px rgba(60, 44, 28, 0.3); cursor: grab; touch-action: none; }
 .fe-grip:hover { transform: scale(1.25); }
-.fe-port { display: none; position: absolute; z-index: 8; width: 14px; height: 14px; border: 2px solid #0d6efd; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25); cursor: crosshair; touch-action: none; }
-.fe-port:hover { background: #0d6efd; transform: scale(1.3); }
+.fe-port { display: none; position: absolute; z-index: 8; width: 14px; height: 14px; border: 2px solid var(--ui-accent); border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(60, 44, 28, 0.25); cursor: crosshair; touch-action: none; }
+.fe-port:hover { background: var(--ui-accent); transform: scale(1.3); }
 .fe-port[data-side="t"] { left: calc(50% - 7px); top: -9px; }
 .fe-port[data-side="b"] { left: calc(50% - 7px); bottom: -9px; }
 .fe-port[data-side="l"] { left: -9px; top: calc(50% - 7px); }
 .fe-port[data-side="r"] { right: -9px; top: calc(50% - 7px); }
 .fe-node:hover .fe-port, .fe-node.fe-selected .fe-port { display: block; }
 .fe-canvas.fe-linking .fe-port, .fe-container.fe-moving .fe-port, .fe-container.fe-panning .fe-port { display: none; }
-.fe-node.fe-link-ok { outline: 3px solid rgba(13, 110, 253, 0.6); outline-offset: 2px; }
+.fe-node.fe-link-ok { outline: 3px solid rgba(74, 111, 220, 0.6); outline-offset: 2px; }
 .fe-node.fe-link-bad { outline: 3px solid rgba(220, 53, 69, 0.6); outline-offset: 2px; cursor: not-allowed; }
 .fe-popover.fe-popover-new { width: 190px; }
 .fe-edge.fe-type-info { stroke: #5b8def; stroke-width: 1.6px; }
-.fe-edge.fe-type-work { stroke: #495057; stroke-width: 2.6px; }
+.fe-edge.fe-type-work { stroke: #57514b; stroke-width: 2.6px; }
 .fe-edge.fe-inferred { stroke-dasharray: 6 4; }
-.fe-who { font-size: 11px; font-weight: 700; color: #495057; line-height: 1.2; margin-bottom: 2px; white-space: pre-line; }
-.fe-cls-work { --fe-fill: #fff; --fe-stroke: #6c757d; color: #343a40; }
+.fe-who { font-size: 11px; font-weight: 700; color: #57514b; line-height: 1.2; margin-bottom: 2px; white-space: pre-line; }
+.fe-cls-work { --fe-fill: #fff; --fe-stroke: #77716a; color: #3a3531; }
 .fe-type-row { display: flex; align-items: center; }
-.fe-type-row .btn.active { background: #e7f1ff; border-color: #0d6efd; color: #052c65; }
+.fe-type-row .btn.active { background: var(--ui-accent-soft); border-color: var(--ui-accent); color: #2c3f7d; }
 .fe-node.fe-manual::after { content: "手"; position: absolute; left: -7px; top: -8px; font-size: 9px; line-height: 1.4; padding: 0 4px; border-radius: 6px; background: #6f42c1; color: #fff; }
 .fe-node.fe-shape-rect { border-radius: 2px; }
-.fe-edge-label { font-size: 11px; fill: #343a40; paint-order: stroke; stroke: #fff; stroke-width: 3px; pointer-events: none; }
+.fe-edge-label { font-size: 11px; fill: #3a3531; paint-order: stroke; stroke: #fff; stroke-width: 3px; pointer-events: none; }
 .fe-edge-label .fe-edge-icon { font-family: "bootstrap-icons"; fill: #5b8def; }
 .fl { color: #5b8def; }
 .same-mark { color: #fd7e14; }
-.mg, .mg .fl { color: #9aa0a6; }
-.fe-edge-label .fe-edge-guess { fill: #9aa0a6; }
+.mg, .mg .fl { color: #a19a92; }
+.fe-edge-label .fe-edge-guess { fill: #a19a92; }
 .fe-temp-line { fill: none; stroke: #f08c00; stroke-width: 2.5px; stroke-dasharray: 5 4; }
-.fe-node { position: absolute; width: max-content; min-width: 90px; max-width: 150px; padding: 6px 10px; border: 2px solid var(--fe-stroke, #0d6efd); border-radius: 8px; background: var(--fe-fill, #fff);
-  font-size: 13px; line-height: 1.3; text-align: center; cursor: move; user-select: none; box-shadow: 0 2px 4px rgba(0,0,0,0.08); isolation: isolate; }
+.fe-node { position: absolute; width: max-content; min-width: 90px; max-width: 150px; padding: 6px 10px; border: 2px solid var(--fe-stroke, var(--ui-accent)); border-radius: 8px; background: var(--fe-fill, #fff);
+  font-size: 13px; line-height: 1.3; text-align: center; cursor: move; user-select: none; box-shadow: 0 2px 4px rgba(60, 44, 28, 0.08); isolation: isolate; }
 .fe-label { display: flex; align-items: center; justify-content: center; gap: 4px; }
 .fe-icon { flex: 0 0 auto; font-size: 14px; }
 .fe-shape-stadium { border-radius: 999px; padding-left: 14px; padding-right: 14px; }
 .fe-shape-cyl { border-radius: 50% / 11px; padding-top: 20px; padding-bottom: 8px; }
-.fe-shape-cyl::before { content: ""; position: absolute; left: -2px; right: -2px; top: -2px; height: 22px; border: 2px solid transparent; border-bottom-color: var(--fe-stroke, #6c757d); border-radius: 50%; pointer-events: none; }
+.fe-shape-cyl::before { content: ""; position: absolute; left: -2px; right: -2px; top: -2px; height: 22px; border: 2px solid transparent; border-bottom-color: var(--fe-stroke, #77716a); border-radius: 50%; pointer-events: none; }
 .fe-shape-doc { background: transparent; border-color: transparent; box-shadow: none; padding-bottom: 14px; }
-.fe-shape-bg { position: absolute; left: -2px; top: -2px; width: calc(100% + 4px); height: calc(100% + 4px); overflow: visible; pointer-events: none; z-index: -1; filter: drop-shadow(0 2px 2px rgba(0,0,0,0.08)); }
-.fe-shape-bg path { fill: var(--fe-fill, #fff); stroke: var(--fe-stroke, #0d6efd); stroke-width: 2px; vector-effect: non-scaling-stroke; }
+.fe-shape-bg { position: absolute; left: -2px; top: -2px; width: calc(100% + 4px); height: calc(100% + 4px); overflow: visible; pointer-events: none; z-index: -1; filter: drop-shadow(0 2px 2px rgba(60, 44, 28, 0.08)); }
+.fe-shape-bg path { fill: var(--fe-fill, #fff); stroke: var(--fe-stroke, var(--ui-accent)); stroke-width: 2px; vector-effect: non-scaling-stroke; }
 .fe-cls-pending .fe-shape-bg path { stroke-dasharray: 6 3; }
-.fe-node:hover { box-shadow: 0 4px 10px rgba(0,0,0,0.15); z-index: 5; }
+.fe-node:hover { box-shadow: 0 4px 10px rgba(60, 44, 28, 0.15); z-index: 5; }
 .fe-node.fe-selected { outline: 3px solid rgba(25, 135, 84, 0.45); outline-offset: 1px; z-index: 6; }
 .fe-node.fe-link-source { outline: 3px solid rgba(246, 173, 85, 0.8); outline-offset: 1px; }
 .fe-node .fe-text { white-space: pre-wrap; word-break: break-word; min-width: 40px; }
-.fe-node .fe-text.fe-editing { outline: 1px solid #0d6efd; background: #fff; cursor: text; user-select: text; }
-.fe-node .fe-sub { font-size: 10px; color: #6c757d; margin-top: 2px; }
+.fe-node .fe-text.fe-editing { outline: 1px solid var(--ui-accent); background: #fff; cursor: text; user-select: text; }
+.fe-node .fe-sub { font-size: 10px; color: #77716a; margin-top: 2px; }
 .fe-node .fe-edited { position: absolute; right: 3px; bottom: 1px; font-size: 9px; color: #6f42c1; }
 .fe-btns { display: none; position: absolute; top: -34px; left: 50%; transform: translateX(-50%); gap: 3px; white-space: nowrap; z-index: 7; }
 .fe-node.fe-selected .fe-btns { display: flex; }
 .fe-canvas.fe-linking .fe-btns, .fe-container.fe-moving .fe-btns { display: none; }
-.fe-btn { width: 22px; height: 22px; border: 1px solid #ced4da; border-radius: 50%; background: #fff; font-size: 11px; line-height: 1; padding: 0; cursor: pointer; box-shadow: 0 1px 2px rgba(0,0,0,0.15); }
+.fe-btn { width: 22px; height: 22px; border: 1px solid #d7d0c7; border-radius: 50%; background: #fff; font-size: 11px; line-height: 1; padding: 0; cursor: pointer; box-shadow: 0 1px 2px rgba(60, 44, 28, 0.15); }
 .fe-btn:hover { transform: scale(1.1); }
 .fe-btn-del { color: #dc3545; }
-.fe-cls-task { --fe-fill: #e7f1ff; --fe-stroke: #0d6efd; color: #052c65; }
+.fe-cls-task { --fe-fill: var(--ui-accent-soft); --fe-stroke: var(--ui-accent); color: #2c3f7d; }
 .fe-cls-done { --fe-fill: #d1e7dd; --fe-stroke: #198754; color: #0f5132; }
 .fe-cls-source { --fe-fill: #fff3cd; --fe-stroke: #e0a800; color: #664d03; }
-.fe-cls-output { --fe-fill: #fff; --fe-stroke: #0d6efd; color: #052c65; }
+.fe-cls-output { --fe-fill: #fff; --fe-stroke: var(--ui-accent); color: #2c3f7d; }
 .fe-cls-warn { --fe-fill: #f8d7da; --fe-stroke: #dc3545; color: #842029; }
-.fe-cls-pending { --fe-fill: #f8f9fa; --fe-stroke: #adb5bd; border-style: dashed; color: #6c757d; }
-.fe-cls-hold { --fe-fill: #e7f1ff; --fe-stroke: #0d6efd; border-style: dashed; color: #052c65; }
-.fe-cls-abolished { --fe-fill: #f1f3f5; --fe-stroke: #ced4da; color: #adb5bd; }
+.fe-cls-pending { --fe-fill: #f9f7f3; --fe-stroke: #b7b0a7; border-style: dashed; color: #77716a; }
+.fe-cls-hold { --fe-fill: var(--ui-accent-soft); --fe-stroke: var(--ui-accent); border-style: dashed; color: #2c3f7d; }
+.fe-cls-abolished { --fe-fill: #f3f0eb; --fe-stroke: #d7d0c7; color: #b7b0a7; }
 .fe-node .fe-state { font-size: 11px; white-space: nowrap; }
-.fe-selection { display: none; position: absolute; border: 2px dashed #0d6efd; background: rgba(13,110,253,0.08); pointer-events: none; z-index: 50; }
-.fe-popover { display: none; position: absolute; z-index: 100; background: #fff; border: 1px solid #ced4da; border-radius: 0.5rem; padding: 0.6rem; width: 230px; box-shadow: 0 6px 16px rgba(0,0,0,0.18); font-size: 0.85rem; }
+.fe-selection { display: none; position: absolute; border: 2px dashed var(--ui-accent); background: rgba(74, 111, 220, 0.08); pointer-events: none; z-index: 50; }
+.fe-popover { display: none; position: absolute; z-index: 100; background: #fff; border: 1px solid #d7d0c7; border-radius: 0.5rem; padding: 0.6rem; width: 230px; box-shadow: 0 6px 16px rgba(60, 44, 28, 0.18); font-size: 0.85rem; }
 .fe-popover.fe-show { display: block; }
 .fe-popover-wide { width: 520px; max-width: calc(100% - 32px); }
 .fe-wb-list { max-height: 50vh; overflow: auto; }
-.fe-wb-item { display: block; padding: 0.25rem 0; border-bottom: 1px solid #f1f3f5; cursor: pointer; }
+.fe-wb-item { display: block; padding: 0.25rem 0; border-bottom: 1px solid #f3f0eb; cursor: pointer; }
 .fe-pop-title { font-weight: 600; margin-bottom: 0.4rem; }
 .fe-colors { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .fe-colors .legend-chip { margin: 0; cursor: pointer; }
-.fe-color:hover { box-shadow: 0 0 0 2px rgba(13, 110, 253, 0.35); }
-.fe-color.active { box-shadow: 0 0 0 2px #0d6efd; font-weight: 600; }
+.fe-color:hover { box-shadow: 0 0 0 2px rgba(74, 111, 220, 0.35); }
+.fe-color.active { box-shadow: 0 0 0 2px var(--ui-accent); font-weight: 600; }
 .fe-color-reset { padding: 0 0.25rem; font-size: 0.78rem; }
 /* ---- 管理: 業務マップの区分・AI の聞き取りの設定・メール設定・人財一覧 ---- */
 .mv-move { display: flex; gap: 2px; }
@@ -14256,8 +14832,8 @@ body.flow-max-open { overflow: hidden; }
 .iq-table td { vertical-align: top; }
 .iq-table .iq-ask { min-width: 24rem; }
 .iq-table .iq-chips { min-width: 13rem; display: inline-block; }
-.iq-pre { white-space: pre-wrap; font-size: 0.8rem; max-height: 30rem; overflow: auto; background: #f7f7f9; padding: 0.75rem; border-radius: 8px; }
-.mv-savebar { position: sticky; bottom: 0; z-index: 5; display: flex; gap: 0.5rem; align-items: center; padding: 0.75rem 0; background: linear-gradient(to top, #f5f6f8 70%, rgba(245, 246, 248, 0)); }
+.iq-pre { white-space: pre-wrap; font-size: 0.8rem; max-height: 30rem; overflow: auto; background: #faf7f3; padding: 0.75rem; border-radius: 8px; }
+.mv-savebar { position: sticky; bottom: 0; z-index: 5; display: flex; gap: 0.5rem; align-items: center; padding: 0.75rem 0; background: linear-gradient(to top, #f7f4ef 70%, rgba(245, 246, 248, 0)); }
 .mail-sample { white-space: pre-wrap; background: var(--ui-fill); padding: 0.6rem 0.75rem; border-radius: var(--ui-radius-sm); font-size: 0.82rem; margin: 0.25rem 0 0; }
 .member-wrap { overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
 .member-wrap::-webkit-scrollbar { display: none; }
@@ -14277,12 +14853,12 @@ body.flow-max-open { overflow: hidden; }
 @media (max-width: 575.98px) { .member-cols .dropdown-menu { min-width: 0; } .member-cols-list { column-count: 1; } }
 .member-cell { min-width: 2.4rem; }
 .member-yes { color: var(--ui-green-text); font-size: 1.05rem; }
-.member-before { color: #ced4da; }
-.member-table tr.is-excluded td { color: #adb5bd; background: #f8f9fa; }
-.member-table tr.is-excluded .member-yes { color: #adb5bd; }
+.member-before { color: #d7d0c7; }
+.member-table tr.is-excluded td { color: #b7b0a7; background: #f9f7f3; }
+.member-table tr.is-excluded .member-yes { color: #b7b0a7; }
 .member-table td.member-wide { min-width: 6rem; max-width: 12rem; }
 .member-table td.member-tasks { min-width: 9rem; max-width: 16rem; }
-.member-out { display: inline-block; padding: 0 0.3rem; border-radius: 4px; background: #eef0f3; color: #6c757d; font-size: 0.72rem; line-height: 1.5; }
+.member-out { display: inline-block; padding: 0 0.3rem; border-radius: 4px; background: var(--ui-fill); color: #77716a; font-size: 0.72rem; line-height: 1.5; }
 .member-sort { border: 0; background: none; padding: 0; font: inherit; font-weight: 600; color: inherit; text-align: inherit; cursor: pointer; white-space: normal; }
 .member-sort::after { content: "↕"; margin-left: 0.2rem; opacity: 0.3; font-size: 0.85em; }
 .member-table th[aria-sort="ascending"] .member-sort::after { content: "▲"; opacity: 0.85; }
@@ -14291,18 +14867,18 @@ body.flow-max-open { overflow: hidden; }
 .member-filters .form-select, .member-filters .form-control { min-width: 0; width: 100%; font-size: 0.72rem; padding: 0.12rem 1.3rem 0.12rem 0.35rem; background-position: right 0.3rem center; }
 .member-filters .form-control { padding-right: 0.35rem; }
 .member-filter-btn { text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.member-filter.is-on .member-filter-btn { border-color: #86b7fe; background-color: #eef4ff; }
+.member-filter.is-on .member-filter-btn { border-color: #a3b5ef; background-color: #f0f3fd; }
 .member-filter-menu { max-height: 50vh; overflow-y: auto; min-width: 11rem; padding: 0.4rem 0.6rem; font-size: 0.8rem; }
 .member-filter-menu .form-check { margin-bottom: 0.15rem; white-space: nowrap; }
-.member-table tfoot th, .member-table tfoot td { background: #f8f9fa; font-size: 0.8rem; line-height: 1.2; }
-/* ---- 活動状況 ---- */
+.member-table tfoot th, .member-table tfoot td { background: #f9f7f3; font-size: 0.8rem; line-height: 1.2; }
+/* ---- 案件進捗 ---- */
 .pb-head { margin: 0.25rem 0 0.75rem; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 0.75rem 1.5rem; }
 .pb-head-main { flex: 1 1 420px; min-width: 0; }
 .pb-link { color: var(--ui-accent); text-decoration: none; font-size: 0.9rem; white-space: nowrap; }
 .pb-link:hover { text-decoration: underline; }
 .pb-scope-form { display: inline-block; max-width: 100%; }
 .pb-h1 { font-size: 2rem; font-weight: 700; letter-spacing: -0.03em; margin: 0; white-space: nowrap; display: flex; align-items: baseline; gap: 0.1em; flex-wrap: wrap; }
-.pb-scope-select { font: inherit; font-weight: 700; letter-spacing: inherit; color: var(--ui-accent); background: transparent; border: 0; border-bottom: 3px solid rgba(0, 113, 227, 0.3); border-radius: 0; padding: 0 1.15em 0 0; margin: 0; appearance: none; -webkit-appearance: none; cursor: pointer; max-width: 80vw; background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%230071e3' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round' d='M3 6l5 5 5-5'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 0.05em center; background-size: 0.6em; field-sizing: content; }
+.pb-scope-select { font: inherit; font-weight: 700; letter-spacing: inherit; color: var(--ui-accent); background: transparent; border: 0; border-bottom: 3px solid rgba(74, 111, 220, 0.3); border-radius: 0; padding: 0 1.15em 0 0; margin: 0; appearance: none; -webkit-appearance: none; cursor: pointer; max-width: 80vw; background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%234a6fdc' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round' d='M3 6l5 5 5-5'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 0.05em center; background-size: 0.6em; field-sizing: content; }
 .pb-scope-select:hover { border-bottom-color: var(--ui-accent); }
 .pb-scope-select:focus { outline: none; border-bottom-color: var(--ui-accent); }
 .pb-section { display: flex; align-items: baseline; gap: 0.4rem; font-size: 1.1rem; font-weight: 700; color: var(--ui-text); letter-spacing: -0.02em; margin: 1.75rem 0 0.7rem; }
@@ -14310,20 +14886,21 @@ body.flow-max-open { overflow: hidden; }
 .pb-row { display: grid; grid-template-columns: 170px minmax(220px, 1fr) minmax(460px, 2.2fr); gap: 1.25rem; align-items: center;
   background: #fff; padding: 1rem 1.25rem; margin-bottom: 0.6rem; box-shadow: var(--ui-shadow); border-radius: var(--ui-radius); }
 .pb-wp { font-weight: 600; font-size: 0.95rem; }
-.pb-name { color: #6c757d; font-size: 0.9rem; }
+.pb-name { color: #77716a; font-size: 0.9rem; }
 .pb-title { font-weight: 600; font-size: 1.08rem; line-height: 1.35; }
 .pb-title a, .pb-waiting a { color: inherit; text-decoration: none; }
 .pb-title a:hover, .pb-waiting a:hover { color: inherit; text-decoration: underline; }
-.pb-note { color: #6c757d; font-size: 0.88rem; margin-top: 0.2rem; }
+.pb-note { color: #77716a; font-size: 0.88rem; margin-top: 0.2rem; }
 .pb-pill { display: inline-block; vertical-align: middle; font-size: 0.72rem; font-weight: 600; padding: 0.1rem 0.5rem; border-radius: 999px; background: #fff3cd; color: #997404; margin-left: 0.4rem; }
-.pb-empty { color: #adb5bd; font-size: 0.9rem; padding: 0.5rem 0; }
+.pb-empty { color: #b7b0a7; font-size: 0.9rem; padding: 0.5rem 0; }
 /* 順番待ち */
 .pb-waiting { list-style: none; margin: 0 0 1rem; padding: 0; background: #fff; box-shadow: var(--ui-shadow); border-radius: var(--ui-radius); }
-.pb-waiting li { display: flex; justify-content: space-between; gap: 1rem; padding: 0.65rem 1.25rem; border-top: 1px solid #f1f3f5; font-size: 0.95rem; }
+.pb-waiting li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.15rem 1rem; padding: 0.65rem 1.25rem; border-top: 1px solid #f3f0eb; font-size: 0.95rem; }
 .pb-waiting li:first-child { border-top: 0; }
-.pb-rank { display: inline-flex; align-items: center; justify-content: center; min-width: 1.6rem; height: 1.6rem; margin-right: 0.6rem; padding: 0 0.35rem; border-radius: 999px; background: #eef1f4; color: var(--ui-text-2); font-size: 0.8rem; font-weight: 700; }
+.pb-rank { display: inline-flex; align-items: center; justify-content: center; min-width: 1.6rem; height: 1.6rem; margin-right: 0.6rem; padding: 0 0.35rem; border-radius: 999px; background: #f1ede8; color: var(--ui-text-2); font-size: 0.8rem; font-weight: 700; }
 .pb-when { margin-left: 0.75rem; white-space: nowrap; }
-.pb-dim { color: #6c757d; white-space: nowrap; font-size: 0.88rem; }
+.pb-dim { color: #77716a; white-space: nowrap; font-size: 0.88rem; }
+@media (max-width: 575.98px) { .pb-dim { white-space: normal; } .pb-when { display: inline-block; } }  /* スマホで横にはみ出さない */
 /* タブレット以下: 1列に積む */
 @media (max-width: 991.98px) {
   .pb-row { grid-template-columns: 1fr; gap: 0.6rem; padding: 0.9rem 1rem; }
@@ -14338,17 +14915,17 @@ body.flow-max-open { overflow: hidden; }
    ============================================================ */
 :root {
   --ui-font: "Inter", "Noto Sans JP", -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", Meiryo, sans-serif;
-  --ui-bg: #f5f5f7;
+  --ui-bg: #f7f5f1;
   --ui-surface: #ffffff;
-  --ui-text: #1d1d1f;
-  --ui-text-2: #6e6e73;
-  --ui-text-3: #a1a1a6;
-  --ui-line: #e5e5ea;
-  --ui-fill: #f2f2f5;
-  --ui-accent: #0071e3;
-  --ui-accent-hover: #0062c3;
-  --ui-accent-soft: #e5f0ff;
-  --ui-accent-text: #0a63c9;
+  --ui-text: #2f2c29;
+  --ui-text-2: #6f6a64;
+  --ui-text-3: #a29c95;
+  --ui-line: #ebe6df;
+  --ui-fill: #f4f1ec;
+  --ui-accent: #4a6fdc;
+  --ui-accent-hover: #3e5fc8;
+  --ui-accent-soft: #ecf0fd;
+  --ui-accent-text: #3a5bc0;
   --ui-green: #248a3d;
   --ui-green-soft: #e3f7ea;
   --ui-green-text: #1d7a3b;
@@ -14356,18 +14933,42 @@ body.flow-max-open { overflow: hidden; }
   --ui-yellow-text: #8a6500;
   --ui-red-soft: #ffe5e7;
   --ui-red-text: #c0001f;
-  --c-blue: #0a84ff;
-  --c-green: #30d158;
-  --c-red: #ff453a;
-  --c-indigo: #5e5ce6;
-  --ui-radius: 16px;
-  --ui-radius-sm: 10px;
-  --ui-shadow: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 16px rgba(0, 0, 0, 0.05);
+  --c-blue: #5b7fe3;
+  --c-green: #4cc27a;
+  --c-red: #ee6a5f;
+  --c-indigo: #7a6fe0;
+  --ui-radius: 20px;
+  --ui-radius-sm: 12px;
+  --ui-shadow: 0 1px 2px rgba(60, 44, 28, 0.04), 0 6px 20px rgba(60, 44, 28, 0.05);
+  --bs-dark-rgb: 47, 44, 41;
   --bs-body-font-family: var(--ui-font);
   --bs-link-color: var(--ui-accent);
   --bs-link-hover-color: var(--ui-accent-hover);
   --bs-border-radius: var(--ui-radius-sm);
+  /* Bootstrap の部品の色も、温かい灰色とやさしい青にそろえる */
+  --bs-body-color: var(--ui-text);
+  --bs-body-color-rgb: 47, 44, 41;
+  --bs-emphasis-color: var(--ui-text);
+  --bs-heading-color: var(--ui-text);
+  --bs-secondary-color: var(--ui-text-2);
+  --bs-secondary-rgb: 111, 106, 100;
+  --bs-tertiary-color: var(--ui-text-3);
+  --bs-border-color: var(--ui-line);
+  --bs-secondary-bg: #efeae3;
+  --bs-tertiary-bg: var(--ui-fill);
+  --bs-light-rgb: 249, 247, 243;
+  --bs-primary: var(--ui-accent);
+  --bs-primary-rgb: 74, 111, 220;
+  --bs-link-color-rgb: 74, 111, 220;
+  --bs-link-hover-color-rgb: 62, 95, 200;
+  --bs-primary-bg-subtle: var(--ui-accent-soft);
+  --bs-primary-border-subtle: #cbd6f5;
+  --bs-primary-text-emphasis: var(--ui-accent-text);
 }
+.progress, .progress-stacked { --bs-progress-bar-bg: var(--ui-accent); --bs-progress-bg: var(--ui-fill); }
+.nav-pills { --bs-nav-pills-link-active-bg: var(--ui-accent); }
+.dropdown-menu { --bs-dropdown-link-active-bg: var(--ui-accent); }
+.list-group { --bs-list-group-active-bg: var(--ui-accent); --bs-list-group-active-border-color: var(--ui-accent); }
 body {
   font-family: var(--ui-font);
   color: var(--ui-text);
@@ -14405,9 +15006,9 @@ hr { border-color: var(--ui-line); opacity: 1; }
 .app-nav .navbar-brand:hover { color: var(--ui-text); text-decoration: none; }
 .brand-text { display: inline-flex; flex-direction: column; justify-content: center; line-height: 1.2; }
 .brand-sub { font-size: 0.68rem; font-weight: 500; letter-spacing: 0; color: var(--ui-text-2); white-space: nowrap; }
-.brand-mark { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 8px; background: linear-gradient(135deg, var(--c-blue), var(--c-indigo)); color: #fff; font-weight: 800; font-size: 0.95rem; font-family: "Inter", sans-serif; letter-spacing: 0; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.15); }
+.brand-mark { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 8px; background: linear-gradient(135deg, var(--c-blue), var(--c-indigo)); color: #fff; font-weight: 800; font-size: 0.95rem; font-family: "Inter", sans-serif; letter-spacing: 0; box-shadow: 0 1px 2px rgba(60, 44, 28, 0.15); }
 .app-nav .nav-link { color: var(--ui-text); font-weight: 500; border-radius: 999px; white-space: nowrap; }
-.app-nav .nav-link:hover { color: var(--ui-text); background: rgba(0, 0, 0, 0.05); text-decoration: none; }
+.app-nav .nav-link:hover { color: var(--ui-text); background: rgba(60, 44, 28, 0.05); text-decoration: none; }
 .app-nav .nav-link.active { color: var(--ui-accent-text); background: var(--ui-accent-soft); font-weight: 600; }
 .app-nav .navbar-toggler { border: 0; padding: 0.3rem 0.5rem; }
 .app-nav .navbar-toggler:focus { box-shadow: none; }
@@ -14425,19 +15026,19 @@ hr { border-color: var(--ui-line); opacity: 1; }
 .card { border: 0; border-radius: var(--ui-radius); background: var(--ui-surface); }
 .card > .card-body { padding: 1.4rem 1.5rem; }
 .card .card-title { margin-bottom: 0.75rem; }
-.list-group-item { border-color: #f0f0f3; padding-top: 0.7rem; padding-bottom: 0.7rem; }
+.list-group-item { border-color: #f1ede7; padding-top: 0.7rem; padding-bottom: 0.7rem; }
 
 /* 指標カード（色付きアイコン＋大きな数字） */
 .stat .card-body { padding: 1.25rem 1.35rem 1.2rem; }
 .stat-head { display: flex; align-items: center; gap: 0.65rem; margin-bottom: 0.9rem; }
-.stat-tile { display: inline-flex; align-items: center; justify-content: center; width: 38px; height: 38px; border-radius: 11px; color: #fff; font-size: 1.15rem; flex: 0 0 auto; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12); }
-.tile-blue { background: linear-gradient(135deg, #0a84ff, #4da3ff); }
-.tile-green { background: linear-gradient(135deg, #28b24a, #34c759); }
-.tile-indigo { background: linear-gradient(135deg, #5e5ce6, #7d7bff); }
-.tile-orange { background: linear-gradient(135deg, #ff9500, #ffb340); }
-.tile-teal { background: linear-gradient(135deg, #32ade6, #64d2ff); }
-.tile-pink { background: linear-gradient(135deg, #ff2d55, #ff6482); }
-.tile-purple { background: linear-gradient(135deg, #af52de, #c77dff); }
+.stat-tile { display: inline-flex; align-items: center; justify-content: center; width: 38px; height: 38px; border-radius: 11px; color: #fff; font-size: 1.15rem; flex: 0 0 auto; box-shadow: 0 2px 6px rgba(60, 44, 28, 0.12); }
+.tile-blue { background: linear-gradient(135deg, #5b7fe3, #7d98e9); }
+.tile-green { background: linear-gradient(135deg, #45ad6c, #52c17c); }
+.tile-indigo { background: linear-gradient(135deg, #7a6fe0, #9a90ec); }
+.tile-orange { background: linear-gradient(135deg, #f5a142, #f7bb68); }
+.tile-teal { background: linear-gradient(135deg, #5bb4de, #7cc8ec); }
+.tile-pink { background: linear-gradient(135deg, #ec6b86, #f08ea2); }
+.tile-purple { background: linear-gradient(135deg, #b07ad9, #c9a2f0); }
 .stat-label { font-size: 0.9rem; font-weight: 600; color: var(--ui-text); line-height: 1.25; }
 .stat-value { font-size: 2.4rem; font-weight: 700; letter-spacing: -0.04em; line-height: 1; color: var(--ui-text); font-variant-numeric: tabular-nums; }
 .stat-unit { font-size: 0.95rem; font-weight: 600; color: var(--ui-text-2); margin-left: 0.3rem; letter-spacing: 0; }
@@ -14453,30 +15054,31 @@ hr { border-color: var(--ui-line); opacity: 1; }
 
 /* ボタン */
 .btn { border-radius: var(--ui-radius-sm); font-weight: 600; letter-spacing: 0; }
-.btn-sm { border-radius: 8px; }
-.btn:focus-visible { box-shadow: 0 0 0 4px rgba(0, 113, 227, 0.2); }
-.btn-primary { --bs-btn-bg: var(--ui-accent); --bs-btn-border-color: var(--ui-accent); --bs-btn-hover-bg: var(--ui-accent-hover); --bs-btn-hover-border-color: var(--ui-accent-hover); --bs-btn-active-bg: #00529f; --bs-btn-active-border-color: #00529f; --bs-btn-disabled-bg: #9cc3ef; --bs-btn-disabled-border-color: #9cc3ef; }
-.btn-outline-primary { --bs-btn-color: var(--ui-accent-text); --bs-btn-border-color: #bfd6f5; --bs-btn-hover-bg: var(--ui-accent-soft); --bs-btn-hover-color: var(--ui-accent-text); --bs-btn-hover-border-color: #9fc0ec; --bs-btn-active-bg: #d6e6fb; --bs-btn-active-color: var(--ui-accent-text); --bs-btn-active-border-color: #9fc0ec; }
-.btn-outline-secondary { --bs-btn-color: var(--ui-text); --bs-btn-border-color: #d9d9de; --bs-btn-hover-bg: var(--ui-fill); --bs-btn-hover-color: var(--ui-text); --bs-btn-hover-border-color: #c9c9cf; --bs-btn-active-bg: #e8e8ec; --bs-btn-active-color: var(--ui-text); --bs-btn-active-border-color: #c9c9cf; }
+.btn-sm { border-radius: 10px; }
+.btn:focus-visible { box-shadow: 0 0 0 4px rgba(74, 111, 220, 0.2); }
+.btn-primary { --bs-btn-bg: var(--ui-accent); --bs-btn-border-color: var(--ui-accent); --bs-btn-hover-bg: var(--ui-accent-hover); --bs-btn-hover-border-color: var(--ui-accent-hover); --bs-btn-active-bg: #3552a8; --bs-btn-active-border-color: #3552a8; --bs-btn-disabled-bg: #aebfee; --bs-btn-disabled-border-color: #aebfee; }
+.btn-outline-primary { --bs-btn-color: var(--ui-accent-text); --bs-btn-border-color: #cbd6f5; --bs-btn-hover-bg: var(--ui-accent-soft); --bs-btn-hover-color: var(--ui-accent-text); --bs-btn-hover-border-color: #b0c0ee; --bs-btn-active-bg: #dde4fb; --bs-btn-active-color: var(--ui-accent-text); --bs-btn-active-border-color: #b0c0ee; }
+.btn-outline-secondary { --bs-btn-color: var(--ui-text); --bs-btn-border-color: #ddd6cd; --bs-btn-hover-bg: var(--ui-fill); --bs-btn-hover-color: var(--ui-text); --bs-btn-hover-border-color: #cfc8be; --bs-btn-active-bg: #ebe6de; --bs-btn-active-color: var(--ui-text); --bs-btn-active-border-color: #cfc8be; }
 .btn-outline-danger { --bs-btn-color: var(--ui-red-text); --bs-btn-border-color: #f3c3c9; --bs-btn-hover-bg: var(--ui-red-soft); --bs-btn-hover-color: var(--ui-red-text); --bs-btn-hover-border-color: #e9a3ab; }
+.btn-light { --bs-btn-bg: var(--ui-fill); --bs-btn-border-color: var(--ui-line); --bs-btn-color: var(--ui-text); --bs-btn-hover-bg: #ebe6de; --bs-btn-hover-border-color: #ddd6cd; --bs-btn-hover-color: var(--ui-text); --bs-btn-active-bg: #e3ddd4; --bs-btn-active-border-color: #ddd6cd; --bs-btn-disabled-bg: var(--ui-fill); --bs-btn-disabled-border-color: var(--ui-line); }
 .btn-success { --bs-btn-bg: var(--ui-green); --bs-btn-border-color: var(--ui-green); --bs-btn-hover-bg: #1e7a35; --bs-btn-hover-border-color: #1e7a35; --bs-btn-active-bg: #1a6b2f; --bs-btn-active-border-color: #1a6b2f; }
 
 /* 入力欄（塗りつぶし型。フォーカスで白くなる） */
 .form-control, .form-select { border-radius: var(--ui-radius-sm); border: 1px solid transparent; background-color: var(--ui-fill); color: var(--ui-text); padding: 0.55rem 0.85rem; }
-.form-control:hover, .form-select:hover { background-color: #ececf0; }
-.form-control:focus, .form-select:focus { background-color: #fff; border-color: var(--ui-accent); box-shadow: 0 0 0 4px rgba(0, 113, 227, 0.15); }
-.form-control-sm, .form-select-sm { border-radius: 8px; padding: 0.35rem 0.65rem; }
-.form-control[readonly] { background-color: #fafafc; color: var(--ui-text-2); }
+.form-control:hover, .form-select:hover { background-color: #eee9e2; }
+.form-control:focus, .form-select:focus { background-color: #fff; border-color: var(--ui-accent); box-shadow: 0 0 0 4px rgba(74, 111, 220, 0.15); }
+.form-control-sm, .form-select-sm { border-radius: 10px; padding: 0.35rem 0.65rem; }
+.form-control[readonly] { background-color: #faf8f5; color: var(--ui-text-2); }
 .form-control::placeholder { color: var(--ui-text-3); }
 .form-label { font-weight: 600; color: var(--ui-text); margin-bottom: 0.4rem; }
 .form-text { color: var(--ui-text-3); }
-.form-check-input { border-color: #c9c9cf; width: 1.05em; height: 1.05em; margin-top: 0.22em; }
+.form-check-input { border-color: #cfc8be; width: 1.05em; height: 1.05em; margin-top: 0.22em; }
 .form-check-input:checked { background-color: var(--ui-accent); border-color: var(--ui-accent); }
-.form-check-input:focus { border-color: var(--ui-accent); box-shadow: 0 0 0 4px rgba(0, 113, 227, 0.15); }
+.form-check-input:focus { border-color: var(--ui-accent); box-shadow: 0 0 0 4px rgba(74, 111, 220, 0.15); }
 .form-check-label { color: var(--ui-text); }
 
 /* 表 */
-.table { --bs-table-border-color: #ececf0; --bs-table-hover-bg: #f7f7fa; color: var(--ui-text); }
+.table { --bs-table-border-color: #eee9e2; --bs-table-hover-bg: #faf7f3; color: var(--ui-text); }
 .table > thead th { font-size: 0.76rem; font-weight: 600; color: var(--ui-text-2); letter-spacing: 0.02em; border-bottom: 1px solid var(--ui-line); white-space: nowrap; }
 .table > :not(caption) > * > * { padding: 0.6rem 0.65rem; }
 .table-sm > :not(caption) > * > * { padding: 0.45rem 0.55rem; }
@@ -14488,7 +15090,7 @@ hr { border-color: var(--ui-line); opacity: 1; }
 .badge.fs-6 { font-size: 0.85rem !important; padding: 0.35em 0.85em; }
 .badge.text-bg-primary { background: var(--ui-accent-soft) !important; color: var(--ui-accent-text) !important; }
 .badge.text-bg-success { background: var(--ui-green-soft) !important; color: var(--ui-green-text) !important; }
-.badge.text-bg-secondary { background: #ececf0 !important; color: #4b4b50 !important; }
+.badge.text-bg-secondary { background: #eee9e2 !important; color: #4f4a45 !important; }
 .badge.text-bg-warning { background: var(--ui-yellow-soft) !important; color: var(--ui-yellow-text) !important; }
 .badge.text-bg-danger { background: var(--ui-red-soft) !important; color: var(--ui-red-text) !important; }
 .badge.text-bg-dark { background: var(--ui-text) !important; color: #fff !important; }
@@ -14503,10 +15105,10 @@ hr { border-color: var(--ui-line); opacity: 1; }
 .alert-info { background: var(--ui-accent-soft); color: var(--ui-accent-text); }
 .alert-warning { background: var(--ui-yellow-soft); color: var(--ui-yellow-text); }
 .alert-danger { background: var(--ui-red-soft); color: var(--ui-red-text); }
-.alert-secondary { background: #ececf0; color: #4b4b50; }
+.alert-secondary { background: #eee9e2; color: #4f4a45; }
 .btn-close:focus { box-shadow: none; }
 
-/* 活動状況（見出しの強弱） */
+/* 案件進捗（見出しの強弱） */
 .pb-section .pb-n { color: var(--ui-text-3); font-weight: 600; font-size: 1rem; }
 @media (max-width: 575.98px) {
   .pb-h1 { font-size: 1.6rem; }
@@ -14519,7 +15121,7 @@ hr { border-color: var(--ui-line); opacity: 1; }
 @keyframes ui-pop { from { opacity: 0; transform: scale(0.6); } to { opacity: 1; transform: scale(1); } }
 @keyframes ui-draw { from { transform: scaleX(0); } to { transform: scaleX(1); } }
 html { scroll-behavior: smooth; }
-.section-title, .card, .alert, .pb-head, .pb-section, .pb-row, .pb-waiting, .pb-empty, .pb-wins {
+.section-title, .card, .alert, .pb-head, .pb-section, .pb-row, .pb-waiting, .pb-empty {
   animation: ui-fade-up 0.55s cubic-bezier(0.2, 0.7, 0.2, 1) both;
 }
 .row > div:nth-child(2) > .card { animation-delay: 0.06s; }
@@ -14537,9 +15139,9 @@ html { scroll-behavior: smooth; }
   transition: background-color 0.18s ease, color 0.18s ease, border-color 0.18s ease, box-shadow 0.22s ease, transform 0.18s ease;
 }
 .pb-more { font-size: 0.8rem; font-weight: 500; color: var(--ui-text-2); margin-left: 0.5rem; }
-.pb-waiting li:hover { background: #fafafc; }
+.pb-waiting li:hover { background: #faf8f5; }
 .btn:active { transform: scale(0.97); }
-.btn-primary:hover, .btn-success:hover { box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14); }
+.btn-primary:hover, .btn-success:hover { box-shadow: 0 4px 14px rgba(60, 44, 28, 0.14); }
 .stat-tile { transition: transform 0.25s cubic-bezier(0.3, 1.4, 0.4, 1); }
 .stat:hover .stat-tile { transform: scale(1.08) rotate(-3deg); }
 .table-hover > tbody > tr:hover > * { transition: background-color 0.15s; }
@@ -14553,15 +15155,15 @@ html { scroll-behavior: smooth; }
 /* 背景にうっすら色を差す（上のほうだけ） */
 body {
   background:
-    radial-gradient(1100px 520px at 0% -10%, rgba(10, 132, 255, 0.07), transparent 62%),
-    radial-gradient(900px 480px at 100% -14%, rgba(191, 90, 242, 0.06), transparent 60%),
+    radial-gradient(1100px 560px at 0% -10%, rgba(255, 190, 150, 0.16), transparent 62%),
+    radial-gradient(900px 500px at 100% -14%, rgba(175, 160, 240, 0.12), transparent 60%),
     var(--ui-bg);
   background-repeat: no-repeat;
 }
-::selection { background: rgba(0, 113, 227, 0.18); }
-a:focus-visible, .nav-link:focus-visible, summary:focus-visible, [tabindex]:focus-visible, .nav-admin:focus-visible { outline: 3px solid rgba(0, 113, 227, 0.35); outline-offset: 2px; border-radius: 8px; }
+::selection { background: rgba(74, 111, 220, 0.18); }
+a:focus-visible, .nav-link:focus-visible, summary:focus-visible, [tabindex]:focus-visible, .nav-admin:focus-visible { outline: 3px solid rgba(74, 111, 220, 0.35); outline-offset: 2px; border-radius: 8px; }
 .section-title::before { content: ""; align-self: center; width: 4px; height: 1.05em; border-radius: 4px; background: linear-gradient(180deg, var(--c-blue), var(--c-indigo)); flex: 0 0 auto; }
-.card { box-shadow: var(--ui-shadow), inset 0 0 0 1px rgba(0, 0, 0, 0.025); }
+.card { box-shadow: var(--ui-shadow), inset 0 0 0 1px rgba(60, 44, 28, 0.025); }
 .brand-mark { transition: transform 0.35s cubic-bezier(0.3, 1.4, 0.4, 1); }
 .navbar-brand:hover .brand-mark { transform: rotate(-8deg) scale(1.08); }
 
@@ -14582,7 +15184,7 @@ a:focus-visible, .nav-link:focus-visible, summary:focus-visible, [tabindex]:focu
 
 /* ヘッダー: スクロールしたら薄い影 */
 .app-header { transition: box-shadow 0.25s ease; }
-html.is-scrolled .app-header { box-shadow: 0 1px 0 rgba(0, 0, 0, 0.02), 0 8px 24px rgba(0, 0, 0, 0.06); }
+html.is-scrolled .app-header { box-shadow: 0 1px 0 rgba(60, 44, 28, 0.02), 0 8px 24px rgba(60, 44, 28, 0.06); }
 
 /* 押した手応え（押した所から広がる波紋） */
 .btn { position: relative; }
@@ -14597,7 +15199,7 @@ html.is-scrolled .app-header { box-shadow: 0 1px 0 rgba(0, 0, 0, 0.02), 0 8px 24
 
 /* お知らせ（保存しました など）: 右上に出て数秒で消える。触れている間は止まる。注意・エラーは本文に残す */
 .ui-toasts { position: fixed; top: calc(var(--ui-header-h, 56px) + 12px); right: 16px; z-index: 1080; display: flex; flex-direction: column; gap: 0.5rem; width: min(420px, calc(100vw - 32px)); pointer-events: none; }
-.ui-toasts .alert { position: relative; pointer-events: auto; margin: 0; padding-right: 2.75rem; background: rgba(255, 255, 255, 0.92); -webkit-backdrop-filter: saturate(180%) blur(16px); backdrop-filter: saturate(180%) blur(16px); color: var(--ui-text); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06), 0 12px 32px rgba(0, 0, 0, 0.14); animation: ui-toast-in 0.5s cubic-bezier(0.2, 0.9, 0.3, 1.15) both; overflow: hidden; }
+.ui-toasts .alert { position: relative; pointer-events: auto; margin: 0; padding-right: 2.75rem; background: rgba(255, 255, 255, 0.92); -webkit-backdrop-filter: saturate(180%) blur(16px); backdrop-filter: saturate(180%) blur(16px); color: var(--ui-text); box-shadow: 0 1px 2px rgba(60, 44, 28, 0.06), 0 12px 32px rgba(60, 44, 28, 0.14); animation: ui-toast-in 0.5s cubic-bezier(0.2, 0.9, 0.3, 1.15) both; overflow: hidden; }
 .ui-toasts .alert > .bi { margin-right: 0.45rem; }
 .ui-toasts .alert-success > .bi { color: var(--ui-green); }
 .ui-toasts .alert-info > .bi, .ui-toasts .alert-secondary > .bi { color: var(--ui-accent); }
@@ -14616,7 +15218,7 @@ main > .alert-warning, main > .alert-danger { animation: ui-nudge 0.5s cubic-bez
 
 /* 図を描いている間は、光が流れる下地を出す */
 @keyframes ui-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
-.flow-inner > .text-muted.small:only-child { display: flex; align-items: center; justify-content: center; min-height: 160px; border-radius: 12px; background: linear-gradient(90deg, #f2f2f5 0%, #fbfbfd 40%, #f2f2f5 80%); background-size: 200% 100%; animation: ui-shimmer 1.6s linear infinite; }
+.flow-inner > .text-muted.small:only-child { display: flex; align-items: center; justify-content: center; min-height: 160px; border-radius: 12px; background: linear-gradient(90deg, var(--ui-fill) 0%, #fbfaf7 40%, var(--ui-fill) 80%); background-size: 200% 100%; animation: ui-shimmer 1.6s linear infinite; }
 
 /* 全画面表示・最大表示は、ふわっと広がる */
 @keyframes ui-max-in { from { opacity: 0.35; transform: scale(0.985); } }
@@ -14634,7 +15236,7 @@ summary { transition: color 0.15s ease; }
 .mq-option input:checked + span { animation: ui-pick 0.32s cubic-bezier(0.3, 1.4, 0.4, 1); }
 
 /* 月次アンケート: 必須の設問に全部答えたら、送信ボタンを光らせる */
-@keyframes ui-glow { 0%, 100% { box-shadow: 0 0 0 0 rgba(0, 113, 227, 0); } 50% { box-shadow: 0 0 0 6px rgba(0, 113, 227, 0.16); } }
+@keyframes ui-glow { 0%, 100% { box-shadow: 0 0 0 0 rgba(74, 111, 220, 0); } 50% { box-shadow: 0 0 0 6px rgba(74, 111, 220, 0.16); } }
 .mq-ready #mq-submit { animation: ui-glow 1.8s ease-in-out 2; }
 
 @media (prefers-reduced-motion: reduce) {
@@ -14642,7 +15244,7 @@ summary { transition: color 0.15s ease; }
   .ui-reveal { opacity: 1 !important; transform: none !important; }
 }
 
-/* 活動状況: 割合の帯と凡例 */
+/* 案件進捗: 割合の帯と凡例 */
 .pb-summary { max-width: 580px; margin-top: 0.7rem; }
 .pb-bar { display: flex; gap: 3px; height: 10px; border-radius: 999px; overflow: hidden; background: var(--ui-fill); }
 .pb-seg { display: block; flex: 0 1 0%; min-width: 8px; border-radius: 999px; transform-origin: left center; animation: ui-draw 0.8s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
@@ -14651,8 +15253,8 @@ summary { transition: color 0.15s ease; }
 .pb-seg:nth-child(4) { animation-delay: 0.24s; }
 .seg-done { background: var(--c-green); }
 .seg-active { background: var(--c-blue); }
-.seg-hold { background: #ffcc00; }
-.seg-wait { background: #d1d1d6; }
+.seg-hold { background: #f6c94a; }
+.seg-wait { background: #d6cfc6; }
 .pb-legend { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.3rem 1.2rem; list-style: none; margin: 0.55rem 0 0; padding: 0; font-size: 0.9rem; color: var(--ui-text-2); }
 .pb-legend b { color: var(--ui-text); font-weight: 700; font-variant-numeric: tabular-nums; margin: 0 0.15rem 0 0.35rem; font-size: 1rem; }
 .pb-dotc { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 0.45rem; vertical-align: 0; }
@@ -14664,11 +15266,11 @@ summary { transition: color 0.15s ease; }
    ============================================================ */
 .pb-steps { display: flex; gap: 4px; list-style: none; margin: 0; padding: 0; }
 .pb-step { flex: 1 1 0; min-width: 0; text-align: center; }
-.pb-track { display: block; height: 7px; border-radius: 999px; background: #e3e3e8; transform-origin: left center; }
+.pb-track { display: block; height: 7px; border-radius: 999px; background: #e8e2da; transform-origin: left center; }
 .pb-step.is-done .pb-track { background: var(--c-green); }
-.pb-step.is-current .pb-track { background: var(--c-blue); box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.16); }
-.pb-complete .pb-step.is-current .pb-track { background: var(--c-green); box-shadow: 0 0 0 3px rgba(48, 209, 88, 0.2); }
-.pb-hold .pb-step.is-current .pb-track { background: #ffcc00; box-shadow: 0 0 0 3px rgba(255, 204, 0, 0.22); }
+.pb-step.is-current .pb-track { background: var(--c-blue); box-shadow: 0 0 0 3px rgba(91, 127, 227, 0.16); }
+.pb-complete .pb-step.is-current .pb-track { background: var(--c-green); box-shadow: 0 0 0 3px rgba(76, 194, 122, 0.2); }
+.pb-hold .pb-step.is-current .pb-track { background: #f6c94a; box-shadow: 0 0 0 3px rgba(246, 201, 74, 0.28); }
 .pb-label { display: block; position: relative; left: 50%; transform: translateX(-50%); width: max-content; max-width: 10rem; margin-top: 0.5rem; font-size: 0.78rem; line-height: 1.2; color: var(--ui-text-3); white-space: nowrap; }
 .pb-step.is-done .pb-label { color: var(--ui-text-2); }
 .pb-step.is-current .pb-label { color: var(--ui-text); font-weight: 700; }
@@ -14681,7 +15283,7 @@ summary { transition: color 0.15s ease; }
 .pb-steps-sm .pb-track { height: 5px; }
 .pb-steps-sm .pb-label, .pb-steps-sm .pb-date { display: none; }
 .pb-steps-sm .pb-step.is-current .pb-track { box-shadow: none; }
-/* 活動状況の行では帯を少し太く */
+/* 案件進捗の行では帯を少し太く */
 .pb-row .pb-track { height: 8px; }
 /* 動き: 済んだ区間が左から順に伸び、いまの区間がゆっくり呼吸する */
 @keyframes ui-breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
@@ -14742,9 +15344,9 @@ summary { transition: color 0.15s ease; }
 .mq-option { position: relative; cursor: pointer; margin: 0; }
 .mq-option input { position: absolute; opacity: 0; width: 0; height: 0; }
 .mq-option span { display: inline-block; padding: 0.55rem 1rem; border-radius: 999px; background: var(--ui-fill); color: var(--ui-text); font-size: 0.95rem; font-weight: 500; border: 1.5px solid transparent; transition: all 0.15s ease; user-select: none; }
-.mq-option:hover span { background: #e6e6eb; }
-.mq-option input:checked + span { background: var(--ui-accent); color: #fff; box-shadow: 0 2px 8px rgba(0, 113, 227, 0.3); }
-.mq-option input:focus-visible + span { box-shadow: 0 0 0 4px rgba(0, 113, 227, 0.2); }
+.mq-option:hover span { background: #e9e3db; }
+.mq-option input:checked + span { background: var(--ui-accent); color: #fff; box-shadow: 0 2px 8px rgba(74, 111, 220, 0.3); }
+.mq-option input:focus-visible + span { box-shadow: 0 0 0 4px rgba(74, 111, 220, 0.2); }
 .mq-err:empty { display: none; }
 .mq-err { margin-top: 0.4rem; }
 .mq-done .card-body { padding: 2.5rem 1.75rem; }
@@ -14761,29 +15363,29 @@ summary { transition: color 0.15s ease; }
 .mq-bar-label { color: var(--ui-text); }
 .mq-bar { height: 10px; border-radius: 999px; background: var(--ui-fill); overflow: hidden; }
 .mq-bar span { display: block; height: 100%; border-radius: 999px; background: var(--c-blue); transform-origin: left center; animation: ui-draw 0.7s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
-.mq-bar-row:nth-child(2) .mq-bar span { background: #4da3ff; }
-.mq-bar-row:nth-child(3) .mq-bar span { background: #8ec3ff; }
-.mq-bar-row:nth-child(4) .mq-bar span { background: #b5d6ff; }
-.mq-bar-row:nth-child(n+5) .mq-bar span { background: #d2e5fb; }
+.mq-bar-row:nth-child(2) .mq-bar span { background: #7d98e9; }
+.mq-bar-row:nth-child(3) .mq-bar span { background: #a3b5ef; }
+.mq-bar-row:nth-child(4) .mq-bar span { background: #c2cdf4; }
+.mq-bar-row:nth-child(n+5) .mq-bar span { background: #dce3fa; }
 .mq-bar-val { text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
 .mq-list { list-style: none; margin: 0; padding: 0; }
 .mq-list li { padding: 0.5rem 0; border-top: 1px solid var(--ui-line); font-size: 0.92rem; }
 .mq-list li:first-child { border-top: 0; padding-top: 0; }
 /* ---- 説明の吹き出し（ⓘ にマウスを1秒ほど置くと出る） ---- */
 .tip { display: inline-flex; align-items: center; margin-left: 0.3rem; color: var(--ui-text-2); font-size: 0.9rem; font-weight: 400; line-height: 1; vertical-align: middle; cursor: help; }
-.tip:hover, .tip:focus-visible { color: #4338ca; outline: none; }
+.tip:hover, .tip:focus-visible { color: #5a52c2; outline: none; }
 .section-title > .tip { margin-left: -0.3rem; }
-.tooltip.tip-balloon { --bs-tooltip-bg: #fff; --bs-tooltip-color: #1f2937; --bs-tooltip-max-width: 380px; --bs-tooltip-opacity: 1; --bs-tooltip-font-size: 0.8rem; --bs-tooltip-padding-x: 0.8rem; --bs-tooltip-padding-y: 0.6rem; --bs-tooltip-border-radius: 0.6rem; filter: drop-shadow(0 6px 16px rgba(15, 23, 42, 0.18)) drop-shadow(0 0 1px rgba(15, 23, 42, 0.45)); }
+.tooltip.tip-balloon { --bs-tooltip-bg: #fff; --bs-tooltip-color: var(--ui-text); --bs-tooltip-max-width: 380px; --bs-tooltip-opacity: 1; --bs-tooltip-font-size: 0.8rem; --bs-tooltip-padding-x: 0.8rem; --bs-tooltip-padding-y: 0.6rem; --bs-tooltip-border-radius: 0.6rem; filter: drop-shadow(0 6px 16px rgba(60, 44, 28, 0.18)) drop-shadow(0 0 1px rgba(60, 44, 28, 0.45)); }
 .tooltip.tip-balloon .tooltip-inner { text-align: left; white-space: pre-line; line-height: 1.6; }
 /* ---- 設問エディタ ---- */
 .qe-q { border: 1px solid var(--ui-line); box-shadow: none; }
 .qe-handle { min-width: 2.4rem; }
 .qe-index { display: inline-block; min-width: 2rem; text-align: center; border-radius: 999px; padding: 0.1rem 0.45rem; background: var(--ui-fill); color: var(--ui-text); font-weight: 700; font-size: 0.85rem; }
-.qe-q.qe-sub { margin-left: 2rem; border-left: 3px solid #a5b4fc; }
+.qe-q.qe-sub { margin-left: 2rem; border-left: 3px solid #b8b3f2; }
 .qe-q.qe-sub .qe-index { background: var(--ui-text-2); color: #fff; }
-.qe-cond { color: #4338ca; font-weight: 600; margin-bottom: 0.5rem; }
+.qe-cond { color: #5a52c2; font-weight: 600; margin-bottom: 0.5rem; }
 .qe-choice { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.15rem 0.75rem; align-items: center; margin-bottom: 0.4rem; }
-.qe-follow { color: #4338ca; font-weight: 600; font-size: 0.85rem; white-space: nowrap; }
+.qe-follow { color: #5a52c2; font-weight: 600; font-size: 0.85rem; white-space: nowrap; }
 .qe-orig { grid-column: 1 / -1; font-size: 0.8rem; color: var(--ui-text-2); }
 .qe-orig:empty { display: none; }
 @media (max-width: 575.98px) { .qe-q.qe-sub { margin-left: 0.75rem; } .qe-choice { grid-template-columns: 1fr; } }
@@ -14791,35 +15393,31 @@ summary { transition: color 0.15s ease; }
 /* 活動目的: 大きな文字と余白で読ませる（カード・アイコンは使わない） */
 .pv { position: relative; isolation: isolate; word-break: auto-phrase; text-wrap: pretty; max-width: 60rem; margin: 0 auto; padding: clamp(1.5rem, 5vw, 4.5rem) 0 clamp(3rem, 6vw, 5rem); }
 .pv::before { content: ""; position: absolute; z-index: -1; top: 0; right: 0; width: min(40rem, 80%); height: 30rem; pointer-events: none;
-  background: radial-gradient(closest-side at 65% 40%, rgba(94, 92, 230, 0.16), transparent), radial-gradient(closest-side at 35% 60%, rgba(10, 132, 255, 0.12), transparent); }
+  background: radial-gradient(closest-side at 65% 40%, rgba(255, 190, 150, 0.2), transparent), radial-gradient(closest-side at 35% 60%, rgba(150, 165, 240, 0.18), transparent); }
 .pv-kicker { display: flex; align-items: center; gap: 0.75rem; margin: 0 0 1.5rem; font-size: 0.82rem; font-weight: 600; letter-spacing: 0.16em; color: var(--ui-text-2); }
 .pv-kicker::before { content: ""; width: 2rem; height: 2px; border-radius: 2px; background: linear-gradient(90deg, var(--c-blue), var(--c-indigo)); }
 .pv-headline { margin: 0; font-size: clamp(2.1rem, 5.2vw, 4.25rem); font-weight: 800; line-height: 1.22; letter-spacing: -0.045em; color: var(--ui-text); }
-.pv-grad { background: linear-gradient(100deg, #0a84ff 0%, #5e5ce6 55%, #af52de 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.pv-grad { background: linear-gradient(100deg, #5b7fe3 0%, #8b77dd 55%, #cf86b6 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .pv-sub { margin: 1.75rem 0 0; font-size: clamp(1rem, 1.5vw, 1.2rem); font-weight: 500; color: var(--ui-text-2); letter-spacing: 0.01em; }
 .pv-hero { margin-bottom: clamp(3rem, 7vw, 5rem); }
-.pv-vision { position: relative; overflow: hidden; margin-bottom: clamp(3.5rem, 8vw, 6rem); padding: clamp(2rem, 5vw, 3.75rem); border-radius: 28px; color: #fff;
-  background: radial-gradient(60% 90% at 92% 0%, rgba(94, 92, 230, 0.6), transparent 62%), radial-gradient(55% 85% at 0% 100%, rgba(10, 132, 255, 0.4), transparent 62%), #0e1020;
-  box-shadow: 0 24px 60px rgba(14, 16, 32, 0.18); }
-.pv-vision .pv-kicker { color: rgba(255, 255, 255, 0.72); }
-.pv-vision .pv-kicker::before { background: linear-gradient(90deg, #64d2ff, #bf5af2); }
+.pv-vision { position: relative; overflow: hidden; margin-bottom: clamp(3.5rem, 8vw, 6rem); padding: clamp(2rem, 5vw, 3.75rem); border-radius: 28px; color: var(--ui-text);
+  background: radial-gradient(60% 90% at 95% 0%, rgba(255, 200, 165, 0.5), transparent 65%), radial-gradient(55% 85% at 0% 100%, rgba(165, 182, 245, 0.42), transparent 65%), linear-gradient(135deg, #f3f4fe, #faf3f8);
+  box-shadow: 0 18px 48px rgba(110, 90, 160, 0.1), inset 0 0 0 1px rgba(255, 255, 255, 0.7); }
+.pv-vision .pv-kicker { color: var(--ui-text-2); }
 .pv-vision-title { margin: 0; font-size: clamp(1.7rem, 3.8vw, 3rem); font-weight: 800; line-height: 1.3; letter-spacing: -0.04em; }
-.pv-vision-text { margin: 1.5rem 0 0; font-size: clamp(1rem, 1.4vw, 1.15rem); line-height: 1.95; color: rgba(255, 255, 255, 0.74); }
+.pv-vision-text { margin: 1.5rem 0 0; font-size: clamp(1rem, 1.4vw, 1.15rem); line-height: 1.95; color: var(--ui-text-2); }
 .pv-steps .pv-kicker { margin-bottom: 0.5rem; }
-.pv-chapter { display: grid; grid-template-columns: clamp(4.5rem, 10vw, 8rem) minmax(0, 1fr); gap: 1.5rem; padding: clamp(2rem, 4vw, 3rem) 0; border-top: 1px solid rgba(0, 0, 0, 0.08); }
+.pv-chapter { display: grid; grid-template-columns: clamp(4.5rem, 10vw, 8rem) minmax(0, 1fr); gap: 1.5rem; padding: clamp(2rem, 4vw, 3rem) 0; border-top: 1px solid rgba(60, 44, 28, 0.08); }
 .pv-no { font-size: clamp(2.25rem, 4.5vw, 3.5rem); font-weight: 200; line-height: 1; letter-spacing: -0.04em; font-variant-numeric: tabular-nums;
-  background: linear-gradient(180deg, #5e5ce6, rgba(94, 92, 230, 0.35)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  background: linear-gradient(180deg, #7a6fe0, rgba(122, 111, 224, 0.35)); -webkit-background-clip: text; background-clip: text; color: transparent; }
 .pv-title { margin: 0.2rem 0 1.1rem; font-size: clamp(1.45rem, 2.6vw, 2.1rem); font-weight: 700; letter-spacing: -0.035em; line-height: 1.3; }
 .pv-text { margin: 0; font-size: clamp(0.98rem, 1.2vw, 1.08rem); line-height: 2.05; color: var(--ui-text-2); }
 .pv-links { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 1.6rem; }
-.pv-link { display: inline-flex; align-items: center; gap: 0.55rem; padding: 0.62rem 1.15rem 0.62rem 1.3rem; border-radius: 999px; font-size: 0.92rem; font-weight: 600; letter-spacing: 0.01em; color: var(--ui-text); text-decoration: none;
-  background: rgba(255, 255, 255, 0.85); border: 1px solid rgba(0, 0, 0, 0.08); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04); transition: border-color 0.2s, box-shadow 0.2s, transform 0.2s; }
-.pv-link i { font-size: 0.95em; color: var(--ui-accent); transition: transform 0.2s; }
-.pv-link:hover { color: var(--ui-text); text-decoration: none; border-color: rgba(10, 132, 255, 0.35); box-shadow: 0 4px 14px rgba(10, 132, 255, 0.12); transform: translateY(-1px); }
+.pv-link { display: inline-flex; align-items: center; gap: 0.55rem; padding: 0.66rem 1.2rem 0.66rem 1.35rem; border-radius: 999px; font-size: 0.92rem; font-weight: 600; letter-spacing: 0.01em; color: #fff; text-decoration: none;
+  background: var(--ui-accent); box-shadow: 0 4px 14px rgba(74, 111, 220, 0.22); transition: background-color 0.2s, box-shadow 0.2s, transform 0.2s; }
+.pv-link i { font-size: 0.95em; transition: transform 0.2s; }
+.pv-link:hover { color: #fff; text-decoration: none; background: var(--ui-accent-hover); box-shadow: 0 8px 22px rgba(74, 111, 220, 0.3); transform: translateY(-1px); }
 .pv-link:hover i { transform: translateX(3px); }
-.pv-link.is-primary { color: #fff; border-color: transparent; background: linear-gradient(100deg, #0a84ff, #5e5ce6); box-shadow: 0 4px 14px rgba(94, 92, 230, 0.25); }
-.pv-link.is-primary i { color: #fff; }
-.pv-link.is-primary:hover { color: #fff; box-shadow: 0 8px 22px rgba(94, 92, 230, 0.32); }
 .pv-hero > *, .pv-chapter { animation: pv-in 0.9s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
 .pv-headline { animation-delay: 0.08s; }
 .pv-sub { animation-delay: 0.18s; }
@@ -14827,9 +15425,9 @@ summary { transition: color 0.15s ease; }
 .pv-chapter:nth-of-type(1) { animation-delay: 0.4s; }
 .pv-chapter:nth-of-type(2) { animation-delay: 0.52s; }
 .pv-chapter:nth-of-type(3) { animation-delay: 0.64s; }
-.pv-closing { margin: 0; padding: clamp(3rem, 7vw, 5.5rem) 0 0; border-top: 1px solid rgba(0, 0, 0, 0.08); text-align: center; font-size: clamp(1.5rem, 3.4vw, 2.5rem); font-weight: 800; line-height: 1.35; letter-spacing: -0.04em;
+.pv-closing { margin: 0; padding: clamp(3rem, 7vw, 5.5rem) 0 0; border-top: 1px solid rgba(60, 44, 28, 0.08); text-align: center; font-size: clamp(1.5rem, 3.4vw, 2.5rem); font-weight: 800; line-height: 1.35; letter-spacing: -0.04em;
   animation: pv-in 0.9s 0.6s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
-.pv-closing span { background: linear-gradient(100deg, #0a84ff, #5e5ce6 55%, #af52de); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.pv-closing span { background: linear-gradient(100deg, #5b7fe3, #8b77dd 55%, #cf86b6); -webkit-background-clip: text; background-clip: text; color: transparent; }
 @keyframes pv-in { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
 @media (max-width: 767.98px) {
   .pv-chapter { grid-template-columns: 1fr; gap: 0.75rem; }
@@ -14846,17 +15444,17 @@ summary { transition: color 0.15s ease; }
 .rq-req { font-size: 0.66rem; color: var(--ui-red-text); background: var(--ui-red-soft); border-radius: 4px; padding: 0.05rem 0.35rem; font-weight: 700; }
 .rq-pills { display: flex; flex-wrap: wrap; gap: 0.45rem; }
 .rq-pill { border: 1.5px solid transparent; background: var(--ui-fill); color: var(--ui-text); border-radius: 999px; padding: 0.45rem 0.95rem; font-size: 0.92rem; font-weight: 500; cursor: pointer; transition: all 0.15s ease; }
-.rq-pill:hover { background: #e3e3e8; }
+.rq-pill:hover { background: #e8e2da; }
 .rq-pill:active { transform: scale(0.97); }
-.rq-pill.is-on { background: var(--ui-accent); color: #fff; box-shadow: 0 2px 8px rgba(0, 113, 227, 0.3); }
-.rq-pill:focus-visible { outline: none; box-shadow: 0 0 0 4px rgba(0, 113, 227, 0.2); }
+.rq-pill.is-on { background: var(--ui-accent); color: #fff; box-shadow: 0 2px 8px rgba(74, 111, 220, 0.3); }
+.rq-pill:focus-visible { outline: none; box-shadow: 0 0 0 4px rgba(74, 111, 220, 0.2); }
 .rq-field.is-invalid .form-control, .rq-field.is-invalid .form-select { border-color: var(--c-red); background: #fff; }
-.rq-field.is-invalid .rq-pill:not(.is-on) { border-color: rgba(255, 69, 58, 0.45); }
+.rq-field.is-invalid .rq-pill:not(.is-on) { border-color: rgba(238, 106, 95, 0.45); }
 .rq-err { color: var(--ui-red-text); font-size: 0.8rem; margin-top: 0.35rem; }
 .rq-err:empty { display: none; }
 .rq-actions { display: flex; justify-content: flex-end; align-items: center; gap: 0.75rem; margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--ui-line); flex-wrap: wrap; }
 .rq-done .card-body { padding: 2.5rem 1.75rem; }
-.rq-toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%) translateY(16px); background: var(--ui-text); color: #fff; padding: 0.6rem 1.1rem; border-radius: 999px; font-size: 0.9rem; opacity: 0; pointer-events: none; transition: all 0.25s ease; z-index: 2000; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2); max-width: calc(100% - 32px); }
+.rq-toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%) translateY(16px); background: var(--ui-text); color: #fff; padding: 0.6rem 1.1rem; border-radius: 999px; font-size: 0.9rem; opacity: 0; pointer-events: none; transition: all 0.25s ease; z-index: 2000; box-shadow: 0 8px 24px rgba(60, 44, 28, 0.2); max-width: calc(100% - 32px); }
 .rq-toast.is-show { opacity: 1; transform: translateX(-50%) translateY(0); }
 @media (max-width: 575.98px) { .rq-card .card-body { padding: 1.1rem 1rem; } .rq-title { font-size: 1.35rem; } .rq-pill { padding: 0.45rem 0.8rem; font-size: 0.88rem; } }
 .rq-sec { margin-bottom: 1rem; }
@@ -14874,14 +15472,14 @@ summary { transition: color 0.15s ease; }
 /* ---- ヘッダー1段: 管理者タブは藍色で区別 ---- */
 .app-header { z-index: 1030; }
 .app-nav .nav-link { font-size: 0.88rem; padding: 0.38rem 0.6rem; }
-.nav-sep { width: 1px; height: 1.25rem; background: #d6d6dc; margin: 0 0.4rem 0 0.5rem; align-self: center; }
-.nav-lock { align-self: center; color: #4f46e5; font-size: 0.8rem; margin-right: 0.1rem; display: inline-flex; align-items: center; gap: 0.3rem; }
-.app-nav .nav-link.nav-link-admin { color: #4338ca; }
-.app-nav .nav-link.nav-link-admin:hover { background: rgba(79, 70, 229, 0.08); color: #312e81; }
-.app-nav .nav-link.nav-link-admin.active { background: #4f46e5; color: #fff; }
+.nav-sep { width: 1px; height: 1.25rem; background: #dbd4cb; margin: 0 0.4rem 0 0.5rem; align-self: center; }
+.nav-lock { align-self: center; color: #665ed6; font-size: 0.8rem; margin-right: 0.1rem; display: inline-flex; align-items: center; gap: 0.3rem; }
+.app-nav .nav-link.nav-link-admin { color: #5a52c2; }
+.app-nav .nav-link.nav-link-admin:hover { background: rgba(102, 94, 214, 0.08); color: #3f3a86; }
+.app-nav .nav-link.nav-link-admin.active { background: #665ed6; color: #fff; }
 /* 右上の管理者メニュー（目立たせない） */
 .nav-admin { background: none; border: 0; padding: 0.4rem 0.5rem; font-size: 0.78rem; color: var(--ui-text-3); text-decoration: none; white-space: nowrap; border-radius: 999px; margin-left: 0.5rem; }
-.nav-admin:hover { color: var(--ui-text-2); background: rgba(0, 0, 0, 0.04); text-decoration: none; }
+.nav-admin:hover { color: var(--ui-text-2); background: rgba(60, 44, 28, 0.04); text-decoration: none; }
 @media (min-width: 1200px) and (max-width: 1399.98px) {
   .app-nav .navbar-nav .nav-link { font-size: 0.8rem; padding: 0.35rem 0.26rem; }
   .app-nav .navbar-brand { font-size: 0.92rem; margin-right: 0.5rem; }
@@ -14889,15 +15487,18 @@ summary { transition: color 0.15s ease; }
   .nav-admin { margin-left: 0.25rem; }
   .nav-sep { margin: 0 0.25rem; }
 }
-/* 管理者のタブも並ぶとき（ログイン中）は、ナビが1段に収まるように、1600px 未満では詰め、1300px 未満ではプロジェクト名を隠す（左上の「0」で戻れる） */
-@media (min-width: 1400px) and (max-width: 1599.98px) {
+/* 管理者のタブも並ぶとき（ログイン中）は、ナビが1段に収まるように、1700px 未満では詰め、1500px 未満ではプロジェクト名を隠し、1300px 未満ではさらに詰める（左上の「0」で戻れる） */
+@media (min-width: 1400px) and (max-width: 1699.98px) {
   .app-nav:has(.nav-link-admin) .navbar-nav .nav-link { font-size: 0.8rem; padding: 0.35rem 0.26rem; }
   .app-nav:has(.nav-link-admin) .navbar-brand { font-size: 0.92rem; margin-right: 0.5rem; }
   .app-nav:has(.nav-link-admin) .nav-admin { margin-left: 0.25rem; }
   .app-nav:has(.nav-link-admin) .nav-sep { margin: 0 0.25rem; }
 }
-@media (min-width: 1200px) and (max-width: 1299.98px) {
+@media (min-width: 1200px) and (max-width: 1499.98px) {
   .app-nav:has(.nav-link-admin) .brand-text { display: none; }
+}
+@media (min-width: 1200px) and (max-width: 1299.98px) {
+  .app-nav:has(.nav-link-admin) .navbar-nav .nav-link { padding-left: 0.2rem; padding-right: 0.2rem; }
 }
 @media (max-width: 1199.98px) {
   .nav-sep { width: 100%; height: 1px; margin: 0.4rem 0; }
@@ -14913,28 +15514,15 @@ summary { transition: color 0.15s ease; }
 .sa-delta.is-bad { color: var(--ui-red-text); }
 .sa-table th, .sa-table td, .sa-matrix th, .sa-matrix td { white-space: nowrap; }
 .sa-matrix td { min-width: 4.2rem; }
-.sa-move td.is-same { background: #f2f2f7; }
+.sa-move td.is-same { background: var(--ui-fill); }
 .trend-table th, .trend-table td { white-space: nowrap; font-variant-numeric: tabular-nums; font-size: 0.85rem; }
 
-/* ---- 活動状況: 成果と自動化したい業務を登録への導線 ---- */
-.pb-wins { margin: 0.25rem 0 1rem; display: grid; gap: 0.75rem; }
-.pb-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 0.75rem; align-items: stretch; }
-.pb-stat { min-width: 0; }
-.pb-stat .card-body { padding: 1rem 1.15rem; }
-.pb-stat .stat-head { margin-bottom: 0.7rem; }
-.pb-stat .stat-value { font-size: 2rem; }
-.pb-case { min-width: 0; }
-.pb-case .card-body { padding: 0.9rem 1.1rem; }
-.pb-case-name { font-weight: 700; letter-spacing: -0.01em; }
-.pb-case-meta { font-size: 0.8rem; color: var(--ui-text-3); margin-top: 0.1rem; }
-.pb-case-num { font-size: 0.88rem; color: var(--ui-text-2); margin-top: 0.45rem; font-variant-numeric: tabular-nums; }
-.pb-case-save { color: var(--ui-green-text); margin-left: 0.4rem; font-weight: 700; }
-.pb-case-note { font-size: 0.85rem; color: var(--ui-text); margin-top: 0.35rem; }
+/* ---- 案件進捗: 成果と自動化したい業務を登録への導線 ---- */
 .pb-cta { flex: 0 1 auto; display: flex; flex-direction: column; gap: 0.6rem; background: var(--ui-accent); color: #fff; border-radius: var(--ui-radius); padding: 0.9rem 1.25rem; max-width: 100%; }
 .pb-cta-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 1rem; }
 .pb-cta-text { font-weight: 700; letter-spacing: -0.01em; }
 .pb-cta-btn { background: #fff; color: var(--ui-accent); font-weight: 700; border-radius: 999px; padding: 0.45rem 1.1rem; text-decoration: none; white-space: nowrap; }
-.pb-cta-btn:hover { background: #eef4ff; color: var(--ui-accent); text-decoration: none; }
+.pb-cta-btn:hover { background: #f0f3fd; color: var(--ui-accent); text-decoration: none; }
 .pb-cta-link { color: #fff; opacity: 0.9; text-decoration: none; font-size: 0.9rem; white-space: nowrap; }
 .pb-cta-link:hover { opacity: 1; text-decoration: underline; color: #fff; }
 
@@ -14969,7 +15557,7 @@ summary { transition: color 0.15s ease; }
 .rq-history > summary::-webkit-details-marker { display: none; }
 .rq-history > summary::before { content: "\25B8"; transition: transform 0.15s; }
 .rq-history[open] > summary::before { transform: rotate(90deg); }
-.rq-history-note { margin: 0.4rem 0 0.5rem; color: var(--ui-text-3); font-size: 0.78rem; }
+
 .rq-history .rq-reg { background: transparent; border: 1px solid var(--ui-line); font-size: 0.85rem; }
 .rq-history .rq-reg-name { font-weight: 500; }
 .rq-reg-new { padding: 0 0.45rem; border-radius: 999px; background: var(--ui-accent-soft); color: var(--ui-accent-text); font-size: 0.7rem; font-weight: 600; }
@@ -14995,18 +15583,18 @@ body:has(.rq-choose) > main { flex: 1 0 auto; display: flex; flex-direction: col
 /* ボタンは横に伸ばしすぎない（1つ 36rem まで。説明が2行に収まる幅）。2つの間はしっかりあける */
 .rq-ways { display: grid; grid-template-columns: repeat(2, minmax(0, 36rem)); justify-content: center; gap: 1.5rem clamp(2rem, 5vw, 4.5rem); }
 /* ボタンの形: 色の枠・下の厚み（押すと沈む）・アイコンと文字と矢印を横に並べて上下の真ん中に */
-.rq-way { --way: var(--ui-accent); --way-line: #a9cbf6; --way-edge: #a6c6ee; --way-soft: #f1f7ff; position: relative; display: flex; align-items: center; gap: 1.6rem; min-height: clamp(10rem, 26vh, 15rem); padding: 1.75rem 2rem; border: 2px solid var(--way-line); border-radius: var(--ui-radius); background: linear-gradient(180deg, #fff 0%, var(--way-soft) 100%); box-shadow: 0 5px 0 var(--way-edge), 0 12px 26px rgba(0, 0, 0, 0.08); color: var(--ui-text); text-decoration: none; transition: transform 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease; }
+.rq-way { --way: var(--ui-accent); --way-line: #b6c4f1; --way-edge: #b3c1ee; --way-soft: #f3f5fe; position: relative; display: flex; align-items: center; gap: 1.6rem; min-height: clamp(10rem, 26vh, 15rem); padding: 1.75rem 2rem; border: 2px solid var(--way-line); border-radius: var(--ui-radius); background: linear-gradient(180deg, #fff 0%, var(--way-soft) 100%); box-shadow: 0 5px 0 var(--way-edge), 0 12px 26px rgba(60, 44, 28, 0.08); color: var(--ui-text); text-decoration: none; transition: transform 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease; }
 .rq-way.is-doc { --way: var(--ui-green); --way-line: #a6d9b4; --way-edge: #a4d4b1; --way-soft: #effaf2; }
-a.rq-way:hover { transform: translateY(-2px); border-color: var(--way); box-shadow: 0 7px 0 var(--way-edge), 0 18px 34px rgba(0, 0, 0, 0.12); color: var(--ui-text); text-decoration: none; }
-a.rq-way:active { transform: translateY(4px); box-shadow: 0 1px 0 var(--way-edge), 0 4px 10px rgba(0, 0, 0, 0.08); }
-a.rq-way:focus-visible { outline: none; box-shadow: 0 5px 0 var(--way-edge), 0 0 0 4px rgba(0, 113, 227, 0.3); }
-.rq-way-icon { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 5rem; height: 5rem; border-radius: 1.35rem; color: #fff; font-size: 2.5rem; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12); }
-.rq-way.is-ai .rq-way-icon { background: linear-gradient(135deg, #0a84ff, #4da3ff); }
-.rq-way.is-doc .rq-way-icon { background: linear-gradient(135deg, #28b24a, #34c759); }
+a.rq-way:hover { transform: translateY(-2px); border-color: var(--way); box-shadow: 0 7px 0 var(--way-edge), 0 18px 34px rgba(60, 44, 28, 0.12); color: var(--ui-text); text-decoration: none; }
+a.rq-way:active { transform: translateY(4px); box-shadow: 0 1px 0 var(--way-edge), 0 4px 10px rgba(60, 44, 28, 0.08); }
+a.rq-way:focus-visible { outline: none; box-shadow: 0 5px 0 var(--way-edge), 0 0 0 4px rgba(74, 111, 220, 0.3); }
+.rq-way-icon { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 5rem; height: 5rem; border-radius: 1.35rem; color: #fff; font-size: 2.5rem; box-shadow: 0 4px 12px rgba(60, 44, 28, 0.12); }
+.rq-way.is-ai .rq-way-icon { background: linear-gradient(135deg, #5b7fe3, #7d98e9); }
+.rq-way.is-doc .rq-way-icon { background: linear-gradient(135deg, #45ad6c, #52c17c); }
 .rq-way-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 0.45rem; }
 .rq-way-title { font-size: 1.85rem; font-weight: 700; letter-spacing: -0.02em; line-height: 1.3; }
 .rq-way-text { color: var(--ui-text-2); font-size: 1rem; line-height: 1.65; }
-.rq-way-go { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 3.25rem; height: 3.25rem; border-radius: 50%; background: var(--way); color: #fff; font-size: 1.5rem; box-shadow: 0 3px 8px rgba(0, 0, 0, 0.18); transition: transform 0.12s; }
+.rq-way-go { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 3.25rem; height: 3.25rem; border-radius: 50%; background: var(--way); color: #fff; font-size: 1.5rem; box-shadow: 0 3px 8px rgba(60, 44, 28, 0.18); transition: transform 0.12s; }
 a.rq-way:hover .rq-way-go { transform: translateX(4px); }
 .rq-way.is-off { --way-line: var(--ui-line); background: var(--ui-surface); box-shadow: none; cursor: not-allowed; }
 .rq-way.is-off .rq-way-icon { filter: grayscale(1); opacity: 0.45; }
@@ -15064,7 +15652,7 @@ a.rq-way:hover .rq-way-go { transform: translateX(4px); }
 .rq-step-text:hover { background: var(--ui-accent-soft); }
 .rq-step-text::after { content: "\F4CB"; font-family: "bootstrap-icons"; margin-left: 0.4rem; font-size: 0.75rem; color: var(--ui-accent-text); opacity: 0; }
 .rq-step-text:hover::after { opacity: 1; }
-.rq-step.is-dragging { background: var(--ui-accent-soft); box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16); }
+.rq-step.is-dragging { background: var(--ui-accent-soft); box-shadow: 0 4px 14px rgba(60, 44, 28, 0.16); }
 body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; user-select: none; }
 .rq-step.is-editing { background: var(--ui-surface); box-shadow: 0 0 0 2px var(--ui-accent-soft); padding: 0.5rem; margin: 0.4rem 0; }
 .rq-step.is-editing > .rq-step-grip, .rq-step.is-editing > .rq-step-text { display: none; }
@@ -16173,7 +16761,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     var added = S.tasks.filter(function (t) { return addedIds.indexOf(t.id) >= 0; });
     if (!added.length) { updateActions(); return; }
     var total = added.reduce(function (a, t) { return a + (t.monthly_minutes || 0); }, 0);
-    var sum = "ありがとうございました。今回登録した業務 " + added.length + " 件（月 約 " + (total / 60).toFixed(1) + " 時間）は改善案件として確認し、活動状況に載せます。";
+    var sum = "ありがとうございました。今回登録した業務 " + added.length + " 件（月 約 " + (total / 60).toFixed(1) + " 時間）は改善案件として確認し、案件進捗に載せます。";
     await api("POST", CFG.api.reset);
     resetPage();
     $("rq-done-sum").textContent = sum;
@@ -16268,7 +16856,7 @@ def create_app(test_config=None):
         return response
 
     public_blueprints = {"board", "survey", "auth"}
-    public_endpoints = {"static", "main.index", "main.purpose", "monthly.form", "monthly.submit", "monthly.done", "monthly.api_employee", "bizmap.index"}
+    public_endpoints = {"static", "main.index", "main.purpose", "main.public_dashboard", "bizmap.task_panel", "bizmap.mine", "monthly.form", "monthly.submit", "monthly.done", "monthly.api_employee", "bizmap.index"}
 
     @app.before_request
     def require_login():
