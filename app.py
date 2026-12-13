@@ -14716,9 +14716,10 @@ summary { transition: color 0.15s ease; }
 /* 入口: 「AI と対話して登録」と「手順書を送り登録」の大きなボタン。見出しの下の残りの高さの上下の真ん中に置く */
 body:has(.rq-choose) { display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
 body:has(.rq-choose) > main { flex: 1 0 auto; display: flex; flex-direction: column; }
-.rq-choose { flex: 1 0 auto; display: flex; flex-direction: column; }
+.rq-choose { flex: 1 0 auto; display: flex; flex-direction: column; width: 100%; }  /* .rq の margin: auto で中身の幅に縮まないように */
 .rq-choose .rq-ways { margin-block: auto; padding-bottom: 1.5rem; }
-.rq-ways { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem; }
+/* ボタンは横に伸ばしすぎない（1つ 36rem まで。説明が2行に収まる幅）。2つの間はしっかりあける */
+.rq-ways { display: grid; grid-template-columns: repeat(2, minmax(0, 36rem)); justify-content: center; gap: 1.5rem clamp(2rem, 5vw, 4.5rem); }
 /* ボタンの形: 色の枠・下の厚み（押すと沈む）・アイコンと文字と矢印を横に並べて上下の真ん中に */
 .rq-way { --way: var(--ui-accent); --way-line: #a9cbf6; --way-edge: #a6c6ee; --way-soft: #f1f7ff; position: relative; display: flex; align-items: center; gap: 1.6rem; min-height: clamp(10rem, 26vh, 15rem); padding: 1.75rem 2rem; border: 2px solid var(--way-line); border-radius: var(--ui-radius); background: linear-gradient(180deg, #fff 0%, var(--way-soft) 100%); box-shadow: 0 5px 0 var(--way-edge), 0 12px 26px rgba(0, 0, 0, 0.08); color: var(--ui-text); text-decoration: none; transition: transform 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease; }
 .rq-way.is-doc { --way: var(--ui-green); --way-line: #a6d9b4; --way-edge: #a4d4b1; --way-soft: #effaf2; }
@@ -14730,13 +14731,17 @@ a.rq-way:focus-visible { outline: none; box-shadow: 0 5px 0 var(--way-edge), 0 0
 .rq-way.is-doc .rq-way-icon { background: linear-gradient(135deg, #28b24a, #34c759); }
 .rq-way-body { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 0.45rem; }
 .rq-way-title { font-size: 1.85rem; font-weight: 700; letter-spacing: -0.02em; line-height: 1.3; }
-.rq-way-text { color: var(--ui-text-2); font-size: 1.1rem; line-height: 1.65; }
+.rq-way-text { color: var(--ui-text-2); font-size: 1rem; line-height: 1.65; }
 .rq-way-go { flex: 0 0 auto; display: inline-flex; align-items: center; justify-content: center; width: 3.25rem; height: 3.25rem; border-radius: 50%; background: var(--way); color: #fff; font-size: 1.5rem; box-shadow: 0 3px 8px rgba(0, 0, 0, 0.18); transition: transform 0.12s; }
 a.rq-way:hover .rq-way-go { transform: translateX(4px); }
 .rq-way.is-off { --way-line: var(--ui-line); background: var(--ui-surface); box-shadow: none; cursor: not-allowed; }
 .rq-way.is-off .rq-way-icon { filter: grayscale(1); opacity: 0.45; }
 .rq-way.is-off .rq-way-title, .rq-way.is-off .rq-way-text { opacity: 0.55; }
 .rq-way-off { margin-top: 0.35rem; font-size: 0.9rem; color: var(--ui-yellow-text); background: var(--ui-yellow-soft); border-radius: var(--ui-radius-sm); padding: 0.45rem 0.75rem; cursor: auto; }
+/* 2つを横に並べると名前が折れる幅では、縦に並べる */
+@media (max-width: 1199.98px) {
+  .rq-ways { grid-template-columns: minmax(0, 36rem); gap: 1.5rem; }
+}
 @media (max-width: 767.98px) {
   .rq-ways { grid-template-columns: 1fr; gap: 1.1rem; }
   .rq-way { min-height: 0; gap: 1rem; padding: 1.25rem 1.1rem; }
