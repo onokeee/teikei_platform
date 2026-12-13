@@ -7065,7 +7065,7 @@ def api_intake():
         state["title"] = _masked_clip(data.get("title"), 200)
     image = data.get("image") or None
     if image is not None and (not isinstance(image, str) or not _IMAGE_PREFIX.match(image)):
-        return _json_error("写真は PNG・JPEG・WebP・GIF の画像にしてください")
+        return _json_error("画像は PNG・JPEG・WebP・GIF にしてください")
     if not ai_enabled():
         return _json_error("いまは AI の聞き取りを使えません。改善チームに連絡してください")
     used = set()
@@ -12416,7 +12416,7 @@ document.addEventListener("click", function (e) {
           </div>
           <div class="rq-tools">
             <button type="button" class="btn btn-outline-secondary btn-sm" id="rq-bulk-toggle"><i class="bi bi-pencil"></i> 一気に書く</button>
-            <label class="btn btn-outline-secondary btn-sm mb-0"><i class="bi bi-camera"></i> 写真を貼る<input type="file" id="rq-photo" accept="image/*" class="d-none"></label>
+            <label class="btn btn-outline-secondary btn-sm mb-0"><i class="bi bi-image"></i> 画像を添付<input type="file" id="rq-photo" accept="image/*" class="d-none"></label>
           </div>
           <div class="rq-bulk d-none" id="rq-bulk">
             <textarea class="form-control" id="rq-bulk-text" rows="5" placeholder="やっている順に、1行に1手順で。&#10;例：&#10;生産管理システムから前日の実績をCSVで出す&#10;Excelの集計表に貼り付ける&#10;不良件数を手で数えて追記する&#10;課長にメールで送る"></textarea>
@@ -16616,9 +16616,9 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     if (!file || !conv) return;
     try {
       var data = await shrinkImage(file);
-      turn("手順書（写真）を送りました。読み取ってください", data, "photo");
+      turn("手順書（画像）を送りました。読み取ってください", data, "photo");
     } catch (e) {
-      toast("写真を読み込めませんでした");
+      toast("画像を読み込めませんでした");
     }
   });
   $("rq-confirm-no").addEventListener("click", function () {
@@ -16876,7 +16876,7 @@ def create_app(test_config=None):
     @app.errorhandler(413)
     def too_large(_error):
         if request.path.endswith("/api/intake"):
-            message = "写真が大きすぎます。もう少し小さい写真にしてください"
+            message = "画像が大きすぎます。もう少し小さい画像にしてください"
         elif request.path.endswith("/api/procedure"):
             message = f"手順書が大きすぎます（合計 {mail_settings().max_mb} MB まで）"
         else:
