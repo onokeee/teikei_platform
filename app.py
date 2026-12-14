@@ -2669,6 +2669,7 @@ def graph_to_diagram(graph):
     return d.derive_roles()
 
 
+FLOW_TB_STEPS = 6  # 手順がこの数からの業務の流れ図（案件詳細など）は、上から下へ流す
 RECEIVE_ONLY = "受け取る"  # 手順の流れ図で、使いみちを聞いていない相手の箱（使いみちは、使われ方が大事なものだけ聞く）
 PLACEHOLDER_TEXTS = {"使いみち未確認", "使う人が分からない", "（渡すもの未確認）", "新しい作業", "新しい情報", RECEIVE_ONLY}
 
@@ -3735,7 +3736,9 @@ def _step_sources(x, internal):
     受け取り方は、取り出し元の名前に方法が書かれていないときに使う、その手順の「どう受け取るか」。"""
     system, inp, action, to = [(x.get(k) or "").strip() for k in ("system", "input", "action", "to")]
     recv = method_of(x.get("how_from") or "")
-    recs = step_receives(x)
+    recs = [r for r in step_receives(x) if not is_step_ref(r["from"])]  # 「手順1」（前の手順でできたもの・受け取ったもの）は、業務の外からの取り出し元ではない
+    if not recs and len(step_receives(x)) > 0:
+        inp = ""  # 受け取るものが前の手順のものだけ: 手順の「入力」（受け取るものの名前）も、外からの取り出し元ではない
     for r in recs:
         r_role, r_m = field_role(r["from"])
         if r["from"] and r_role != "line":
@@ -3817,6 +3820,9 @@ def _raw_task_sources(t):
         if c in derived:
             continue
         if c in C.SYSTEM_SOURCES:
+            if steps and "inputs" in (getattr(t, "ai_fields_list", None) or []) and "system" in kinds():
+                # 手順に名前のあるシステム（基幹の購買管理）があり、区分は AI が選んだもの: 区分の「生産管理システム」は大まかな分類なので、本人の言っていないシステムの箱にしない
+                continue
             add(c, method="system", exact=True)
         elif c in INPUT_SOURCE_MAP and not specific:
             medium, method, label = INPUT_SOURCE_MAP[c]
@@ -4132,7 +4138,7 @@ def handoff_rows(tasks):
     agg = defaultdict(lambda: {"info": 0, "involve": 0})
     for t in tasks:
         wp, own = _wp_name(t), _own_wp(t)
-        froms = [r["from"] for x in t.steps for r in step_receives(x) if r["from"]] + _names(t.info_from, dots=True)
+        froms = [r["from"] for x in t.steps for r in step_receives(x) if r["from"] and not is_step_ref(r["from"])] + _names(t.info_from, dots=True)
         counted = set()
         for v in froms:
             w = person_source(v, own)
@@ -4184,7 +4190,8 @@ def _circled(n):
 def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
     """1つの業務の流れ図。置き場所（共有フォルダ・SharePoint・システム）は1つの枠にまとめ、そこにあるファイル・データを枠の中に置く
     （同じ置き場所の名前を、線ごとに何度も書かない）。同じ名前のファイル・帳票は1つの箱"""
-    d = Diagram("LR")
+    # 手順の多い業務は、上から下へ流す（左から右へ並べると横に長くなり、案件詳細の欄の幅に収めると字が読めないほど小さくなる）
+    d = Diagram("TB" if len(steps or []) >= FLOW_TB_STEPS else "LR")
     d.place_frames = True
     me = {"actor": "team", "label": me_label, "state": "ok"}
     purpose = _purpose(purpose)
@@ -4652,7 +4659,7 @@ def flow_edit(steps, vsteps, ops, d, limit=20):
                 adds.append(lambda: add_receive(x, {"from": A[2], "what": A[1], "how": how}, lambda: f"{name(x)}で、「{A[1]}」を受け取るようにしました"))
         elif A[0] == "step":
             x = A[1]
-            if B[0] == "person" or medium_of(B[1]) == "system":
+            if B[0] == "person" or medium_of(B[1]) == "system" or is_people_name(B[1]):  # 受け取り元として描いてある人・部署の箱（情報の箱の形）へ引いた線も、渡す相手
                 adds.append(lambda: add_to(x, B[1], how, lambda: f"{name(x)}の渡す先に、{B[1]}を足しました"))
             else:
                 adds.append(lambda: set_output(x, B[1], lambda: f"{name(x)}でできるものを、「{B[1]}」にしました"))
@@ -5747,7 +5754,8 @@ def build_intake_prompt(cfg, work_pattern=None, methods=None):
         "- 本人の答えがあいまいで state に入れられないときだけ、unsure を true にして、reply でそこだけを確かめる（例: だれがやる作業か読み取れない。「いつものやつをやる」「いろいろ処理する」「あれを出す」のように、何をする作業か分からない → その答えは手順にせず「いつもの作業とは、具体的に何をしますか？」と聞く）。"
         "「データを加工する」「チェックする」のように、短くても何をするか分かる答えは、そのまま手順にする（聞き返さない）。保存先・ファイル名・細かい操作を聞くためには使わない。",
         "- 本人が「その前に」「②のあとに」「最初に」のように場所を言って作業を足したときは、その場所に手順を入れる（no は振り直す。receive の「手順2」のような番号も合わせて直す）。「さっきのは違って」「〜じゃなくて〜」と言い直したときは、その手順を直す（新しい手順にしない）。",
-        f"- 本人が最初に業務全体の大まかな流れだけを言ったとき（notes に「{_OUTLINE_NOTE}」がある）、その大まかな作業は手順にしない。本人が具体的に言った作業だけを手順にする。"
+        f"- notes に「{_OUTLINE_NOTE}」があるときだけ: そこに書いてある大まかな作業は手順にせず、本人がそのあと具体的に言った作業だけを手順にする。"
+        f"notes にそのメモがないとき（最初の答えを含む）は、本人が言った作業を、大まかでも必ず手順として steps に入れる（steps を空のまま返さない。大まかかどうかは、こちらで判断する）。"
         "本人が、前に大まかに言った作業（「書類を作って送る」）を、あとから詳しく言い直したら（「インボイスをExcelで作る」「乙仲にメールで送る」）、新しい手順として足さず、大まかな手順を詳しい手順に置き換える（steps_all を true にして全部書く）。",
         "- 略語・社内の呼び方（「基幹」「WF」「乙仲さん」）は、本人の言葉のまま書く（勝手に正式な名前に言い換えない）。「システム」「ファイル」「関係者」のように、どれのことか分からない呼び方しか言わなかったときも、そのまま書く（サーバーが名前を確かめる）。",
     ]
@@ -6060,19 +6068,27 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
             new_state["steps"] = [dict(x) for x in state["steps"]]
         new_state["steps"] = _keep_steps(state["steps"], new_state["steps"], answer)  # 手順が減っていたら、消えた手順を戻す
         _keep_filled(state["steps"], new_state["steps"], answer)  # 本人に言われずに消した要素（受け取り方・渡す相手など）も戻す
-    if (topic == "next" and state["steps"] and not state["asking"] and not plain and not image and len(answer.strip()) >= 3 and not none and not closing and not reopened
+    # 最初の質問への答えなのに、手順が1つも入っていない（AI が「大まかな説明」とみて、何も入れずに聞き直した）ときも、入れ直してもらう
+    first_try = topic == "start" and not state["steps"] and bool(recent) and recent[-1].get("role") != "ai" and len(answer.strip()) >= 8
+    if (((topic == "next" and state["steps"]) or first_try) and not state["asking"] and not plain and not image and len(answer.strip()) >= 3 and not none and not closing and not reopened
             and len(new_state["steps"]) <= len(state["steps"]) and not _truthy(data.get("unsure")) and not _truthy(data.get("similar"))
             and not _FIX_RX.search(answer) and not _RESTART_RX.search(answer) and not _RENAME_RX.search(answer)):
         # 「次に何をしますか？」への答えなのに、手順が増えていない（AI が、前の手順の受け取るものなどに混ぜた）
         log.warning("ChatGPT API: 次の手順の答えが手順になりませんでした。入れ直してもらいます: %r", answer[:80])
         again = items + ([{"role": "assistant", "content": raw}] if raw and len(raw) <= INTAKE_RAW_LIMIT else []) + [
-            {"role": "user", "content": "本人の今回の答えは「次に何をしますか？」への答えです。前の手順の要素（receive・system・output など）に入れず、新しい手順として steps の最後に足して、"
-                                        "JSON オブジェクトを返し直してください（見る・調べる・確かめる・待つ・受け取るだけの作業も、1つの手順です）。"
-                                        "すでに入っている手順を言い直しただけなら、state は変えずにそのまま返してください。作業の話でなければ、state は変えずに unsure を true にして、reply で聞き返してください。"}]
+            {"role": "user", "content": ("本人の今回の答えは「最初に何をしますか？」への答えです。答えに書いてある作業を、大まかでもよいので、作業ごとに手順として steps に入れて、" if first_try else
+                                         "本人の今回の答えは「次に何をしますか？」への答えです。前の手順の要素（receive・system・output など）に入れず、新しい手順として steps の最後に足して、") +
+                                        "JSON オブジェクトを返し直してください（見る・調べる・確かめる・待つ・受け取るだけの作業も、1つの手順です）。" +
+                                        "すでに入っている手順を言い直しただけなら、state は変えずにそのまま返してください。"
+                                        "すでに入っている手順の補足（ファイルやシステムの名前・置き場所・相手の名前・渡し方などの説明で、新しい作業ではない）なら、その手順の要素に入れたまま、"
+                                        "\"supplement\": true を付けて返してください（reply は相づちの1文だけ。聞き返さない）。"
+                                        "作業の話でも補足でもなければ、state は変えずに unsure を true にして、reply で聞き返してください。"}]
         data2 = _extract_json(_intake_ask(system, again))
         if whole(data2):
             state2 = cleaned(data2)
-            if len(state2["steps"]) > len(state["steps"]) or _truthy(data2.get("unsure")):
+            if _truthy(data2.get("supplement")) and len(state2["steps"]) == len(state["steps"]):
+                data2["unsure"] = False  # 前の手順の補足: 聞き返さずに、次の手順を聞く
+            if len(state2["steps"]) > len(state["steps"]) or _truthy(data2.get("unsure")) or _truthy(data2.get("supplement")):
                 data, new_state = data2, state2
                 new_state["title"] = state["title"] if state["title"] and not _RENAME_RX.search(answer) else (new_state["title"] or state["title"])
                 new_state["steps"] = _keep_steps(state["steps"], new_state["steps"], answer)
@@ -6087,6 +6103,14 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
     chips = _limit_chips([str(c).strip()[:40] for c in _as_list(data.get("chips")) if str(c).strip()], cfg)
     steps = new_state["steps"]
     if not plain:
+        if fast is None and not image:
+            _fold_twin_steps(steps, len(state["steps"]))
+            _drop_guessed_hows(state["steps"], steps, answer, {_int_or(a.split(":")[0], 0) for a in state["asking"] if a.endswith(":how")})
+            said_by = _approvers_in(answer)  # 今回の答えにある、承認する人（「課長、部長、工場長の順に承認をもらう稟議書を起票します」）
+            for k, x in enumerate(steps[len(state["steps"]):], len(state["steps"])):
+                later = k + 1 < len(steps) and steps[k + 1].get("to") and tell_use(steps[k + 1].get("action")) == "確認・承認する"
+                if said_by and not x.get("to") and not later and "to_use" not in (x.get("na") or []) and _APPLY_RX.search(_APPROVED_RX.sub("", x.get("action") or "")):
+                    x["to"] = "、".join(said_by)  # AI が手順の文から承認する人を落としても、本人に聞き直さない
         infer_hows(steps)
     done, missing, show = False, [], []  # show: 画面に出す似た業務の id
     asked, asking, items_asked = list(state["asked"]), [], list(state["items"])
@@ -6187,6 +6211,11 @@ def _fast_turn(state, answer, cfg, topic, none, closing):
             bare = [dict(x, na=[]) for x in state["steps"]]
             unknown = [_gap_label(g) for g in step_gaps(bare, cfg, True) if f"{g[0]}:{g[1]}" in state["asking"]]
         return out("分かりました。", unknowns=list(dict.fromkeys(state["unknowns"] + unknown))[:10])
+    if topic == "gap" and len(state["asking"]) == 1 and state["asking"][0].endswith(":to_use") and not none:
+        no = _int_or(state["asking"][0].split(":")[0], 0)
+        names = _people_answer(t) if any(g[0] == no and g[2] == "whom" for g in step_gaps(state["steps"], cfg)) else []
+        if names:  # 「だれが承認しますか？」に、名前だけで答えた
+            return out(f"{'・'.join(names)}が承認するんですね。", steps=[dict(x, to="、".join(names)) if x["no"] == no else x for x in state["steps"]])
     return None
 
 
@@ -6283,6 +6312,97 @@ def _keep_steps(old_steps, new_steps, answer):
     for i, x in enumerate(out, 1):
         x["no"] = i
     return out
+
+
+def _fold_twin_steps(steps, keep):
+    """AI が、相手ごとに同じ文の手順を2つに分けたもの（「製造課と生産技術課に調査を依頼する」が2つ）を、1つの手順（渡す相手が2人）にまとめる。
+    keep 番目までの手順（前からあった手順）は、そのまま"""
+    k = keep + 1
+    while 0 < k < len(steps):
+        a, b = steps[k - 1], steps[k]
+        if not (a.get("to") and b.get("to") and normalize_text(a.get("action")) == normalize_text(b.get("action")) and (a.get("who") or "") == (b.get("who") or "")):
+            k += 1
+            continue
+        names = _names(a["to"])
+        a["to"] = "、".join(names + [n for n in _names(b["to"]) if normalize_text(n) not in {normalize_text(v) for v in names}])
+        if _how_unknown(a.get("how")) and not _how_unknown(b.get("how")):
+            a["how"] = b["how"]
+        a["na"] = [v for v in (a.get("na") or []) if v in (b.get("na") or [])]
+        steps.pop(k)
+        for at, y in enumerate(steps, 1):
+            y["no"] = at
+            for r in y.get("receive") or []:
+                m = re.match(r"^手順\s*([0-9]+)$", str(r.get("from") or "").strip())
+                if m and int(m.group(1)) > k:
+                    r["from"] = f"手順{int(m.group(1)) - 1}"  # まとめた手順より後ろの番号を、1つずつ詰める（まとめた2つめを指していたものは、1つめを指す）
+
+
+_APPROVER_RX = re.compile(r"([^\s、。，,（(]{1,12}(?:(?:[、，,・と→]|および)[^\s、。，,（(]{1,12}){0,4})(?:の|に|から)(?:承認|決裁|押印|はんこ|ハンコ|判子|了承|許可|OK|ＯＫ)")
+_PARTICLE_RX = re.compile(r"[をにでてがはへ]|から|より|まで")
+
+
+def _clean_people(parts):
+    """名前の並びが、どれも人・役職・部署の名前なら、その並び（文の切れはしが混じっていれば空）"""
+    names = [v for v in (re.sub(r"の順番?$", "", str(v or "").strip()) for v in parts) if v]  # 「課長、部長、工場長の順」
+    ok = names and len(names) <= 5 and all(len(v) <= 12 and is_people_name(v) and not _PARTICLE_RX.search(v) for v in names)
+    return list(dict.fromkeys(names)) if ok else []
+
+
+def _approvers_in(action):
+    """手順の文に書いてある、承認する人（「稟議書を起票して、課長、部長、工場長の承認をもらう」の課長・部長・工場長）"""
+    m = _APPROVER_RX.search(_APPROVED_RX.sub("", str(action or "")))
+    if not m:
+        return []
+    parts = re.split(r"[、，,・と→]|および|から", m.group(1))  # 「課長から部長の順に承認をもらう」は、課長と部長
+    parts[0] = _PARTICLE_RX.split(parts[0])[-1]  # 「紙に印刷して課長」の課長
+    out = []
+    for v in reversed(parts):  # 後ろから、名前が続くところまで
+        if not _clean_people([v]):
+            break
+        out.insert(0, v.strip())
+    return _clean_people(out)
+
+
+_PEOPLE_TAIL_RX = re.compile(r"(?:の順番?(?:に|で)?)?(?:(?:が|に|で|の)?(?:承認|決裁)[^、，,\s]*)?(?:です|でした|になります|かな|だよ|やで|やな|ですね|だね)?[。．.！!ー〜]*$")
+
+
+def _people_answer(text):
+    """「だれが承認しますか？」への、名前だけの答え（「課長、部長、工場長です。」）なら、その名前"""
+    t = _PEOPLE_TAIL_RX.sub("", str(text or "").strip())
+    return _clean_people(re.split(r"[、，,・と→／/\s]|および|それから|その(?:あと|後)|から|の次に?", t)) if t and len(t) <= 40 else []
+
+
+_HAND_SAID_RX = re.compile(r"渡[しすせ]|持って|届け")
+_PAPER_RX = re.compile(r"はんこ|ハンコ|判子|押印|サイン|紙|原本|現物|現品|印刷|プリント|伝票|帳票")
+_SAME_RX = re.compile(r"同じ|同様|おなじ|一緒|いっしょ|さっきと|前と|それも|こっちも|どっちも|どちらも|両方")  # 「部長も同じ」「それもメール」
+
+
+_HIRAGANA = {c: c + 0x60 for c in range(0x3041, 0x3097)}
+
+
+def _kana(text):
+    """ひらがな・カタカナの違いを無視して比べるための形（「わーくふろー」と「ワークフロー」は同じ）"""
+    return normalize_text(str(text or "")).translate(_HIRAGANA)
+
+
+def _drop_guessed_hows(old_steps, new_steps, said, asked=()):
+    """AI が、本人の言っていない渡し方（「課長にハンコをもらう」に「手渡し」）を入れたら外す（サーバーが本人に聞く）。
+    渡し方は、本人の今回の答えに、その言葉か、その方法を表す語（業務マップの区分「方法」の語）があるときだけ残す（ひらがな・カタカナの違いは見ない）。
+    前からある渡し方はそのまま。「部長も同じ」のように前と同じだと答えたときは、前の手順にある渡し方も残す。
+    asked は、渡し方を聞いていた手順の番号（今回の答えは、その質問への答えなので、AI が読み取った渡し方を残す）"""
+    text = _kana(said)
+    had = {(normalize_text(y.get("to")), normalize_text(y.get("how"))) for y in old_steps if y.get("how")}
+    same = {h for _to, h in had} if _SAME_RX.search(said or "") else set()
+    for x in new_steps:
+        how = (x.get("how") or "").strip()
+        if not (how and x.get("to")) or (normalize_text(x["to"]), normalize_text(how)) in had or normalize_text(how) in same or x.get("no") in asked:
+            continue
+        row = vocab_row("methods", method_of(how)) if method_of(how) else None
+        words = [how] + (_split_choices(row["words"]) + [re.sub(r"[（(][^（()）]*[）)]$", "", row["label"])] if row else [])
+        if row and row["key"] == "hand" and _HAND_SAID_RX.search(said or "") and _PAPER_RX.search(said or ""):
+            continue  # 「集計表を課長に渡して、はんこをもらう」: 紙・はんこを渡すと言っているので、手渡し
+        if not any(w.strip() and _kana(w) in text for w in words):
+            x["how"] = ""
 
 
 def _keep_filled(old_steps, new_steps, answer):
@@ -6452,14 +6572,25 @@ def vague_name(text, who=False):
     return m.group(1) if m else ""
 
 
+_ROUTE_RX = re.compile(r"(ワークフロー|わーくふろー|電子決裁|電子承認|回覧)(?:システム)?(?:で|に(?:回|上げ|流|乗せ|載せ)|を(?:回|使))")
+_CARRY_RX = re.compile(r"持って(?:い|行)|持参|手で渡|手渡")
+_ALSO_RX = re.compile(r"にも(?:同じ|同様|共有|送|渡|知らせ|連絡|報告|展開|回|配|伝え|メール|出)")  # 前の相手と同じように、この相手にも
+_BINDER_RX = re.compile(r"綴じ|とじ[るて]|ファイリング|バインダ")
+_vague_name = vague_name
+
+
 def step_gaps(steps, cfg, closing=False):
     """手順ごとの、まだ確かめていない必須要素。管理で確かめることにした要素のうち、手順に入っておらず、本人が「ない・分からない」とも答えていない（na にない）もの。
     1つの手順の1つの要素につき1件: (手順の番号, 要素, 何が足りないか, 名前)。
     closing は、本人が手順を言い終えたとき（「ここまで」と答えた・AI が確認に入ろうとしている）。このときだけ、最後の手順の行き先を確かめる"""
     on, gaps = cfg["elements"], []
     use_ok = [k for k, y in enumerate(steps) if y.get("to") and not tell_use(y.get("action")) and use_matters(y, steps[k - 1] if k else None)][:USE_ASK_MAX]
+    # 受け取り方を「分からない」と答えた受け取り元（同じものを、ほかの手順で聞き直さない）
+    unknown_from = {normalize_text(r["from"]) for y in steps if "how" in (y.get("na") or ()) for r in step_receives(y) if r["from"] and not is_step_ref(r["from"]) and _how_unknown(r["how"])}
     for i, x in enumerate(steps):
         no, na, recs = x["no"], set(x.get("na") or ()), step_receives(x)
+        binder = bool(_BINDER_RX.search(x.get("action") or ""))  # 「ファイルに綴じて保管する」のファイルは、紙を綴じるファイル（名前を聞かない）
+        vague_name = lambda v, who=False, binder=binder: "" if binder and _vague_name(v) == "ファイル" else _vague_name(v, who=who)
         doer = (x.get("who") or "").strip()
         if doer and doer not in _SELF_WHO:
             continue  # ほかの人・システムがやる手順: 受け取り方・渡し方・使いみちは、本人には分からないことが多いので聞かない
@@ -6474,7 +6605,7 @@ def step_gaps(steps, cfg, closing=False):
             elif bad:
                 gaps.append((no, "receive", "from", bad["what"]))
         if on.get("how", True) and "how" not in na:
-            row = next((r for r in recs if r["from"] and not is_step_ref(r["from"]) and _how_unknown(r["how"])), None)
+            row = next((r for r in recs if r["from"] and not is_step_ref(r["from"]) and _how_unknown(r["how"]) and normalize_text(r["from"]) not in unknown_from), None)
             if row:
                 gaps.append((no, "how", "from", row["from"]))
             elif x.get("to") and _how_unknown(x.get("how")):
@@ -6483,9 +6614,15 @@ def step_gaps(steps, cfg, closing=False):
             vague = next((v for v in [x.get("system") or ""] + _names(x.get("to")) if vague_name(v, who=v != x.get("system"))), "")
             if vague:
                 gaps.append((no, "to_use", "name", vague))  # 「システムに入れる」「関係者に送る」: どれのことか分からない
+            elif not x.get("to") and _APPLY_RX.search(_APPROVED_RX.sub("", x.get("action") or "")) and not (
+                    i + 1 < len(steps) and ((steps[i + 1].get("who") or "").strip() not in _SELF_WHO | {""}
+                                            or (steps[i + 1].get("to") and tell_use(steps[i + 1].get("action")) == "確認・承認する"))):
+                # 次の手順を承認する人がやる・次の手順で承認をもらう（承認する人は、もう流れ図に出る）
+                gaps.append((no, "to_use", "whom", ""))  # 「ワークフローで申請する」「承認をもらう」: だれが承認するのかが分からない（かかわる人が流れ図に出ない）
             elif not (x.get("system") or x.get("output") or x.get("to")):
                 # 入力先・できるもの・渡す相手のない手順（確認するだけ）: 途中の手順は次の手順に続く。最後の手順だけ、手順を言い終えたときに確かめる
-                if closing and i == len(steps) - 1:
+                # （「保存する」「ファイルに綴じる」で終わる手順は、そこで終わりと分かるので聞かない）
+                if closing and i == len(steps) - 1 and not _STORE_RX.search(x.get("action") or ""):
                     gaps.append((no, "to_use", "none", ""))
             elif x.get("to") and not (x.get("output") or x.get("input") or any(r["what"] for r in recs) or (i and steps[i - 1].get("output")) or tell_use(x.get("action"))):
                 gaps.append((no, "to_use", "what", x["to"]))  # 渡す相手はいるが、何を渡す（伝える）のかが分からない（直前の手順でできたものがあれば、それを渡す）
@@ -6495,6 +6632,10 @@ def step_gaps(steps, cfg, closing=False):
 
 
 _FETCH_RX = re.compile(r"借り|取りに|もらいに|受け取りに|引き取り|持って(?:くる|きて|来)|回収")  # 自分で取りに行く
+# 自分が申請する・承認をもらう手順（「有休の申請を確認する」のように、人の申請を受ける手順は入れない）
+_APPLY_RX = re.compile(r"申請(?:する|します|して|を(?:出|上げ|回|行|かけ|す))|承認(?:を|して)?(?:もら|依頼|得|取|受け)|決裁(?:を)?(?:もら|受け|取|回|上げ)|稟議(?:を|書を)?(?:上げ|回|出|書)|ワークフロー(?:で|に)(?:回|申請|上げ|出|流)")
+_STORE_RX = re.compile(r"保存|保管|格納|綴じ|とじ[るて]|ファイリング|しまう|しまっ|片付|ファイルに入れ|終了|閉じ")  # そこで終わる作業
+_FACE_RX = re.compile(r"立ち会|同席|その場で|対面|声をかけ|呼んで|呼び(?:出|に)|直接(?:話|伝|聞|見せ|言)")  # 顔を合わせて伝える
 _LOCAL_RX = re.compile(r"自分の(?:PC|パソコン|机|手元)|^(?:PC|パソコン)$|デスクトップ|ローカル|マイドキュメント|手元")  # 自分の手元にあるもの
 
 
@@ -6514,6 +6655,29 @@ def infer_hows(steps):
         for r in x.get("receive") or []:
             if r.get("from") and _how_unknown(r.get("how")) and known.get(normalize_text(r["from"])):
                 r["how"] = known[normalize_text(r["from"])]
+    for x in steps:
+        if not x.get("to") and "to_use" not in (x.get("na") or []) and (x.get("who") or "").strip() in _SELF_WHO | {""} and _APPLY_RX.search(_APPROVED_RX.sub("", x.get("action") or "")):
+            x["to"] = "、".join(_approvers_in(x.get("action")))  # 「課長、部長、工場長の承認をもらう」: 承認する人は、もう言ってある
+    for x in steps:
+        if x.get("to") and _how_unknown(x.get("how")) and "how" not in (x.get("na") or []) and _FACE_RX.search(x.get("action") or ""):
+            x["how"] = vocab_label("methods", "verbal") or "口頭"  # 「班長に立ち会ってもらい復旧を確認する」: 顔を合わせているので、どう伝えるかは聞かない
+    for x in steps:
+        act, tool = x.get("action") or "", (x.get("system") or "").strip()
+        if x.get("to") and _how_unknown(x.get("how")) and "how" not in (x.get("na") or []):
+            # 「ワークフローで申請する」「材料リストをワークフローで購買課に渡す」: 回す仕組みが手順に書いてあれば、それが回し方（「どうやって渡しますか？」と聞かない）
+            route = _ROUTE_RX.search(act)
+            if _APPLY_RX.search(act) and tool and (tool + "で") in act and "、" not in tool:
+                x["how"] = tool
+            elif route:
+                x["how"] = route.group(1).translate(_HIRAGANA)
+    for x in steps:
+        if x.get("to") and _how_unknown(x.get("how")) and "how" not in (x.get("na") or []) and _CARRY_RX.search(x.get("action") or ""):
+            x["how"] = vocab_label("methods", "hand") or "手渡し"  # 「検査依頼票を付けて品質保証課に持っていく」: 自分で持っていくので、手渡し
+    for k, x in enumerate(steps[1:], 1):
+        prev = steps[k - 1]
+        if (x.get("to") and _how_unknown(x.get("how")) and "how" not in (x.get("na") or []) and _ALSO_RX.search(x.get("action") or "")
+                and prev.get("to") and not _how_unknown(prev.get("how"))):
+            x["how"] = prev["how"]  # 「上長にメールで知らせ、課長にも共有する」: 課長にも、同じ渡し方（メール）
     route = ""  # 直前の承認の手順の回し方
     for x in steps:
         if x.get("to") and tell_use(x.get("action")) == "確認・承認する":
@@ -6591,9 +6755,14 @@ def _use_known(steps, i):
     return False
 
 
+# 「承認がおりたら」「承認後」「決裁済みの」: 前の手順の承認が済んだあと、という前置き（その手順で承認をもらうのではない）
+_APPROVED_RX = re.compile(r"(?:決裁|承認|押印|確認)(?:が|を)?(?:おり|下り|降り|され|もらっ|もらえ|得|取れ|出|終わっ|済ん|完了し)(?:たら|てから|た(?:後|あと)|次第)[、，]?"
+                          r"|(?:決裁|承認|押印)(?:後|済み?の?|ずみの?)[、，]?")
+
+
 def tell_use(action):
     """依頼・連絡・報告・承認の手順で、相手がすること（「依頼を受ける」「確認・承認する」）。ものを渡すだけの手順なら空"""
-    text = str(action or "")
+    text = _APPROVED_RX.sub("", str(action or ""))  # 「承認がおりたら経理に支払依頼を出す」は、承認をもらう手順ではない（依頼の手順）
     return next((use for rx, use in _TELL_USES if rx.search(text)), "")
 
 
@@ -6608,7 +6777,8 @@ def _gap_label(gap):
     text = {("receive", "none"): "受け取るものと受け取り元", ("receive", "from"): f"「{name}」の受け取り元",
             ("receive", "name"): f"「{name}」の名前", ("to_use", "name"): f"「{name}」の名前",
             ("how", "from"): f"{name}からの受け取り方", ("how", "to"): f"{name}への渡し方",
-            ("to_use", "none"): "入力先・できるもの・渡す相手", ("to_use", "what"): f"{name}に渡すもの", ("to_use", "use"): f"{name}に渡したものの使いみち"}[(key, kind)]
+            ("to_use", "none"): "入力先・できるもの・渡す相手", ("to_use", "what"): f"{name}に渡すもの", ("to_use", "use"): f"{name}に渡したものの使いみち",
+            ("to_use", "whom"): "承認する人"}[(key, kind)]
     return mask_person_names(f"{_circled(no)}の{text}")
 
 
@@ -6637,28 +6807,36 @@ def _gap_questions(gaps, steps, cfg):
     at = steps.index(x)
     made = x.get("output") or (steps[at - 1].get("output") if at else "")  # 相手に渡すもの（書いていなければ、直前の手順でできたもの）
     thing = f"「{_plain_clip(made, 20)}」" if made else "それ"
-    give = "伝え" if tell_use(x["action"]) else "渡し"
+    give = "伝え" if tell_use(x["action"]) and not _GIVE_RX.search(x["action"]) and not _PAPER_RX.search(x["action"]) else "渡し"  # 「検査依頼票を添えて検査を依頼する」「支払依頼を出す」は、ものを渡す
     name_key = next((k for k in ("receive", "to_use") if (k, "name") in kinds), "")
     if name_key:
         name = kinds[(name_key, "name")]
         base = vague_name(name)
         ask = "どの部署・役職の人ですか？" if not base else "何のことですか？" if base in ("やつ", "もの", "あれ", "それ") else f"何という{base}ですか？"
         q, keys = f"{n}{act}の「{name}」は、{ask}", [k for k in ("receive", "to_use") if kinds.get((k, "name")) == name]
+        if base == "システム":  # もう出てきたシステムの名前を、選択肢に出す（「システムで請求済にする」に、ひと押しで答えられる）
+            seen = [v for s in steps for v in [s.get("system") or ""] + [r["from"] for r in step_receives(s)] if v and not vague_name(v) and medium_of(v) == "system"]
+            extra = list(dict.fromkeys(seen))[:3]
     elif ("receive", "none") in kinds:
         q, extra, keys = f"{n}{act}で使う情報は、どこから（だれから）何を、どうやって受け取りますか？", ["受け取るものはない"], ["receive"]
     elif ("receive", "from") in kinds:
         q, keys = f"{n}の「{kinds[('receive', 'from')]}」は、どこから（だれから）、どうやって受け取りますか？", ["receive"]
     elif ("how", "from") in kinds:
         names = list(dict.fromkeys(r["from"] for r in step_receives(x) if r["from"] and not is_step_ref(r["from"]) and _how_unknown(r["how"])))
-        if len(names) > 1 and not any(is_actor_name(v) or place_box_name(v) for v in names):
+        # 人・部署・置き場所（「設計から依頼を受ける」の設計のように、手順の文で「〜から」と言っているものも）。それ以外は、ファイル・帳票
+        giver = lambda v: bool(is_actor_name(v) or place_box_name(v) or re.search(re.escape(v) + r"(?:さん|の人|の方|の担当)?(?:から|より)", x["action"]))
+        people, files = [v for v in names if giver(v)], [v for v in names if not giver(v)]
+        if len(names) > 1 and not people:
             q = f"{n}{act}の{''.join('「' + v + '」' for v in names[:3])}は、それぞれどこにありますか？ どうやって見ますか？"  # ファイル・帳票（人でも置き場所でもない）
             extra = _item_choices(cfg, "sources")
+        elif len(names) > 1 and files:
+            q = f"{n}{act}で、{'・'.join(people[:2])}からは、どうやって受け取りますか？ {''.join('「' + v + '」' for v in files[:2])}は、どこにありますか？"
         elif len(names) > 1:
             q = f"{n}{act}で、{'・'.join(names[:3])}からは、それぞれどうやって受け取りますか？"
         else:
             src = kinds[("how", "from")]
             what = next((r["what"] for r in step_receives(x) if r["from"] == names[0] and r["what"]), "") if names else ""
-            if not is_actor_name(src) and not place_box_name(src):
+            if not giver(src):
                 q = f"{n}{act}の「{src}」は、どこにありますか？ どうやって見ますか？"  # ファイル・ノート・帳票（人でも置き場所でもない）
             else:
                 q = f"{n}{act}で、{src}からの「{what}」は、どうやって受け取りますか？" if what else f"{n}{act}で、{src}からはどうやって受け取りますか？"
@@ -6670,6 +6848,8 @@ def _gap_questions(gaps, steps, cfg):
         q, keys = f"{n}{act}で、{kinds[('how', 'to')]}にはどうやって渡しますか？ {kinds[('how', 'to')]}は、{thing}を何に使いますか？", ["how", "to_use"]
     elif ("how", "to") in kinds:
         q, extra, keys = f"{n}{act}で、{kinds[('how', 'to')]}にはどうやって{give}ますか？", _hand_chips(), ["how"]
+    elif ("to_use", "whom") in kinds:
+        q, keys = f"{n}{act}は、だれが承認しますか？", ["to_use"]
     elif ("to_use", "what") in kinds:
         q, keys = f"{n}{act}で、{kinds[('to_use', 'what')]}には何を{give}ますか？", ["to_use"]
     elif ("to_use", "none") in kinds:
@@ -6679,6 +6859,7 @@ def _gap_questions(gaps, steps, cfg):
     return mask_person_names(q), _limit_chips(list(dict.fromkeys(extra + _split_choices(cfg["unknown_chips"]))), cfg), [f"{no}:{k}" for k in keys]
 
 
+_GIVE_RX = re.compile(r"渡[すしせ]|送[るりっ]|提出|届け|配[るりっ布]|出[すし]|回[すし]|添え|持って|持参")  # ものを渡す言い方
 GAP_ASK_LIMIT = 2  # 1つの手順の1つの要素を本人に確かめる回数（これだけ聞いたら、分からないものとして先へ進む）
 _NONE_ANSWER_RE = re.compile(r"(?:ない|なし|ません|不明|いいえ|[分わ]からん|[分わ]からへん|知らん|あらへん|せえへん|しいひん)(?:です|っす|よ|ね|わ|で|な|けど|かな)*[。．！!]?$")
 
@@ -6841,7 +7022,7 @@ def intake_handlers(r, used=None, found=None, about=""):
             for x in t.steps:
                 recs = step_receives(x)
                 for rec in recs:
-                    if rec["from"] and field_role(rec["from"])[0] != "line":
+                    if rec["from"] and field_role(rec["from"])[0] != "line" and not is_step_ref(rec["from"]):
                         counter[(rec["from"], "取り出し元")] += 1
                 for name in _names(x.get("system")):
                     if normalize_text(name) not in _receive_covers(recs) and field_role(name)[0] != "line" and not _is_destination(name, x.get("action")):
@@ -17826,9 +18007,10 @@ body.rq-resizing { cursor: col-resize; user-select: none; }
 .rq-similar-flow svg { max-width: 100%; height: auto; }
 .rq-similar-steps { margin: 0.5rem 0 0; padding-left: 1.3rem; font-size: 0.86rem; }
 .rq-similar-steps li { margin: 0.15rem 0; }
-.rq-flowhead { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.5rem; }
+.rq-flowhead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.35rem 0.5rem; margin-bottom: 0.5rem; }
 .rq-flowtitle { font-weight: 700; }
-.rq-flowhead-right { display: flex; align-items: center; gap: 0.35rem; }
+.rq-flowhead-right { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 0.35rem; margin-left: auto; }
+.rq-flowhead-right > * { white-space: nowrap; }  /* ボタンの文字を途中で折り返さない（収まらないときは、ボタンごと次の行へ） */
 .rq-replay { padding: 0 0.25rem; font-size: 0.8rem; text-decoration: none; }
 .rq-note { margin-top: 0.5rem; max-width: 440px; align-self: center; font-size: 0.78rem; color: var(--ui-accent-text); background: var(--ui-accent-soft); border-radius: 999px; padding: 0.15rem 0.7rem; cursor: pointer; }
 .rq-note.is-new { animation: rq-slide 0.35s ease-out; }
