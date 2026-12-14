@@ -4599,9 +4599,12 @@ def flow_edit(steps, vsteps, ops, d, limit=20):
                 if idx >= len(rows):
                     continue
                 r = rows[idx]
-                if r["what"]:
+                gives = bool(r["from"]) and (not r["what"] or is_people_name(r["from"]))
+                if r["what"] and gives:  # 人から受け取っていた → 作って、その人へ渡す（会話に残す文は1つにまとめる）
+                    adds.append(lambda x=x, r=r: (set_output(x, r["what"], ""), add_to(x, r["from"], r["how"], lambda: f"線の向きを逆にしました（{name(x)}で「{r['what']}」ができ、{r['from']}へ渡す）")))
+                elif r["what"]:
                     adds.append(lambda x=x, r=r: set_output(x, r["what"], lambda: f"線の向きを逆にしました（{name(x)}で「{r['what']}」ができる）"))
-                if r["from"] and (not r["what"] or is_people_name(r["from"])):
+                elif gives:
                     adds.append(lambda x=x, r=r: add_to(x, r["from"], r["how"], lambda: f"線の向きを逆にしました（{name(x)}から{r['from']}へ渡す）"))
             elif field in ("input", "output"):
                 what = (x.get(field) or "").strip()
@@ -4775,7 +4778,7 @@ def flow_edit(steps, vsteps, ops, d, limit=20):
     out = []
     for n in notes:
         n = n() if callable(n) else n
-        if n not in out:
+        if n and n not in out:
             out.append(n)
     return seq, out, used
 
@@ -15272,9 +15275,28 @@ document.addEventListener("DOMContentLoaded", function () {
       return !!b && n.x < m.x + b.w + 16 && n.x + s.w + 16 > m.x && n.y < m.y + b.h + 14 && n.y + s.h + 14 > m.y;
     });
   }
-  // 新しく増えた箱を、つながっている箱のとなりに置く（手で動かした箱は、そのままにしておく）
+  // もう置いてある箱から、置き場所の枠の範囲を出す（これから置く箱は入れない）
+  function frameRects(nodes) {
+    var out = {};
+    nodes.forEach(function (n) {
+      var b = frameOf(n) ? bounds(n.id) : null;
+      if (!b) return;
+      var f = out[n.group] || (out[n.group] = { l: Infinity, t: Infinity, r: -Infinity, b: -Infinity });
+      f.l = Math.min(f.l, n.x - FRAME_PAD); f.t = Math.min(f.t, n.y - FRAME_TOP); f.r = Math.max(f.r, n.x + b.w + FRAME_PAD); f.b = Math.max(f.b, n.y + b.h + FRAME_PAD);
+    });
+    return out;
+  }
+  // 新しく増えた箱を、つながっている箱のとなりに置く（手で動かした箱は、そのままにしておく）。ほかの箱に重ねず、入っていない置き場所の枠の中にも置かない
   function placeFresh(ids) {
     var placed = G.nodes.filter(function (n) { return ids.indexOf(n.id) < 0; });
+    function blocked(n, s) {
+      if (overlaps(n, s, placed)) return true;
+      var rects = frameRects(placed);
+      return Object.keys(rects).some(function (key) {
+        var f = rects[key];
+        return key !== n.group && n.x < f.r + 10 && n.x + s.w + 10 > f.l && n.y < f.b + 10 && n.y + s.h + 10 > f.t;
+      });
+    }
     ids.forEach(function (id) {
       var n = nodeById(id), s = bounds(id) || { w: 120, h: 40 }, near = null, after = true;
       if (!n) return;
@@ -15291,7 +15313,7 @@ document.addEventListener("DOMContentLoaded", function () {
         n.x = ext ? ext.x + ext.w + 60 : 0;
         n.y = ext ? ext.y : 0;
       }
-      for (var k = 0; k < 40 && overlaps(n, s, placed); k++) { if (down) n.x += s.w + 30; else n.y += s.h + 28; }
+      for (var k = 0; k < 40 && blocked(n, s); k++) { if (down) n.x += s.w + 30; else n.y += s.h + 28; }
       placed.push(n);
     });
     updateNodePositions(ids);
