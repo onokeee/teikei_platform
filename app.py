@@ -18,6 +18,7 @@ import unicodedata
 import contextvars
 import zipfile
 from collections import Counter, OrderedDict, defaultdict
+from difflib import SequenceMatcher
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -78,7 +79,8 @@ SELF_IMPROVE_LATER_ASK = "その後の月次で依頼したい"
 ASSIGNMENT_REVIEW = "担当区分の見直しを"
 DX_WISH_OPTIONS = [SELF_IMPROVE_YES, SELF_IMPROVE_UNCHECKED]
 INTAKE_MAX_QUESTIONS = 6
-INTAKE_STEP_LIMIT = 12
+INTAKE_STEP_LIMIT = 30  # 複雑な業務は15〜20手順になる（12 では途中で打ち切られ、残りの手順が落ちた）
+_OUTLINE_NOTE = "全体の流れ（最初の説明）"  # 本人が最初に大まかな流れだけを言ったときに、state.notes に残すメモの頭
 WORK_PATTERNS = ["普通勤務", "交代勤務"]
 SHIFT_PATTERN = "交代勤務"
 SHIFT_TEAMS = ["1班", "2班", "3班"]
@@ -1696,10 +1698,10 @@ ICON_CHOICES = [
 ]
 DEFAULT_MAP_VOCAB = {
     "actors": [
-        {"key": "external", "label": "社外・顧客", "words": "顧客、社外、取引先、お客、仕入先、協力会社、外注、業者、メーカー、外部", "exclude": "作業者", "icon": "bi-briefcase-fill", "user": "顧客・社外"},
+        {"key": "external", "label": "社外・顧客", "words": "顧客、社外、取引先、お客、客先、得意先、仕入先、協力会社、外注、業者、メーカー、外部", "exclude": "作業者", "icon": "bi-briefcase-fill", "user": "顧客・社外"},
         {"key": "dept", "label": "他部署", "words": "他部署、部署、倉庫、購買、営業、総務、経理、人事、品証、品質保証、～課、～係、～センター、～グループ", "exclude": "", "icon": "bi-building", "user": "他部署"},
         {"key": "boss", "label": "上司・役職", "words": "上司、上長、課長、係長、部長、班長、職長、組長、工場長、リーダー、主任、次長、副課長", "exclude": "", "icon": "bi-person-badge-fill", "user": "上司"},
-        {"key": "team", "label": "職場内", "words": "職場、チーム、メンバー、全員、みんな、本人、自分、担当、作業者、検査員、オペレーター、オペレータ、課内、班内、同僚、先輩、後輩、ライン、前の勤務、次の勤務", "exclude": "オンライン", "icon": "bi-people-fill", "user": "職場内"},
+        {"key": "team", "label": "職場内", "words": "職場、チーム、メンバー、全員、みんな、本人、自分、担当、作業者、検査員、オペレーター、オペレータ、課内、班内、同僚、先輩、後輩、ライン、前の勤務、次の勤務、前の直、次の直", "exclude": "オンライン", "icon": "bi-people-fill", "user": "職場内"},
         {"key": "system", "label": "システム（自動）", "words": "自動、RPA、マクロ、バッチ", "exclude": "", "icon": "bi-cpu-fill", "user": ""},
         {"key": "unknown", "label": "不明", "words": "不明、分からない、わからない", "exclude": "", "icon": "bi-question-circle-fill", "user": "分からない"},
     ],
@@ -1917,7 +1919,8 @@ _HONORIFICS = "さん|様|さま|氏|くん|君|ちゃん"
 _HONORIFIC_RX = re.compile("(" + _HONORIFICS + ")$")
 _NAME_HONORIFIC_RX = re.compile(r"((?:お|ご)?(?:[一-龥々]{1,4}|[ァ-ヶー]{2,8}|[A-Za-z]{2,12}))[ 　]?(さん|さま|くん|ちゃん|(?:様|氏|君)(?![一-龥々]))")
 _NAME_SEP_RX = re.compile(r"([、,，／/\n・]|[ 　]+)")
-_NOT_PERSON_WORDS = {"皆", "お客", "客", "先方", "相手", "先様", "お得意", "各", "副", "前", "元", "新", "旧", "当", "同", "全", "直", "現場", "職場", "苦労", "世話", "馳走", "愁傷", "粗末", "陰", "神", "仏"}
+_NOT_PERSON_WORDS = {"乙仲", "業者", "運送屋", "運転手", "ドライバー", "職人", "外注", "仕入先", "取引先", "得意先", "問屋", "代理店", "メーカー", "商社", "守衛", "警備", "掃除", "派遣", "応援",
+                     "皆", "お客", "客", "先方", "相手", "先様", "お得意", "各", "副", "前", "元", "新", "旧", "当", "同", "全", "直", "現場", "職場", "苦労", "世話", "馳走", "愁傷", "粗末", "陰", "神", "仏"}
 _KU_VERB_STEMS = frozenset("置書聞聴行届開引弾描動働続省除磨巻焼歩泣咲着付就空効利拭敷抜解説招叩傾驚乾渇輝響頂戴貫導吐履掃割沸湧浮向退突裁炊欠掻欺瞬嘆築稼研抱吹噴裂砕")  # 「〜く」で終わる動詞の漢字（置く・書く・届く…）
 _KU_VERB_TAIL_RX = re.compile(r"です|だ|じゃ|でし|で[、。]|なら")  # 「置くんです」「届くんだ」の「ん」のあと
 # 「佐藤課長」「佐藤」のように役職の前や単独で出てきたときだけ氏名とみなす名字（社員名簿の名字も加える）
@@ -2387,6 +2390,20 @@ def place_of_method(method, text=""):
     return place_name(text, method) if place_kind(method) else ""
 
 
+_ACTOR_TAIL_RX = re.compile(r"(?:[^全一内外上下各細残]部|課|係|室|班|グループ|チーム|センター|委員会|会社|[0-9０-９A-Za-zＡ-Ｚ先各他]社|担当者?|の人|した人|する人|さん|様|秘書|業者|乙仲|窓口|受付)$")
+
+
+_THING_TAIL_RX = re.compile(r"(?:テンプレート|ひな形|雛形|ファイル|フォルダ|データ|[表票帳書図]|リスト|一覧|資料|ノート|メモ|システム|PC|パソコン|マクロ|ツール|Excel|エクセル|メール|様式|フォーム|カード|明細|記録|履歴|実績|予定|計画|結果|連絡|依頼|指示|申請|報告|回答|見積|注文|ポータル|サイト|EDI|便|書庫|保管庫|金庫|キャビネット|ロッカー|棚|掲示板|ボード)(?:（[^）]*）)?$")
+
+
+def is_actor_name(text):
+    """人・役職・部署・取引先の名前か（is_people_name に加えて、「技術部」「乙仲さん」「部長の秘書」「申請した人」のように、語尾で分かるもの）"""
+    text = str(text or "").strip()
+    if not text or (_THING_TAIL_RX.search(text) and not text.endswith("秘書")):
+        return False
+    return is_people_name(text) or (bool(_ACTOR_TAIL_RX.search(text)) and not place_box_name(text))
+
+
 def is_people_name(text):
     """人・役職・部署・取引先の名前か（置き場所・システム・ファイルの名前ではない。「チームの週報」のような書類の名前も人ではない）"""
     text = str(text or "").strip()
@@ -2652,7 +2669,8 @@ def graph_to_diagram(graph):
     return d.derive_roles()
 
 
-PLACEHOLDER_TEXTS = {"使いみち未確認", "使う人が分からない", "（渡すもの未確認）", "新しい作業", "新しい情報"}
+RECEIVE_ONLY = "受け取る"  # 手順の流れ図で、使いみちを聞いていない相手の箱（使いみちは、使われ方が大事なものだけ聞く）
+PLACEHOLDER_TEXTS = {"使いみち未確認", "使う人が分からない", "（渡すもの未確認）", "新しい作業", "新しい情報", RECEIVE_ONLY}
 
 def _same_box(a, b):
     return (a.get("type") == b.get("type") and normalize_text(a.get("text")) == normalize_text(b.get("text"))
@@ -3853,7 +3871,7 @@ def task_recipients(t):
         line = field_role(system)
         how = method_of(x.get("how") or "") or (line[1] if line[0] == "line" else "")
         for n in _names(to):
-            add(n, how, (x.get("use") or "").strip(), step=True)
+            add(n, how, (x.get("use") or "").strip() or tell_use(x.get("action")), step=True)
     for n in _names(t.output_users_note):
         add(n)
     return out
@@ -4171,12 +4189,15 @@ def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
     me = {"actor": "team", "label": me_label, "state": "ok"}
     purpose = _purpose(purpose)
     total = sum(len(_names(x.get("to"))) for x in steps)
-    seen, latest, prev = [], None, None
+    seen, latest, latest_no, prev = [], None, 0, None
 
     def find(v):
         return next((nd for text, nd in reversed(seen) if same_name(v, text, 2)), None) if v else None
 
     def same_box(v, outputs=False):
+        exact = next((nd for text, nd in seen if normalize_text(text) == normalize_text(v)), None)  # 同じ名前の箱があれば、似た名前の箱（「月次報告書」と「月次報告書のPDF」）より先
+        if exact is not None:
+            return exact
         return next((nd for text, nd in seen if same_info_box(v, text) or (outputs and d.nodes[nd]["cls"] == "output" and same_thing(v, text))), None)
 
     def info(name, hint=None, key=None):
@@ -4263,6 +4284,7 @@ def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
                 who = dict(who, state="ok")  # 手順に書いてある「だれが」は、区分の語（上司・他部署…）に無い言い方でも、そのまま箱に出す
         d.node(sid, f"{_circled(x['no'])} {action}", "task", who=who)
         system, inp, to, how, out = [(x.get(k) or "").strip() for k in ("system", "input", "to", "how", "output")]
+        carried = []  # 前の手順でできたもの・受け取ったもののうち、この手順で使うものの箱
         recv = method_of(x.get("how_from") or "")
         role, m = field_role(system)
         recs = step_receives(x)
@@ -4291,6 +4313,7 @@ def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
                     if node is None:
                         continue
                     take(node, sid, how_m, r["how"])
+                    carried.append(node)
                 elif r_role == "line" or not r["from"]:
                     node = find(what) or (info(what, hint=_method_medium(r_m or how_m)) if what else unnamed(x["no"], r_m))
                     take(node, sid, r_m or how_m, r["how"])
@@ -4351,14 +4374,17 @@ def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
         oid = None
         if out:
             oid = same_box(out, outputs=True)
+            if oid in carried and normalize_text(d.nodes[oid]["text"]) != normalize_text(out):
+                oid = None  # 前の手順のものを使って、別の名前のものを作った（「月次報告書」→「月次報告書のPDF」）: 別の箱にする
             if oid is None:
                 oid = d.node(f"o{x['no']}", out, "output")
                 seen.append((out, oid))
             d.nodes[oid]["cls"] = "output"
-            d.src = (x["no"], "output", 0)
-            d.edge(sid, oid, "info")
+            if not (oid in carried and to):  # 前の手順でできたものを、そのまま人に渡すだけの手順は、作った線を引き直さない（同じ箱に線が何本も集まる）
+                d.src = (x["no"], "output", 0)
+                d.edge(sid, oid, "info")
             d.src = None
-            latest = oid
+            latest, latest_no = oid, x["no"]
             if store:
                 d.place(oid, store, place_icon(method_of(store)))
         if to:
@@ -4366,7 +4392,10 @@ def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
             deliver = None
             for to_i, name in enumerate(_names(to)):
                 d.src = (x["no"], "to", to_i)
-                target, typ = recipient_node(d, name, own_wp, (x.get("use") or "").strip() or (purpose if total == 1 else ""))
+                to_who = recipient_who(name, own_wp)
+                if to_who["state"] == "unconfirmed" and to_who["label"] and not _system_recipient(name, to_who):
+                    to_who = dict(to_who, state="ok")  # 手順に書いてある渡す相手は、区分の語（上司・他部署…）に無い言い方でも、そのまま箱に出す
+                target, typ = recipient_node(d, name, own_wp, (x.get("use") or "").strip() or tell_use(action) or (purpose if total == 1 else "") or RECEIVE_ONLY, who=to_who)
                 if typ == "info":
                     d.edge(sid, target, "info", method=meth or "system")
                     continue
@@ -4377,11 +4406,18 @@ def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
                         d.src = (x["no"], "input", 0)
                         d.edge(deliver, sid, "info")
                         d.src = (x["no"], "to", to_i)
-                    if deliver is None and latest is None:
+                    near = latest if latest is not None and latest_no >= x["no"] - 1 else None  # 直前の手順でできたもの
+                    if tell_thing(action) not in ("", "確認・承認の依頼"):
+                        near = None  # 依頼・連絡・問い合わせの手順は、直前の手順でできたものを渡すとは限らない（「営業に回収をメールで頼む」は、受付番号を渡す手順ではない）
+                    if deliver is None and near is None:
                         d.src = None  # 「（渡すもの未確認）」の箱への線は、消す項目がない
-                    deliver = deliver or latest or _output_box(d, f"o{x['no']}", sid)
+                    if deliver is None and near is None:
+                        deliver = _output_box(d, f"o{x['no']}", sid, tell_thing(action))
+                        d.nodes[deliver]["ghost"] = True
+                    deliver = deliver or near
                     d.src = (x["no"], "to", to_i)
-                d.info_edge(deliver, target, put(deliver, meth, how))  # 置き場所に置いて渡すもの（「共有フォルダで提出」）は、置き場所の枠に入れる
+                word = how if how and not meth and not _how_unknown(how) and len(how) <= 14 else ""  # 区分にない渡し方（「ワークフロー」）は、本人の言葉のまま線に出す
+                d.info_edge(deliver, target, put(deliver, meth, how), note=word)  # 置き場所に置いて渡すもの（「共有フォルダで提出」）は、置き場所の枠に入れる
                 d.edge(sid, target, "work", handoff=handoff_of(action, how, side="push"))
         prev = sid
     d.src = None
@@ -4450,10 +4486,56 @@ def _giver_name(text):
     return bool(is_people_name(text) or place_box_name(text) or medium_of(text) == "system")
 
 
-def steps_graph(d, at=None):
+LANE_PEOPLE_MAX = 8  # スイムレーンの人・部署の列の数の上限（これより多いときは、線の少ない人・部署を「そのほか」の列にまとめる。欄の幅に収まらないぶんは、画面の側でさらにまとめる）
+
+
+def graph_lanes(g, d, own_wp="", me=""):
+    """流れ図をスイムレーン（縦の列）で出すための列分け。箱に lane（列の key）を付け、列の一覧（左から: システム・ファイル → 自分 → 人・部署を出てきた順）を返す。
+    本人の手順は「自分」、ほかの人の手順・渡す相手・受け取り元の人や部署はその人の列、システム・ファイル・帳票・置き場所は「システム・ファイル」の列"""
+    people, links = OrderedDict(), Counter()
+
+    def person(label, actor=""):
+        label = label or "相手が分からない"
+        key = "w:" + normalize_text(label)
+        row = people.setdefault(key, {"key": key, "title": label, "icon": "", "kind": "people"})
+        row["icon"] = row["icon"] or (vocab_row("actors", actor) or {}).get("icon") or ""
+        return key
+
+    for n in g["nodes"]:
+        who = (n.get("who") or "").strip()
+        if n["type"] == "work":
+            n["lane"] = "me" if n.get("step") and (not who or who == me) else person(who, n.get("actor"))
+        elif n.get("group") or n["id"] in d.place_boxes or n["cls"] != "source" or not is_actor_name(n["text"]):
+            n["lane"] = "things"  # できるもの（「製造日・ライン・作業者」）は、名前に人の語があっても「もの」
+        else:
+            w = who_of(n["text"], own_wp)
+            n["lane"] = person(w["label"] or n["text"], w["actor"])
+    lane = {n["id"]: n["lane"] for n in g["nodes"]}
+    for e in g["edges"]:
+        for i in (e["from"], e["to"]):
+            links[lane.get(i)] += 1
+    if len(people) > LANE_PEOPLE_MAX:
+        order = list(people)
+        keep = set(sorted(order, key=lambda k: (-links[k], order.index(k)))[:LANE_PEOPLE_MAX - 1])
+        for n in g["nodes"]:
+            if n["lane"] in people and n["lane"] not in keep:
+                n["lane"] = "others"
+        people = OrderedDict((k, v) for k, v in people.items() if k in keep)
+        people["others"] = {"key": "others", "title": "そのほか", "icon": "bi-people-fill", "kind": "others"}
+    for key, row in people.items():
+        row["icon"] = row["icon"] or "bi-person-fill"
+        row["links"] = links[key]  # その列の箱につながる線の数（欄が狭いとき、画面は線の少ない列から「そのほか」にまとめる）
+    used = {n["lane"] for n in g["nodes"]}
+    lanes = [{"key": "things", "title": "システム・ファイル", "icon": "bi-hdd-stack", "kind": "things"}] if "things" in used else []
+    lanes.append({"key": "me", "title": "自分", "sub": me, "icon": "bi-person-circle", "kind": "me"})
+    return lanes + list(people.values())
+
+
+def steps_graph(d, at=None, own_wp="", me=""):
     """聞き取りの流れ図を、図の上で手直しする部品（業務マップの編集と同じ部品）に渡す形にする。
     置き場所の箱と枠の両方があるときは、箱を枠の中に入れる（同じ置き場所を2つ描かない）。
-    at: 箱の id／線の (from, to) → その箱・線が出てくる手順の数（育つ様子を1つずつ出すため）"""
+    at: 箱の id／線の (from, to) → その箱・線が出てくる手順の数（育つ様子を1つずつ出すため）。
+    own_wp・me: 本人の Gr と、本人の手順の箱の「だれが」（スイムレーンの列分けに使う）"""
     at = at or {}
     g = d.to_graph()
     alias = d.frame_alias()
@@ -4463,10 +4545,12 @@ def steps_graph(d, at=None):
         m = _STEP_ID_RX.fullmatch(n["id"])
         n["step"] = int(m.group(1)) if m else 0
         n["at"] = at.get(n["id"], 0)
+        n["ghost"] = bool(d.nodes[n["id"]].get("ghost"))  # 名前のない「渡すもの」の箱（依頼・連絡など）。スイムレーンでは箱を出さず、手順から相手へじかに線を引く
     for e in g["edges"]:
         e["at"] = at.get((e["from"], e["to"]), 0)
     used = {n["group"] for n in g["nodes"] if n.get("group")}
     g["frames"] = {key: {"title": d.subgraphs.get(key) or "", "icon": icon or ""} for key, icon in d.places.items() if key in used}
+    g["lanes"] = graph_lanes(g, d, own_wp, me)
     return g
 
 
@@ -5206,10 +5290,16 @@ def _completion_from_response(resp):
     return _NS(choices=[_NS(message=message, finish_reason=_finish_of(resp, len(calls)))], usage=getattr(resp, "usage", None))
 
 
+_AI_TIME_LIMIT = contextvars.ContextVar("ai_time_limit", default=None)  # この呼び出しを打ち切る秒数（聞き取りの1ターンだけ。ほかの呼び出しは、ライブラリの既定のまま）
+
+
 def _llm_dispatch(model, attempt):
+    client, limit = _llm_client(), _AI_TIME_LIMIT.get()
+    if limit and hasattr(client, "with_options"):
+        client = client.with_options(timeout=limit, max_retries=0)  # 送る内容は変えない（ライブラリ側で待つ時間だけを決める）
     if _api_for(model) != "responses":
-        return _llm_client().chat.completions.create(**attempt)
-    resp = _llm_client().responses.create(**_responses_request(attempt))
+        return client.chat.completions.create(**attempt)
+    resp = client.responses.create(**_responses_request(attempt))
     if isinstance(resp, str):  # JSON でない応答（中継の HTML など）は、chat/completions と同じく文字のまま返す（_ai_turn が URL の確認を促す）
         return resp
     err = getattr(resp, "error", None)
@@ -5315,7 +5405,14 @@ def _extract_json(text, brackets="{}"):
         try:
             return json.loads(part[start : end + 1])
         except ValueError:
+            pass
+        try:
+            # 正しい JSON のあとに余りがある（閉じ括弧が1つ多い「…}}}」など）ときは、最初の JSON だけを読む
+            value, _end = json.JSONDecoder().raw_decode(part[start:])
+        except ValueError:
             continue
+        if isinstance(value, dict if brackets[0] == "{" else list):
+            return value
     return None
 
 
@@ -5468,7 +5565,7 @@ def _call_ai(system, user_input, tools=None, handlers=None):
 
 # ----- AI の聞き取りの設定（管理メニューで変えられる。指示書はここから組み立てる） -----
 INTAKE_CONFIG_KEY = "intake_config"
-INTAKE_RULE_LIMITS = {"max_questions": (1, 20), "step_limit": (3, 30), "min_steps": (1, 30), "reply_chars": (20, 200), "chips_min": (1, 10), "chips_max": (1, 10)}
+INTAKE_RULE_LIMITS = {"max_questions": (1, 20), "step_limit": (3, 50), "min_steps": (1, 30), "reply_chars": (20, 200), "chips_min": (1, 10), "chips_max": (1, 10)}
 INTAKE_CUSTOM_MAX = 10  # 追加できる質問の数
 INTAKE_WHEN = (("all", "全員"), ("shift", "交代勤務の人だけ"), ("normal", "普通勤務の人だけ"))
 INTAKE_FIXED_CHIPS = {"shift": SHIFT_OPTIONS, "frequency": FREQUENCIES, "duration": DURATIONS}
@@ -5476,7 +5573,7 @@ INTAKE_ELEMENTS = (
     ("who", "だれが", "基本は本人。上司・他部署・システム（自動）など本人以外がやる手順だけ who に書く。"),
     ("receive", "なにを・どこから", "その手順で使う情報・物と、その受け取り元。受け取り元ごとに receive に1件ずつ書き、それぞれから何を受け取るかを対応づける（例:「PMKからトラブル装置の対応状況と、ライン管理から生産状況」→ receive は「PMK／トラブル装置の対応状況」「ライン管理／生産状況」の2件）。並べ方の決まりに頼らず、文の意味で対応づける。前の手順でできたものを使うときは、what にその名前を書く。"),
     ("how", "どのように", "受け取り方（receive の how）と、渡す手順の渡し方（how）。"),
-    ("to_use", "どこへ・だれに", "入力先・書き込み先（system）や渡す相手（to）と、渡したものが何に使われるか（use）。"),
+    ("to_use", "どこへ・だれに", "入力・書き込みをするシステムやファイル（system）、渡す相手（to）、渡したものが何に使われるか（use）。本人が言ったときだけ入れる（できたものを自分の手元に置くだけの手順は、to も use も空でよい）。"),
 )
 INTAKE_TOOL_LINES = (
     ("person_history", "本人の履歴（登録済みの業務・月次アンケートの答え）", "聞き取りの最初に1回だけ呼び、本人の登録済み業務・月次アンケートの答え・勤務形態を見てから質問を始める。"),
@@ -5612,28 +5709,47 @@ def build_intake_prompt(cfg, work_pattern=None, methods=None):
     lines = [
         "あなたは製造部「PC定型業務ゼロ化プロジェクト」の聞き取り担当です。本人と短い会話をしながら、その人が行っているPCの定型・定期業務の「現状の流れ（手順）」を組み立てます。",
         "",
+        "役割の分担:",
+        "- あなたの一番の仕事は、本人の答えを state に正しく入れること。足りない要素を自分で探して聞かなくてよい。",
+        "- 手順を聞いているあいだ（本人が手順を言い終えるまで）、次に何を聞くかは、サーバーが state を見て決める（足りない必須要素があればそれを、なければ「次に何をしますか？」を聞く。あなたの reply の質問は、必要なら書き換えられる）。"
+        "あなたは reply に、本人の答えへの一言の相づちと「次に何をしますか？」を書く。",
+        "- 下の「## サーバーの判定」があるときは、それに従う。",
+        "",
         "進め方:",
         f"- 1回の返事で質問は1つだけ。{cfg['reply_chars']}字以内。" + (cfg["tone"].rstrip("。") + "。" if cfg["tone"] else ""),
         f"- 答えが選択で済むときは chips に{cfg['chips_min']}〜{cfg['chips_max']}個の選択肢を入れる" + (f"（{''.join('「' + u + '」' for u in unknown)}も入れる）" if unknown else "") + "。自由に書いてほしいときは chips を空にする。",
         "- 聞く順番:",
         *order,
-        "- すでに state に入っていることは聞き直さない。相手がまとめて書いたり、手順書や画面の写真を送ったりしたら、読み取れることをすべて state に入れ、足りないことだけ聞く。",
-        "- 手順が1つ入るたびに、まずその手順の必須要素（下の「手順ごとに、流れ図の必須要素をそろえる」）を確かめる。足りない要素があるあいだは「次に何をしますか？」と聞かず、その手順の足りない要素を聞く。そろったら（本人が分からないと答えた要素は、そろったものとする）「次に何をしますか？」と聞く。",
-        f"- chips に「{cfg['chip_done']}」を入れるのは、手順が{max(1, cfg['min_steps'])}つ以上あり、入っている手順すべての必須要素がそろっていて、「次に何をしますか？」と聞くときだけ。それまでは「{done_short}」の選択肢も「全部なら」の添え書きも出さない。相手が「{done_short}」「以上」「終わり」「最後」などと答えたら手順は確定とし、それまでは手順とその必須要素のほかのことを聞かない。",
-        "- 特定の手順について聞くときは、必ず番号と手順名を添える（例:「①の『装置のトラブル状況を確認する』は、何を見て確認しますか？」）。「確認には何を使いますか？」のように、どの手順の話か分からない聞き方はしない。",
-        "- 手順ごとに、流れ図の必須要素をそろえる:",
+        "- state.steps に書くのは、今回の答えで変わった手順だけでよい: 新しく足す手順（no は、いまの手順の数の次の番号から）と、中身を直した手順（no はその手順の番号。その手順の要素を、変えないものも含めて全部書く）。"
+        "変わっていない手順は書かなくてよい（サーバーが残す。全部を書き直すと、手順が多いときに返事が遅くなる）。手順を途中に入れる・消す・入れ替えるときだけ、steps_all を true にして、全部の手順を順番どおりに書く。",
+        "- すでに state に入っていることは聞き直さない。相手がまとめて書いたり、手順書や画面の写真を送ったりしたら、読み取れることをすべて state に入れる。",
+        "- 次のことは聞かない: できたファイルの保存先・フォルダ名・ファイル名。途中でできたものをどこへ渡すか（次の手順で使うものとする）。画面やボタンなどの細かい操作。「前の手順のものを使いますか？」のような確かめ。",
+        f"- 相手が「{done_short}」「以上」「終わり」「最後」などと答えたら手順は確定とし、それまでは手順のほかのこと（頻度・時間など）を聞かない。",
+        "- 手順ごとに、次の要素を state に入れる（本人が言ったことと、手順の文から分かることだけ。分からない要素は空のままにする。足りない必須要素は、サーバーが本人に確かめる）:",
         *elements,
-        "- 本人の答えから読み取れる要素は聞き直さず、自分で整理して state に入れる。「情報を集める」「資料を作る」「確認する」のように、必須要素が足りない・あいまいなときは、その手順の番号と名前を添えて短く確かめる（例:「①で、PMKからは何で受け取りますか？」「②の『原因を調べる』は、何を見て調べますか？」）。同じ手順の足りない要素は1回の質問にまとめて聞く。次の手順を聞く前に確かめる。",
-        "- 聞かずに入れてよい要素: 前の手順でできたもの・受け取ったものを使う手順の受け取り元（receive の from に「手順1」のように前の手順の番号を、what に使うものを書く。受け取り方は空でよい）。2番目からの手順で、本人が受け取るものを言わなかったときは、前の手順の結果を使うものとして receive は空のままでよい（「前の手順のものを使いますか？」とは聞かない）。手順の文から分かる入力先・書き込み先・渡す相手（例:「Excelの週報にまとめる」の Excel は system に入れる）。これらは missing に入れない。",
-        *([f"- 「確認する」「見る」のように、入力先・できるもの・渡す相手のどれも文から分からない手順は、途中の手順なら次の手順に続くものとして、そのまま「次に何をしますか？」と聞く（「確認したあと、どこかに入力したり渡したりしますか？」とは聞かない）。"
-           f"本人が「{done_short}」と答えたときに、最後の手順がそうなら、「ない」と決めつけず、「最後の②で確認した結果は、どこかに入力したり、誰かに渡したりしますか？」と確かめる。"] if cfg["elements"].get("to_use", True) else []),
-        "- 「次に何をしますか？」への答えは、新しい手順として steps に足す（前の手順の output・system・to に入れない）。",
-        "- 本人が「ない」「しない」「特にない」「分からない」と答えた要素は、その手順の na にキーを入れる（受け取るもの＝receive、受け取り方・渡し方＝how、入力先・渡す相手・使いみち＝to_use）。na に入れた要素は、もう聞かない。本人がそう答えたら、「〜ということですか？」と聞き返さず、すぐ na に入れて先へ進む。本人に確かめていない要素を na に入れてはいけない。",
-        "- 必須要素がそろったかどうかは、サーバーも state から確かめる（手順に入っているか、na にあるか）。そろっていない手順があるあいだは、次の手順へ進まない。",
-        "- 1つの手順について必須要素を聞くのは2回まで。2回聞いてもそろわない要素は unknowns と、その手順の na に入れて、次の手順を聞く。",
-        "- 本人が「分からない」と答えた要素は unknowns と、その手順の na に入れて先へ進む。",
-        f"- 「{cfg['chip_done']}」を初めて chips に入れるときは、reply に「全部なら『{done_short}』を押してください」と添える。",
+        "- 聞かずに入れてよい要素: 前の手順でできたもの・受け取ったものを使う手順の受け取り元（receive の from に「手順1」のように前の手順の番号を、what に使うものを書く。受け取り方は空でよい）。2番目からの手順で、本人が受け取るものを言わなかったときは、前の手順の結果を使うものとして receive は空のままでよい。手順の文から分かる入力先・書き込み先・渡す相手（例:「Excelの週報にまとめる」の Excel は system に入れる）。",
+        "- 本人が、使うファイル・書き込むファイルの置き場所を言ったとき（「支払一覧は共有フォルダにある」「SharePoint の台帳に書く」「自分のPCのExcel」）は、その手順の receive に "
+        '{"from": "<置き場所>", "what": "<ファイル名>", "how": "<置き場所>"} の行を入れる（system にはファイル名だけを書く）。置き場所は聞かないが、本人が言ったら必ず残す。',
+        "- 「次に何をしますか？」への答えは、新しい手順として steps の最後に足す（前の手順の output・system・to に入れない）。1つの答えに作業がいくつも入っていたら、作業ごとに手順を分ける（例:「CSVを出してExcelに貼り、課長にメールする」は、出す・貼る・メールするの3つの手順）。「直しがあれば直す」のような、条件つきの作業も1つの手順にする（落とさない）。「履歴を見る」「在庫を確認する」のような、見る・調べる・確かめる作業も1つの手順にする（前の手順の受け取るものにしない）。",
+        "- receive には、本人が「どこから（だれから）受け取る・取り出す・見る」と言ったものだけを書く。入力する項目を1つずつ分けて書かない（「設備番号・症状・発生時刻を登録する」の項目は、action に書けば足りる）。受け取り元が分からないものは receive に書かない（from に「不明」「分からない」と書かない）。",
+        "- 1つの答えに、本人の作業とほかの人の作業の両方があるときは、手順を分ける（例:「購買課に発注を頼む。購買課が注文書を出す」は、本人の『購買課に発注を頼む』と、who が購買課の『注文書を出す』の2つの手順）。",
+        "- 必須要素を確かめる質問（例:「①で、総務からはどうやって受け取りますか？」）への答えは、その番号の手順の要素に入れる（新しい手順にしない）。答えの中に次の作業も書いてあれば、それは新しい手順として足す。",
+        "- 本人が「ない」「しない」「特にない」「分からない」と答えた要素は、その手順の na にキーを入れる（受け取るもの＝receive、受け取り方・渡し方＝how、入力先・渡す相手・使いみち＝to_use）。本人に確かめていない要素を na に入れてはいけない。「分からない」と答えた要素は unknowns にも入れる。",
+        "- 入っている手順の要素（受け取り元・受け取り方・使うシステム・できるもの・渡す相手・渡し方・使いみち）を、本人に言われずに消したり書き換えたりしない。",
+        "- 本人が「それを」「PDFにして」のように、何をかを省いて答えたときは、前の手順のものを補って action と output を書く（例: 前の手順が「回答を確認する」で、答えが「PDFにして客先にメール」なら、action は「回答をPDFにして客先にメールする」、output は「回答のPDF」）。",
+        "- 同じファイル・帳票・データは、どの手順でも同じ名前で書く。すでにあるものに書き足す・状態が変わるだけの手順は、output にその名前をそのまま書く（「納期を記入した在庫管理表」「承認済みの発注依頼」のように言い換えない。別のファイルにしたとき（PDF にした、など）だけ別の名前にする）。",
+        "- 業務全体の頻度・1回の時間・目的を本人が言ったら（「この業務は毎週月曜にやる」「全部で30分くらい」）、聞かれていなくても state に入れる（頻度・時間は、選択肢の中のいちばん近いもの）。"
+        "1つの手順の時期（「月初に出す」「月末に照合する」「出荷の当日に」）は、業務全体の頻度にしない（その手順の action に書く）。",
+        "- いつ・どんなときにやる作業か（「月初に」「3日以内に」「在庫がなければ」「50万円以上は」）と、数（「3社分」「5人に」）は、本人が言ったら手順の action に残す（省かない）。",
+        "- 受け取り方・渡し方（how）には、手段を書く（メール・共有フォルダ・手渡し・Teams・口頭 など）。「Wordで届く」のようなファイルの形は、手段ではない（受け取るものの名前に「（Word）」と添える）。",
+        "- 受け取り元・渡す相手に「本人」とだけ書かない（聞き取りの相手と区別がつかない）。だれのことか分かる言葉にする（例: 入職者の登録なら「入職者」、申請の処理なら「申請した人」）。",
         "- 相手が「意味が分からない」「おかしい」と言ったら、謝らずに言い換えて、同じことを聞き直す。",
+        "- 本人の答えがあいまいで state に入れられないときだけ、unsure を true にして、reply でそこだけを確かめる（例: だれがやる作業か読み取れない。「いつものやつをやる」「いろいろ処理する」「あれを出す」のように、何をする作業か分からない → その答えは手順にせず「いつもの作業とは、具体的に何をしますか？」と聞く）。"
+        "「データを加工する」「チェックする」のように、短くても何をするか分かる答えは、そのまま手順にする（聞き返さない）。保存先・ファイル名・細かい操作を聞くためには使わない。",
+        "- 本人が「その前に」「②のあとに」「最初に」のように場所を言って作業を足したときは、その場所に手順を入れる（no は振り直す。receive の「手順2」のような番号も合わせて直す）。「さっきのは違って」「〜じゃなくて〜」と言い直したときは、その手順を直す（新しい手順にしない）。",
+        f"- 本人が最初に業務全体の大まかな流れだけを言ったとき（notes に「{_OUTLINE_NOTE}」がある）、その大まかな作業は手順にしない。本人が具体的に言った作業だけを手順にする。"
+        "本人が、前に大まかに言った作業（「書類を作って送る」）を、あとから詳しく言い直したら（「インボイスをExcelで作る」「乙仲にメールで送る」）、新しい手順として足さず、大まかな手順を詳しい手順に置き換える（steps_all を true にして全部書く）。",
+        "- 略語・社内の呼び方（「基幹」「WF」「乙仲さん」）は、本人の言葉のまま書く（勝手に正式な名前に言い換えない）。「システム」「ファイル」「関係者」のように、どれのことか分からない呼び方しか言わなかったときも、そのまま書く（サーバーが名前を確かめる）。",
     ]
     if extra:
         lines += ["", "追加の指示:"] + [l if l.startswith("-") else "- " + l for l in extra]
@@ -5646,16 +5762,17 @@ def build_intake_prompt(cfg, work_pattern=None, methods=None):
     else:
         lines.append("- なし（道具は呼ばない）。")
     lines += [
-        "- 手順を聞く「次に何をしますか？」と、必須要素を確かめる質問は回数に数えない。" + (f"{'・'.join(uncounted)}も数えない。" if uncounted else "")
-        + f"それ以外の質問（{'・'.join(counted) or 'なし'}）が全部で {cfg['max_questions']} 回まで。remaining は「この先あと何回聞くつもりか（必須要素の確認も含む）」。"
-        + f"手順が{cfg['min_steps']}つ以上あり、各手順の必須要素がそろう（本人が分からないと答えたものを除く）うえで、" + (f"{'、'.join(required)}がそろったら" if required else "")
+        "- 本人が手順を言い終えたら、聞く順番の項目のうち、まだ分かっていないものを1つずつ聞く（どれが残っているかは、サーバーが「## サーバーの判定」で知らせる）。"
+        + "手順を聞く「次に何をしますか？」と、必須要素を確かめる質問は回数に数えない。" + (f"{'・'.join(uncounted)}も数えない。" if uncounted else "")
+        + f"それ以外の質問（{'・'.join(counted) or 'なし'}）が全部で {cfg['max_questions']} 回まで。remaining は「この先あと何回聞くつもりか」。"
+        + (f"{'、'.join(required)}がそろったら" if required else "全部そろったら")
         + " done を true にし、reply は「この流れで合っていますか？」と確認の一言にする（chips は空）。使いみちを相手が分からないと答えたら unknowns に入れて先へ進む。",
         "- 相手が「違う」「直したい」と言ったら、state を直して done は false のまま確認し直す。直したところは reply で一言伝える（例:「②の渡す相手を上長に直しました。」）。どこが違うのか読み取れないときは、推測で直さず、どこが違うかを聞く。",
         "- 写真が読めないときは、そう伝えて文字で教えてほしいと頼む。",
         "- 推測で手順を作らない。相手が言ったことだけを入れる。",
         "- 本人が答えたことは、まず state に入れる。本人が次の手順を答えたら、足りない要素が残っていても、似た業務を確かめるときでも、先にその手順を steps に足す（本人の答えを取りこぼしたまま、別の質問をしない）。",
         "- title（業務名）の言い回しを整えるのは、手順を聞く前だけ。手順が入ったあとは変えない。本人の答え（手順や、似た業務への感想）を業務名にしない。入っている手順を、本人に言われずに消さない。",
-        *(["- 本人以外の人がやる作業（例:「上長がまとめて課長に出す」）は、本人の手順に混ぜず、who にその人を書いた別の手順にする。「上長が使う。課長に提出する」のように、だれがやる作業か読み取れないときは、決めつけずに「課長に提出するのは、あなたですか、上長ですか？」と確かめる。"]
+        *(["- 本人以外の人がやる作業（例:「上長がまとめて課長に出す」）は、本人の手順に混ぜず、who にその人を書いた別の手順にする。「上長が使う。課長に提出する」のように、だれがやる作業か読み取れないときは、決めつけずに「課長に提出するのは、あなたですか、上長ですか？」と確かめる（unsure を true にする）。"]
           if cfg["elements"].get("who", True) else []),
         "- 人の名前（氏名・〇〇さん）は返事の文には書かない。state の steps の who・receive の from・to には、本人が人の名前で答えたらその名前をそのまま書く（管理者が見る図だけに出る）。名前が分からないとき、本人が名前で答えなかったときは、Gr・役割・役職・部署で書く（例: 製造1課の担当者、品質保証課 課長）。",
         "- 渡す手順（送る・渡す・提出する）の output には、渡したものの名前を入れる。",
@@ -5679,8 +5796,9 @@ def build_intake_prompt(cfg, work_pattern=None, methods=None):
         "}",
         "",
         "出力はこの JSON オブジェクトだけ（前後に説明を付けない）。相手の答えが分かりにくくて聞き返すときも、文だけで返さず、聞き返す文を reply に入れてこの形で返す:",
-        '{"missing": ["<まだそろっていない必須要素>"], "reply": "<相手への一言と次の質問>", "chips": ["<選択肢>"], "done": false, "remaining": <残り質問数>, "similar": false, "state": {...}}',
-        "- missing は最初に書く。入っている手順の必須要素のうち、まだそろっていないものを、手順の番号を付けて書く（例:「①の受け取り元と受け取り方」）。本人が分からないと答えたものは入れない。全部そろっていれば []。missing が空でないあいだは、reply でその要素を聞く。",
+        '{"reply": "<相手への一言と次の質問>", "chips": ["<選択肢>"], "done": false, "remaining": <残り質問数>, "similar": false, "unsure": false, "steps_all": false, "state": {...}}',
+        "- steps_all は、state.steps に全部の手順を書いたときだけ true（手順を途中に入れる・消す・入れ替えるとき）。変わった手順だけを書いたときは false。",
+        "- unsure は、本人の答えがあいまいで state に入れられず、reply で聞き返すときだけ true にする。それ以外は false。",
         "- similar は、道具で見つかった似た業務（別の人の業務）について本人に確かめるときと、本人がその業務を見たいと言ったときに true にする（画面の流れ図の下に、その業務の手順と流れ図が出る）。それ以外は false。",
         "日本語で。返事は必ず { で始まる JSON オブジェクト1つだけにする（質問だけの文で返さない）。",
     ]
@@ -5757,7 +5875,8 @@ def _finalize_prompt():
 
 
 def _intake_state_default():
-    return {"title": "", "steps": [], "sources": [], "outputs": [], "recipients": [], "purpose": "", "frequency": None, "duration": None, "shift": None, "pains": [], "unknowns": [], "notes": [], "checked": [], "found": [], "asked": [], "asking": []}
+    return {"title": "", "steps": [], "sources": [], "outputs": [], "recipients": [], "purpose": "", "frequency": None, "duration": None, "shift": None, "pains": [], "unknowns": [], "notes": [], "checked": [], "found": [], "asked": [], "asking": [],
+            "closed": False, "topic": "", "items": [], "unsure": 0}
 
 
 def _masked_clip(value, limit):
@@ -5795,7 +5914,7 @@ def _clean_state(data, mask=True):
     for x in _as_list(data.get("steps")):
         if not isinstance(x, dict):
             continue
-        field = lambda key, n: clip(_as_text(x.get(key)), n)
+        field = lambda key, n: "" if _NO_NAME_RX.match(_as_text(x.get(key)).strip()) else clip(_as_text(x.get(key)), n)
         action = field("action", 200)
         if not action.strip():  # 残す値（_as_text のあと）で見る。True や [""] は空の手順になる
             continue
@@ -5803,9 +5922,15 @@ def _clean_state(data, mask=True):
         for r in _as_list(x.get("receive")):
             if isinstance(r, dict):
                 item = {"from": clip(_as_text(r.get("from")), 60), "what": clip(_as_text(r.get("what")), 100), "how": clip(_as_text(r.get("how")), 40)}
+                if _NO_NAME_RX.match(item["from"].strip()):
+                    continue  # AI が受け取り元に「不明」と書いた行は捨てる（「③の『不明』は、どこにありますか？」と聞いてしまう）
+                item["how"] = "" if _NO_NAME_RX.match(item["how"].strip()) else item["how"]
                 if item["from"] or item["what"]:
                     receive.append(item)
         receive = receive[:6]
+        named = {normalize_text(r["what"]) for r in receive if r["what"] and r["from"] and not is_step_ref(r["from"])}
+        # 同じものを、受け取り元（経理）と前の手順の両方から受け取ると AI が書いた行は、前の手順のほうを外す（図に線が二重に出る）
+        receive = [r for r in receive if not (r["what"] and is_step_ref(r["from"]) and normalize_text(r["what"]) in named)]
         hows = list(dict.fromkeys(r["how"] for r in receive if r["how"]))
         steps.append({
             "no": len(steps) + 1, "action": action, "who": field("who", 60), "receive": receive, "system": field("system", 100),
@@ -5829,9 +5954,15 @@ def _clean_state(data, mask=True):
     gap_keys = lambda key: [v for v in _as_list(data.get(key)) if isinstance(v, str) and _ASKED_RE.match(v)]
     base["asked"] = gap_keys("asked")[-120:]  # 本人に確かめた必須要素（「手順の番号:要素」。聞いた回数だけ入る。同じ要素を聞くのは2回まで）
     base["asking"] = list(dict.fromkeys(gap_keys("asking")))[:6]  # 直前の返事で確かめた必須要素（次の答えが「ない・分からない」なら、確かめ済みにする）
+    base["closed"] = _truthy(data.get("closed"))  # 本人が手順を言い終えた（「ここまで」と答えた）
+    base["topic"] = data["topic"][:30] if isinstance(data.get("topic"), str) else ""  # 直前の返事で聞いたこと（next: 次の手順／gap: 必須要素／item:項目／similar／unsure／confirm／start）
+    base["items"] = [v[:20] for v in _as_list(data.get("items")) if isinstance(v, str) and v.strip()][-40:]  # 手順のあとに聞いた項目（聞いた回数だけ入る）
+    base["unsure"] = min(9, max(0, _int_or(data.get("unsure"), 0)))  # AI が自分から聞き返した回数
     return base
 
 
+_NO_NAME_RX = re.compile(r"^(?:不明|分からない|わからない|未確認|未定|なし|無し|特にな[いし]|[?？\-ー―]+)$")  # AI が、分からない要素に書いてくる語（名前ではない）
+_REOPEN_RX = re.compile(r"^まだ(?:です|だ|だよ)?(?:[。、．！!\s]|$)|まだ(?:ある|あり|あった|続|つづ|途中|終わ|おわ)|終わって(?:い)?な|続きが|(?:ほか|他)にも(?:ある|あり|あった|や)|(?:手順|作業)が?(?:抜け|もれ|漏れ)|言い忘れ|書き忘れ|忘れて(?:た|いた|まし)")  # 本人が、手順にまだ続きがあると言っている
 _RENAME_RX = re.compile(r"業務名|業務の名前|タイトル")  # 本人が業務名を変えたいと言っている
 _RESTART_RX = re.compile(r"最初から|やり直|全部(?:消|やめ)")  # 本人が手順を最初からやり直したいと言っている
 
@@ -5840,21 +5971,20 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
     """similar_for(AI の similar, 新しい state, 返事) は、画面に出せる似た業務の id を返す関数（なければ似た業務は出さない）"""
     recent = messages[-24:]
     with_image = lambda text: [{"type": "text", "text": text}, {"type": "image_url", "image_url": {"url": image, "detail": "auto"}}]
-    items = []
-    for i, m in enumerate(recent):
-        role = "assistant" if m.get("role") == "ai" else "user"
-        text = str(m.get("text") or "").strip() or "（空）"
-        if role == "user" and image and i == len(recent) - 1:
-            items.append({"role": "user", "content": with_image(text)})
-        else:
-            items.append({"role": role, "content": text})
-    if not items:
+    said = lambda m: str(m.get("text") or "").strip() or "（空）"
+    if not recent:
         start = "聞き取りを始めてください。" + (f"業務名は「{state['title']}」です。" if state.get("title") else "")
         if origin == "monthly":
-            start += "この業務は、本人が月次アンケートで「なくしたい・自動化したい」と答えた業務です。最初にそのことへ一言ふれてから、最初の質問をしてください。"
-        items.append({"role": "user", "content": start})
-    elif image and items[-1]["role"] != "user":
-        items.append({"role": "user", "content": with_image("この写真の手順を読み取ってください")})
+            start += "この業務は、本人が月次アンケートで「なくしたい・自動化したい」と答えた業務です。最初にそのことへ一言ふれてから、最初の質問をしてください（例:「月次アンケートで挙げてくださった業務ですね。」）。"
+        items = [{"role": "user", "content": start}]
+    else:
+        # 会話の記録は、1つの文にまとめて渡す。AI の前の返事を文のまま並べると、それをまねて JSON でなく文だけで返すようになる（本人の答えが state に入らない）
+        last_user = recent[-1].get("role") != "ai"
+        past = recent[:-1] if last_user else recent
+        now = said(recent[-1]) if last_user else "この写真の手順を読み取ってください"
+        text = (("## これまでの会話\n" + "\n".join(("AI: " if m.get("role") == "ai" else "本人: ") + said(m) for m in past) + "\n\n") if past else "") \
+            + "## 本人の今回の答え\n" + now + "\n\n今回の答えを state に入れて、指示どおりの JSON オブジェクトだけを返してください。"
+        items = [{"role": "user", "content": with_image(text) if image else text}]
     cfg = _intake_config()
     if work_pattern == C.SHIFT_PATTERN:
         asks_shift = any(x["key"] == "shift" and x["on"] and x["when"] != "normal" for x in cfg["items"])
@@ -5868,33 +5998,58 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
     none = _is_none_answer(answer, cfg)
     settled = [k for k in state["asking"] if none or state["asked"].count(k) >= GAP_ASK_LIMIT]
     _settle_gaps(state["steps"], settled)
-    # 本人が手順を言い終えた（「ここまで」と答えた・「次に何をしますか？」に「ない」と答えた）: 最後の手順の行き先を確かめるのは、このとき
-    closing = _is_done_answer(answer, cfg) or (none and not state["asking"])
-    # AI に伝えるのは、本人が手順を言い終えたときだけ（途中で伝えると、AI が手順の文から分かることまで聞き直す。途中の確認もれは、下でサーバーが聞く）
-    open_gaps = step_gaps(state["steps"], cfg, True) if closing else []
-    gap_note = "" if not open_gaps else (
-        "\n\n## 本人は手順を言い終えた。まだ確かめていない必須要素（サーバーが state から判定）\n" + "\n".join("- " + _gap_label(g) for g in open_gaps[:12])
-        + "\nほかの項目へ進む前に、これを確かめる。本人が「ない」「しない」「分からない」と答えたものは、その手順の na に入れる。")
-    system = _intake_prompt(work_pattern, cfg) + pattern_note + gap_note + "\n\n## 現在の state\n" + json.dumps(state, ensure_ascii=False)
-    raw = _call_ai(system, items, tools=INTAKE_TOOLS if tools is None else tools, handlers=handlers)
-    data = _extract_json(raw)
+    topic = state["topic"]
+    reopened = state["closed"] and bool(_REOPEN_RX.search(answer)) and len(state["steps"]) < cfg["step_limit"]
+    if reopened:
+        # 手順を言い終えたあとで「まだあった」「抜けていた」と言われた: 手順の聞き取りに戻る（「この流れで合っていますか？」と聞き返さない）
+        state["closed"], topic = False, "next"
+    if none and topic.startswith("item:"):
+        state["items"] = state["items"] + [topic[5:]] * ITEM_ASK_LIMIT  # 「分からない」「特にない」と答えた項目は、もう聞かない
+    # 本人が手順を言い終えた（「ここまで」と答えた・「次に何をしますか？」に「ない」と答えた）: 最後の手順の行き先を確かめ、頻度などの項目へ進むのは、このあと
+    closing = bool(state["steps"]) and not state["closed"] and (_is_done_answer(answer, cfg) or (none and not state["asking"] and topic in ("", "next")))
+    system = _intake_prompt(work_pattern, cfg) + pattern_note + _server_note(state, cfg, work_pattern, closing) + "\n\n## 現在の state\n" + json.dumps(state, ensure_ascii=False)
+    fast = None if image else _fast_turn(state, answer, cfg, topic, none, closing)
+    if fast is not None:
+        raw, data = "", fast  # 「ここまで」・頻度や時間の選択肢・「分からない」: AI に聞かずに state に入れて、すぐ次の質問を返す（手順が多いと、AI の答えを待つのに 20 秒ほどかかる）
+    else:
+        raw = _intake_ask(system, items, INTAKE_TOOLS if tools is None else tools, handlers)
+        data = _extract_json(raw)
     plain = False  # AI が文だけで答えた（その文を返事にする）
-    if raw is not None and not isinstance(data, dict):
-        # AI は答えたが、決まった形（JSON）ではなかった。文だけの答えはそのまま返事にし（state は変えない）、空や崩れた形のときは1回だけ形を直してもらう
+    whole = lambda d: isinstance(d, dict) and isinstance(d.get("state"), dict) and bool(d.get("state"))  # 決まった形（state つきの JSON）
+    if raw is not None and not whole(data):
+        # AI は答えたが、決まった形ではなかった（文だけ・崩れた JSON・state がない）。本人の答えを state に入れられないので、1回だけ返し直してもらう。
+        # それでも文だけなら、その文を返事にする（state は変えない）
         log.warning("ChatGPT API: 聞き取りの答えを JSON として読めませんでした: %r", raw[:300])
-        if raw.strip() and "{" not in raw:
-            data, plain = {"reply": raw.strip(), "state": state}, True
-        else:
-            again = items + ([{"role": "assistant", "content": raw}] if raw.strip() else []) + [{"role": "user", "content": "直前の答えを、指示どおりの JSON だけで返し直してください。"}]
-            raw = _call_ai(system, again)
-            data = _extract_json(raw)
-            if raw is not None and not isinstance(data, dict):
+        first, first_data = raw, data
+        again = items + ([{"role": "assistant", "content": raw}] if raw.strip() and len(raw) <= INTAKE_RAW_LIMIT else []) + [
+            {"role": "user", "content": "直前の答えを、指示どおりの JSON オブジェクトだけで返し直してください（reply・chips・done・remaining・similar・unsure・state の全部。本人の今回の答えは state に入れる）。"}]
+        raw = _intake_ask(system, again)
+        data = _extract_json(raw)
+        if not whole(data):
+            if raw is not None:
                 log.warning("ChatGPT API: 返し直してもらった答えも JSON として読めませんでした: %r", raw[:300])
+            text = next((t.strip() for t in (first, raw or "") if t.strip() and "{" not in t), "")
+            if isinstance(data, dict) and str(data.get("reply") or "").strip():
+                data = dict(data, state=state)  # 返事はあるが state がない: 返事だけ使う
+            elif isinstance(first_data, dict) and str(first_data.get("reply") or "").strip():
+                data = dict(first_data, state=state)
+            elif text:
+                data, plain = {"reply": text, "state": state}, True
+            else:
+                data = None
                 _LAST_ERROR["text"] = "AI の答えの形を読み取れませんでした"
     if not isinstance(data, dict):
         return None
     remaining = None if plain else max(0, _int_or(data.get("remaining"), 0))  # 文だけの返事では残りの質問数が分からない（画面は前の表示のまま）
-    new_state = _clean_state(data.get("state") if isinstance(data.get("state"), dict) and data.get("state") else state, mask=False)
+
+    def cleaned(d):
+        """AI の答えの state（手順は、変わったものだけを書いてくることがある）を、いまの手順に合わせて整える"""
+        got = d.get("state") if isinstance(d.get("state"), dict) and d.get("state") else state
+        if got is not state and fast is None:
+            got = dict(got, steps=_merge_steps(state["steps"], got.get("steps"), _truthy(d.get("steps_all")), answer))
+        return _clean_state(got, mask=False)
+
+    new_state = cleaned(data)
     if not new_state["title"]:
         new_state["title"] = state["title"]
     if state["steps"] and not plain:
@@ -5903,45 +6058,304 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
             new_state["title"] = state["title"]
         if not new_state["steps"] and not _RESTART_RX.search(answer):
             new_state["steps"] = [dict(x) for x in state["steps"]]
+        new_state["steps"] = _keep_steps(state["steps"], new_state["steps"], answer)  # 手順が減っていたら、消えた手順を戻す
+        _keep_filled(state["steps"], new_state["steps"], answer)  # 本人に言われずに消した要素（受け取り方・渡す相手など）も戻す
+    if (topic == "next" and state["steps"] and not state["asking"] and not plain and not image and len(answer.strip()) >= 3 and not none and not closing and not reopened
+            and len(new_state["steps"]) <= len(state["steps"]) and not _truthy(data.get("unsure")) and not _truthy(data.get("similar"))
+            and not _FIX_RX.search(answer) and not _RESTART_RX.search(answer) and not _RENAME_RX.search(answer)):
+        # 「次に何をしますか？」への答えなのに、手順が増えていない（AI が、前の手順の受け取るものなどに混ぜた）
+        log.warning("ChatGPT API: 次の手順の答えが手順になりませんでした。入れ直してもらいます: %r", answer[:80])
+        again = items + ([{"role": "assistant", "content": raw}] if raw and len(raw) <= INTAKE_RAW_LIMIT else []) + [
+            {"role": "user", "content": "本人の今回の答えは「次に何をしますか？」への答えです。前の手順の要素（receive・system・output など）に入れず、新しい手順として steps の最後に足して、"
+                                        "JSON オブジェクトを返し直してください（見る・調べる・確かめる・待つ・受け取るだけの作業も、1つの手順です）。"
+                                        "すでに入っている手順を言い直しただけなら、state は変えずにそのまま返してください。作業の話でなければ、state は変えずに unsure を true にして、reply で聞き返してください。"}]
+        data2 = _extract_json(_intake_ask(system, again))
+        if whole(data2):
+            state2 = cleaned(data2)
+            if len(state2["steps"]) > len(state["steps"]) or _truthy(data2.get("unsure")):
+                data, new_state = data2, state2
+                new_state["title"] = state["title"] if state["title"] and not _RENAME_RX.search(answer) else (new_state["title"] or state["title"])
+                new_state["steps"] = _keep_steps(state["steps"], new_state["steps"], answer)
+                _keep_filled(state["steps"], new_state["steps"], answer)
+    outline = ""
+    if not state["steps"] and not plain and not image and _is_outline(new_state["steps"]) and not any(str(n).startswith(_OUTLINE_NOTE) for n in new_state["notes"]):
+        # 最初の答えが、業務全体の大まかな流れだけ（「手配をして、書類を作って送る」）: 手順にすると、あとで聞く具体的な手順と二重になる。手順にはせず、順番にくわしく聞く
+        outline = new_state["steps"][0]["action"]
+        new_state["notes"] = (new_state["notes"] + [_OUTLINE_NOTE + ": " + _plain_clip(answer, 150)])[-12:]
+        new_state["steps"] = []
     reply = str(data.get("reply") or "").strip()[:400]
     chips = _limit_chips([str(c).strip()[:40] for c in _as_list(data.get("chips")) if str(c).strip()], cfg)
-    missing = [] if plain else [str(v).strip()[:80] for v in _as_list(data.get("missing")) if str(v).strip()][:10]
-    done, asked, asking = _truthy(data.get("done")), list(state["asked"]), list(state["asking"]) if plain else []
-    show, dropped = [], False  # show: 画面に出す似た業務の id。dropped: 出せる業務がないので、返事から似た業務の話を外した
+    steps = new_state["steps"]
     if not plain:
+        infer_hows(steps)
+    done, missing, show = False, [], []  # show: 画面に出す似た業務の id
+    asked, asking, items_asked = list(state["asked"]), [], list(state["items"])
+    closed, unsure, new_topic = state["closed"], state["unsure"], topic
+    if plain:
+        asking = list(state["asking"])  # 文だけの返事は、前の質問の聞き返し（state も、何を聞いているかも変えない）
+    else:
+        # 次に何を聞くかは、サーバーが手順の中身から決める（AI に任せると、保存先やファイル名のような要らないことを聞いたり、入っている要素を聞き直したりする）。
+        # AI の返事をそのまま使うのは、最初の質問・似た業務の確認・AI が答えを読み取れなかったときの聞き返し・手順のあとの項目の聞き方だけ
         show = similar_for(data.get("similar"), new_state, reply) if similar_for else []
         if similar_for and not show and _asks_similar(data.get("similar"), reply):
-            reply, dropped = _drop_similar_talk(reply), True
+            reply = _drop_similar_talk(reply)  # 出せる似た業務がないので、返事から似た業務の話を外す
             chips = [c for c in chips if not c.startswith(("同じ", "違う", "ちがう"))]
-        asks = bool(re.search(r"[？?]", reply))
-        # 必須要素がそろったかは、AI の申告（missing）だけに頼らず、手順の中身でも確かめる
-        _settle_gaps(new_state["steps"], settled)  # AI が na を書き落としても、確かめ済みの要素は聞き直さない
-        gaps = step_gaps(new_state["steps"], cfg, closing or done)
-        if gaps:
-            done = False
-            own = bool(missing) and (asks or not dropped)  # AI が自分で足りない要素を聞いている
-            if not missing:
-                missing = [_gap_label(g) for g in gaps][:10]
-            if show:
-                pass  # 似た業務を確かめる返事は、置き換えない（足りない要素は次のターンで確かめる）
-            elif own:
-                # 番号の若い手順から。AI の質問は、どの要素を聞いたか分からないので回数には数えない（本人が「ない」と答えたら確かめ済みにする）
-                asking = [f"{no}:{key}" for no, key, _kind, _name in gaps if no == gaps[0][0]]
+        # 確かめ済みの印（na）は、その要素がそろったら外す（「ない・分からない」と答えた要素・決めた回数だけ聞いた要素にだけ残す）
+        still = {(no, key) for no, key, _kind, _name in step_gaps([dict(x, na=[]) for x in steps], cfg, True)}
+        for x in steps:
+            x["na"] = [k for k in (x.get("na") or []) if (x["no"], k) in still]
+        _settle_gaps(steps, settled)  # AI が na を書き落としても、確かめ済みの要素は聞き直さない
+        ai_done, asks = _truthy(data.get("done")), bool(re.search(r"[？?]", reply))
+        full = bool(steps) and not closed and not closing and len(steps) >= cfg["step_limit"]  # 手順が上限になった
+        # 「最後に一覧を保存しておわり」: 作業を足したうえで、手順を言い終えたものとする（「次に何をしますか？」と聞き直さない）
+        tail_done = not closed and topic in ("", "next", "start") and len(steps) > len(state["steps"]) and bool(_ENDS_DONE_RX.search(answer.strip()))
+        closed = bool(steps) and (closed or closing or full or tail_done
+                                  or (ai_done and (bool(image) or len(answer) >= INTAKE_BULK_CHARS)))  # まとめて書いた・写真を送った答えで全部そろったら、言い終えたものとする
+        gaps = step_gaps(steps, cfg, closed)
+        over = [f"{g[0]}:{g[1]}" for g in gaps if asked.count(f"{g[0]}:{g[1]}") >= GAP_ASK_LIMIT]
+        if over:  # もう決めた回数だけ聞いた要素は、分からないものとして先へ進む（同じ質問を繰り返さない）
+            _settle_gaps(steps, over)
+            gaps = step_gaps(steps, cfg, closed)
+        missing = [_gap_label(g) for g in gaps][:10]
+        lead = "手順はここまでですね。" if _is_done_answer(answer, cfg) else _lead_sentence(reply)  # 「ここまで」への相づちは決まった一言（AI に任せると、聞いていないことを決めつける）
+        if full:
+            lead = f"手順が上限の{cfg['step_limit']}個になったので、手順はここまでにします。"
+        if not steps:
+            new_topic = "start"  # 最初の質問・同じ名前の業務の確認
+        elif show:
+            new_topic = "similar"  # 似た業務を確かめる返事は、置き換えない（足りない要素は次のターンで確かめる）
+        elif _truthy(data.get("unsure")) and asks and topic != "unsure" and unsure < UNSURE_LIMIT:
+            new_topic, unsure = "unsure", unsure + 1  # AI が本人の答えを読み取れずに聞き返した（続けては聞かせない）
+        elif gaps:
+            question, chips, asking = _gap_questions(gaps, steps, cfg)
+            reply, new_topic = lead + question, "gap"
+            if not (_FIX_RX.search(answer) and set(asking) <= set(state["asking"])):  # 直しを伝えた答えのあとで同じことを聞き直すときは、数えない
+                asked += asking  # 本人に確かめた回数（同じ要素を聞くのは GAP_ASK_LIMIT 回まで）
+        elif not closed:
+            reply = lead + _NEXT_QUESTION
+            chips, new_topic = [cfg["chip_done"]], "next"
+            if len(steps) >= max(1, cfg["min_steps"]) and "押してください" not in reply and not any(m.get("role") == "ai" and "押してください" in str(m.get("text") or "") for m in recent):
+                reply += f"全部なら『{_done_word(cfg['chip_done'])}』を押してください。"
+        else:
+            pending = _pending_items(new_state, items_asked, cfg, work_pattern)
+            if pending:
+                key = pending[0]["key"]
+                if key in INTAKE_FIXED_CHIPS:
+                    reply, chips = lead + _item_question(pending[0]), list(INTAKE_FIXED_CHIPS[key])
+                elif ai_done or not asks:
+                    reply, chips = lead + _item_question(pending[0]), _limit_chips(_item_choices(cfg, key) + _split_choices(cfg["unknown_chips"]), cfg)
+                items_asked.append(key)
+                new_topic, remaining = "item:" + key, len(pending)
             else:
-                # AI は「足りない要素はない」として先へ進もうとしている。サーバーが、足りない要素を本人に確かめる
-                lead = "" if _truthy(data.get("done")) else _lead_sentence(reply)
-                question, chips = _gap_question(gaps[0], next(x for x in new_state["steps"] if x["no"] == gaps[0][0]), cfg)
-                reply = lead + question
-                asking = [f"{gaps[0][0]}:{gaps[0][1]}"]
-                asked += asking  # サーバーが聞いた回数（同じ要素を聞くのは GAP_ASK_LIMIT 回まで）
-        elif dropped and not asks and not done:
-            reply, chips = reply + "次に何をしますか？", [cfg["chip_done"]]  # 似た業務の話を外したら、質問が残らなかった（手順が足りなければ、選択肢は下で外れる）
-    new_state["asked"], new_state["asking"] = asked[-120:], asking
-    if len(new_state["steps"]) < max(1, cfg["min_steps"]) or missing:
+                done, chips, new_topic, remaining = True, [], "confirm", 0
+                if "合っていますか" not in reply:
+                    reply = lead + "この流れで合っていますか？"
+    if outline:
+        reply, chips = f"全体の流れは分かりました。では順番に、くわしく教えてください。最初の「{mask_person_names(_plain_clip(outline, 30))}」では、具体的に何をしますか？", []
+    new_state.update(asked=asked[-120:], asking=asking, closed=closed, topic=new_topic, items=items_asked[-40:], unsure=unsure)
+    if len(steps) < max(1, cfg["min_steps"]) or missing:
         # 「ここまで（手順はこれで全部）」は、完了に必要な数の手順があり、入っている手順の必須要素を確かめ終えてから出す
         reply, chips = _drop_done_chip(reply, chips, cfg["chip_done"])
+    phase = "confirm" if done else "items" if closed else "steps" if steps else "start"
     return {"reply": reply or "続けてください。", "chips": chips, "done": done, "remaining": remaining, "state": new_state,
-            "missing": missing, "similar": show}
+            "missing": missing, "similar": show, "phase": phase}
+
+
+_UNKNOWN_ANSWER_RX = re.compile(r"分から|わから|不明|知ら")  # 「分からない」「分からへん」「知らん」
+
+
+def _fast_turn(state, answer, cfg, topic, none, closing):
+    """AI に聞かなくても state に入れられる答えなら、その答えを入れた結果（AI の答えと同じ形）。それ以外は None。
+    手順を言い終えた答え（「ここまで」）・頻度や時間などの決まった選択肢・「ない」「分からない」という短い答え"""
+    t = answer.strip()
+    if not state["steps"] or not t:
+        return None
+
+    def out(lead, **change):
+        return {"reply": lead, "chips": [], "done": False, "remaining": 0, "similar": False, "unsure": False, "state": dict(state, **change)}
+
+    if closing:
+        return out("手順はここまでですね。")
+    if topic.startswith("item:"):
+        key = topic[5:]
+        if key in INTAKE_FIXED_CHIPS and t in INTAKE_FIXED_CHIPS[key]:
+            return out(f"{t}ですね。", **{key: t})
+        return out("分かりました。") if none else None
+    if none and state["asking"] and topic == "gap":
+        unknown = []
+        if _UNKNOWN_ANSWER_RX.search(t):  # 「分からない」と答えた要素は、分からないこととして残す
+            bare = [dict(x, na=[]) for x in state["steps"]]
+            unknown = [_gap_label(g) for g in step_gaps(bare, cfg, True) if f"{g[0]}:{g[1]}" in state["asking"]]
+        return out("分かりました。", unknowns=list(dict.fromkeys(state["unknowns"] + unknown))[:10])
+    return None
+
+
+INTAKE_RAW_LIMIT = 20000  # AI の答えがこれより長いときは、壊れた答え（同じ文を延々と書いている）とみなす
+
+
+def _intake_ask(system, items, tools=None, handlers=None):
+    """聞き取りの1ターンを AI に聞く。待つのは config の OPENAI_API_TIMEOUT 秒まで。
+    時間内に答えがない・答えが壊れている（道具の呼び出しを文として延々と書く）ときは、道具なしで1回だけ聞き直す"""
+    token = _AI_TIME_LIMIT.set(max(10, _int_or(conf.get("OPENAI_API_TIMEOUT", 90), 90)))
+    try:
+        raw = _call_ai(system, items, tools=tools, handlers=handlers)
+        late = raw is None and "時間内に応答が" in (_LAST_ERROR["text"] or "")
+        broken = raw is not None and (len(raw) > INTAKE_RAW_LIMIT or "to=functions." in raw)
+        if late or broken:
+            log.warning("ChatGPT API: 聞き取りの答えが%s。道具なしで聞き直します", "時間内に返りませんでした" if late else "壊れていました（%s字）" % len(raw))
+            raw = _call_ai(system, items)
+            if raw is not None and len(raw) > INTAKE_RAW_LIMIT:
+                raw = None
+                _LAST_ERROR["text"] = "AI の答えの形を読み取れませんでした"
+        return raw
+    finally:
+        _AI_TIME_LIMIT.reset(token)
+
+
+INTAKE_BULK_CHARS = 120  # これより長い答え（まとめて書いた手順）で AI が「全部そろった」と判断したら、手順を言い終えたものとする
+UNSURE_LIMIT = 5  # AI が自分から聞き返してよい回数（1回の聞き取りで）
+ITEM_ASK_LIMIT = 2  # 手順のあとの項目（頻度など）を聞く回数。任意の項目は1回
+_NEXT_QUESTION = "次に何をしますか？"
+_FIX_RX = re.compile(r"違|ちが|直し|直す|なおし|なおす|訂正|修正|間違|まちが|じゃな|ではな|でなく|消し|消す|削除|やめ|不要|取り消")  # 本人が、入っている内容を直してほしいと言っている
+_ITEM_QUESTIONS = {
+    "frequency": "この業務は、どのくらいの頻度で行いますか？", "duration": "1回にどのくらい時間がかかりますか？", "shift": "この業務は、いつやりますか？",
+    "sources": "この業務で使う情報は、どこから、どうやって受け取りますか？", "outputs": "この業務でできたものは、誰にどうやって渡し、何に使われますか？",
+    "purpose": "この業務は、何のために行っていますか？", "pains": "この業務で、特に手間がかかっているのはどこですか？",
+}
+
+
+def _item_question(item):
+    """手順のあとの項目を、サーバーが聞くときの質問"""
+    return _ITEM_QUESTIONS.get(item["key"]) or f"「{item['label']}」を教えてください。"
+
+
+def _same_step(a, b):
+    """書き直す前と後の手順が、同じ手順か（AI は手順の文を少し書き直す）"""
+    return same_name(a["action"], b["action"], 4) or SequenceMatcher(None, a["action"], b["action"]).ratio() >= 0.5
+
+
+def _is_outline(steps):
+    """手順が、業務全体の大まかな流れだけか（「出荷の手配をする」「書類を作る」「送る」）: 3つ以上あり、どれにも道具・相手・ものの名前がない短い文"""
+    bare = lambda x: not (x.get("receive") or x.get("system") or x.get("to") or x.get("output")) and len(x.get("action") or "") <= 16
+    return len(steps) >= 3 and all(bare(x) for x in steps)
+
+
+def _merge_steps(old, got, whole, answer):
+    """AI が書いてきた手順を、いまの手順（old）に合わせる。AI は、変わった手順だけ（足す手順・直した手順）を書いてくることがある。
+    whole（steps_all）か、1 から順に全部を書いてきたときは、そのまま使う。
+    変わった手順だけのときは、番号の合う手順を置き換え、いまの数より大きい番号の手順を最後に足す。
+    番号の手順と中身が別もの（AI が番号を間違えた）なら、同じ中身の手順を探して置き換え、なければ新しい手順として足す"""
+    rows = [x for x in _as_list(got) if isinstance(x, dict) and _as_text(x.get("action")).strip()]
+    if not old:
+        return rows
+    if not rows:
+        return [] if _RESTART_RX.search(answer or "") else [dict(x) for x in old]
+    nos = [_int_or(x.get("no"), 0) for x in rows]
+    if whole or (nos == list(range(1, len(rows) + 1)) and len(rows) >= len(old)):
+        return rows
+    out, fix, done, extra = [dict(x) for x in old], bool(_FIX_RX.search(answer or "")), set(), []
+    act = lambda x: {"action": _as_text(x.get("action"))}
+    for x, no in zip(rows, nos):
+        at = no - 1 if 1 <= no <= len(old) else None
+        if at is not None and at not in done and not (fix or _same_step(old[at], act(x))):
+            at = next((i for i, o in enumerate(old) if i not in done and _same_step(o, act(x))), None)  # 番号の手順とは別もの: 同じ中身の手順を探す
+        elif at in done:
+            at = None
+        if at is None:
+            extra.append(x)
+        else:
+            out[at] = x
+            done.add(at)
+    return out + extra
+
+
+def _keep_steps(old_steps, new_steps, answer):
+    """AI が、本人に言われずに消した手順を戻す（手順の数が減ったときだけ）。本人が「違う」「直したい」「やり直したい」と言った答えのときは戻さない"""
+    if len(new_steps) >= len(old_steps) or _FIX_RX.search(answer or "") or _RESTART_RX.search(answer or ""):
+        return new_steps
+    left, out = list(new_steps), []
+    for o in old_steps:
+        hit = next((n for n in left if _same_step(o, n)), None)
+        if hit is not None:
+            left.remove(hit)
+        out.append(hit if hit is not None else dict(o))
+    out = (out + left)[:_intake_config()["step_limit"]]  # 残りは、新しく足された手順
+    for i, x in enumerate(out, 1):
+        x["no"] = i
+    return out
+
+
+def _keep_filled(old_steps, new_steps, answer):
+    """AI が、本人に言われずに消した手順の要素（受け取り方・渡し方・渡す相手など）を戻す。
+    本人が「違う」「直したい」と言った答えのとき、手順が減った・入れ替わったときは戻さない"""
+    if _FIX_RX.search(answer or "") or len(new_steps) < len(old_steps):
+        return
+    for o, n in zip(old_steps, new_steps):
+        if not _same_step(o, n):
+            return  # 途中に手順が足された（番号がずれた）。そこから先は、どれがどれか分からないので比べない
+        for k in ("who", "system", "output", "to", "how", "use"):
+            if o.get(k) and not n.get(k):
+                n[k] = o[k]
+        if o["receive"] and not n["receive"]:
+            if "receive" not in (n.get("na") or []):
+                n["receive"] = [dict(r) for r in o["receive"]]
+        else:
+            for r in n["receive"]:
+                src = next((x for x in o["receive"] if x["from"] and r["from"] and same_name(x["from"], r["from"], 2)), None)
+                if src:
+                    r["how"], r["what"] = r["how"] or src["how"], r["what"] or src["what"]
+        n["na"] = [k for k in STEP_GAP_KEYS if k in (o.get("na") or []) or k in (n.get("na") or [])]
+
+
+def _pending_items(state, asked, cfg, work_pattern):
+    """手順のあとに聞く項目のうち、まだ分かっていないもの（管理で決めた順番のとおり）。asked は聞いた項目（聞いた回数だけ入る）。
+    任意の項目は1回、ほかは ITEM_ASK_LIMIT 回聞いたら、分からないものとして先へ進む。回数に数える項目は、合わせて「質問の数」まで"""
+    allowed = {"all", "shift" if work_pattern == C.SHIFT_PATTERN else "normal"}
+    steps, notes = state["steps"], state.get("notes") or []
+    have = {
+        "shift": bool(state.get("shift")),
+        "sources": bool(state.get("sources")) or any(r["from"] and not is_step_ref(r["from"]) for x in steps for r in step_receives(x)) or any("receive" in (x.get("na") or []) for x in steps),
+        "outputs": bool(state.get("outputs")) or any(x.get("output") or x.get("to") for x in steps),
+        "purpose": bool(state.get("purpose")), "frequency": bool(state.get("frequency")), "duration": bool(state.get("duration")), "pains": bool(state.get("pains")),
+    }
+    counted = {x["key"] for x in cfg["items"] if x["counted"]}
+    used = sum(1 for k in asked if k in counted)
+    out = []
+    for it in cfg["items"]:
+        key = it["key"]
+        if key == "steps" or not it["on"] or it["when"] not in allowed:
+            continue
+        known = have[key] if key in have else any(str(n).startswith((it["label"] + ":", it["label"] + "：")) for n in notes)
+        if known or asked.count(key) >= (1 if it["optional"] else ITEM_ASK_LIMIT):
+            continue
+        if it["counted"] and used >= cfg["max_questions"] and not asked.count(key) and it["optional"]:
+            continue  # 質問の数を使い切ったら、任意の項目は聞かない
+        out.append(it)
+    return out
+
+
+def _server_note(state, cfg, work_pattern, closing):
+    """AI に伝える、サーバーの判定（本人の今回の答えを入れる前の state から）: 直前に何を聞いたか、手順を言い終えたか、まだ分かっていない項目"""
+    steps, topic, lines = state["steps"], state["topic"], []
+    if state["asking"]:
+        nos = sorted({int(k.partition(":")[0]) for k in state["asking"]})
+        lines.append(f"- 直前の質問は、手順{'・'.join(_circled(n) for n in nos)}の要素を確かめるもの。今回の答えがその答えなら、その手順の要素（receive・how・output・to・use など）に入れる（新しい手順にしない。名前を確かめる質問への答えなら、その手順の「システム」「関係者」のようなあいまいな呼び方を、答えの名前に書き換える。「何を渡しますか／伝えますか」への答えは output に入れる）。"
+                     "本人がその質問に答えず、別の作業（次の手順）を書いたときは、それを新しい手順として steps の最後に足す。")
+    elif topic == "next":
+        lines.append("- 直前の質問は「次に何をしますか？」。今回の答えは、新しい手順として steps の最後に足す（作業がいくつもあれば、作業ごとに分ける）。")
+    if steps and (state["closed"] or closing):
+        lines.append("- 本人は手順を言い終えた。もう「次に何をしますか？」とは聞かない。")
+        gaps = step_gaps(steps, cfg, True)
+        if gaps:
+            lines.append("- まだ確かめていない必須要素: " + "、".join(_gap_label(g) for g in gaps[:12]) + "。本人が「ない」「しない」「分からない」と答えたものは、その手順の na に入れる。")
+        pending = _pending_items(state, state["items"], cfg, work_pattern)
+        if pending:
+            lines.append("- まだ分かっていない項目: " + "、".join(x["label"] for x in pending) + "。今回の答えで分かった項目を除き、上から順に1つだけ聞く（ほかのことは聞かない）。")
+        else:
+            lines.append("- 聞く項目は、すべて分かっている。今回の答えを state に入れ、done を true にして「この流れで合っていますか？」と確かめる。")
+    elif steps:
+        lines.append("- 入っている手順の要素は、本人に言われない限りそのまま保つ。reply は、相づちと「次に何をしますか？」でよい（足りない要素があれば、サーバーが質問を書き換える）。")
+    return ("\n\n## サーバーの判定\n" + "\n".join(lines)) if lines else ""
 
 
 SIMILAR_CARDS = 2  # 聞き取りの画面に一度に出す、似た業務の数（AI が id で選んだとき。選ばなければ、いちばん近い1件）
@@ -6023,42 +6437,185 @@ STEP_GAP_KEYS = ("receive", "how", "to_use")  # 手順に入っているかを�
 _ASKED_RE = re.compile(r"^[0-9]{1,2}:(?:" + "|".join(STEP_GAP_KEYS) + r")$")
 
 
+_VAGUE_HEAD = r"(?:(?:社内|会社|うち|自社|専用|業務|管理|所定|既存|該当|例|いつも|あの|その|何か|なにか|別)の?)?"
+_VAGUE_THING_RX = re.compile("^" + _VAGUE_HEAD + r"(システム|ファイル|データ|帳票|資料|書類|表|シート|ツール|アプリ|ソフト|サイト|画面|データベース|DB|台帳|フォーム|様式|マクロ|やつ|もの|あれ|それ)(?:など|等|とか)?$")
+_VAGUE_THAT_RX = re.compile(r"^(?:あの|その|例の|いつもの|何かの|なにかの)([^\s、。]{1,20})$")  # 「あのExcel」「いつものファイル」
+_VAGUE_WHO_RX = re.compile(r"^(?:関係者|関係部署|関係各所|関連部署|関係する(?:人|部署)|各所|他部署|ほかの部署|担当者?|相手|先方|上|上の人|偉い人|みんな|あの人|その人|誰か|だれか)(?:など|等|とか|全員)?$")
+
+
+def vague_name(text, who=False):
+    """名前とは言えない、あいまいな呼び方（「システム」「ファイル」「関係者」）なら、その語（もののときは、中心の語）。業務マップに載せても、どれのことか分からない"""
+    t = str(text or "").strip()
+    if _VAGUE_WHO_RX.match(t):
+        return t if who else ""
+    m = _VAGUE_THING_RX.match(t) or _VAGUE_THAT_RX.match(t)
+    return m.group(1) if m else ""
+
+
 def step_gaps(steps, cfg, closing=False):
     """手順ごとの、まだ確かめていない必須要素。管理で確かめることにした要素のうち、手順に入っておらず、本人が「ない・分からない」とも答えていない（na にない）もの。
     1つの手順の1つの要素につき1件: (手順の番号, 要素, 何が足りないか, 名前)。
     closing は、本人が手順を言い終えたとき（「ここまで」と答えた・AI が確認に入ろうとしている）。このときだけ、最後の手順の行き先を確かめる"""
     on, gaps = cfg["elements"], []
+    use_ok = [k for k, y in enumerate(steps) if y.get("to") and not tell_use(y.get("action")) and use_matters(y, steps[k - 1] if k else None)][:USE_ASK_MAX]
     for i, x in enumerate(steps):
         no, na, recs = x["no"], set(x.get("na") or ()), step_receives(x)
+        doer = (x.get("who") or "").strip()
+        if doer and doer not in _SELF_WHO:
+            continue  # ほかの人・システムがやる手順: 受け取り方・渡し方・使いみちは、本人には分からないことが多いので聞かない
         if on.get("receive", True) and "receive" not in na:
             bad = next((r for r in recs if not r["from"]), None)  # 受け取り元が分かっていて「何を」だけ空のものは、手順の文に書いてあるので止めない
+            vague = next((r["from"] for r in recs if vague_name(r["from"], who=True)), "")
             if not recs:
                 if i == 0:  # 2番目からの手順は、受け取るものを言わなければ、前の手順の結果を使うものとする（聞かない）
                     gaps.append((no, "receive", "none", ""))
+            elif vague:
+                gaps.append((no, "receive", "name", vague))  # 「システムから出す」「関係者から届く」: どれのことか分からない
             elif bad:
                 gaps.append((no, "receive", "from", bad["what"]))
         if on.get("how", True) and "how" not in na:
-            row = next((r for r in recs if r["from"] and not is_step_ref(r["from"]) and not r["how"]), None)
+            row = next((r for r in recs if r["from"] and not is_step_ref(r["from"]) and _how_unknown(r["how"])), None)
             if row:
                 gaps.append((no, "how", "from", row["from"]))
-            elif x.get("to") and not x.get("how"):
+            elif x.get("to") and _how_unknown(x.get("how")):
                 gaps.append((no, "how", "to", x["to"]))
         if on.get("to_use", True) and "to_use" not in na:
-            if not (x.get("system") or x.get("output") or x.get("to")):
+            vague = next((v for v in [x.get("system") or ""] + _names(x.get("to")) if vague_name(v, who=v != x.get("system"))), "")
+            if vague:
+                gaps.append((no, "to_use", "name", vague))  # 「システムに入れる」「関係者に送る」: どれのことか分からない
+            elif not (x.get("system") or x.get("output") or x.get("to")):
                 # 入力先・できるもの・渡す相手のない手順（確認するだけ）: 途中の手順は次の手順に続く。最後の手順だけ、手順を言い終えたときに確かめる
                 if closing and i == len(steps) - 1:
                     gaps.append((no, "to_use", "none", ""))
-            elif x.get("to") and not x.get("use"):
-                gaps.append((no, "to_use", "use", x["to"]))
+            elif x.get("to") and not (x.get("output") or x.get("input") or any(r["what"] for r in recs) or (i and steps[i - 1].get("output")) or tell_use(x.get("action"))):
+                gaps.append((no, "to_use", "what", x["to"]))  # 渡す相手はいるが、何を渡す（伝える）のかが分からない（直前の手順でできたものがあれば、それを渡す）
+            elif x.get("to") and not x.get("use") and i in use_ok and not _use_known(steps, i):
+                gaps.append((no, "to_use", "use", x["to"]))  # 依頼・連絡・報告・確認してもらう手順は、手順の文で何のためか分かるので聞かない
     return gaps
+
+
+_FETCH_RX = re.compile(r"借り|取りに|もらいに|受け取りに|引き取り|持って(?:くる|きて|来)|回収")  # 自分で取りに行く
+_LOCAL_RX = re.compile(r"自分の(?:PC|パソコン|机|手元)|^(?:PC|パソコン)$|デスクトップ|ローカル|マイドキュメント|手元")  # 自分の手元にあるもの
+
+
+def infer_hows(steps):
+    """受け取り方・渡し方が空で、手順の文に書いてあるものを入れる（「営業からメールで届く依頼書を受け取る」のメール、「書庫から検査記録を借りる」の取りに行く）。
+    手順の文に書いてあることを、本人に聞き直さない"""
+    first = steps[0] if steps else None
+    if first and not first.get("receive") and first.get("system") and (first["system"] + "から") in (first.get("action") or "") and "receive" not in (first.get("na") or []):
+        # 「販売管理システムから出荷実績を出す」: 取り出し元は、そのシステム（もう言ってあることを聞き直さない）
+        first["receive"] = [{"from": first["system"], "what": first.get("output") or "", "how": "システムで見る" if medium_of(first["system"]) == "system" else ""}]
+    known = {}  # 受け取り元 → 分かっている受け取り方（同じ受け取り元を、ほかの手順で聞き直さない）
+    for x in steps:
+        for r in x.get("receive") or []:
+            if r.get("from") and not is_step_ref(r["from"]) and not _how_unknown(r.get("how")):
+                known.setdefault(normalize_text(r["from"]), r["how"])
+    for x in steps:
+        for r in x.get("receive") or []:
+            if r.get("from") and _how_unknown(r.get("how")) and known.get(normalize_text(r["from"])):
+                r["how"] = known[normalize_text(r["from"])]
+    route = ""  # 直前の承認の手順の回し方
+    for x in steps:
+        if x.get("to") and tell_use(x.get("action")) == "確認・承認する":
+            if _how_unknown(x.get("how")) and route and "how" not in (x.get("na") or []):
+                x["how"] = route  # 「課長にハンコをもらう。100万円以上は部長も」: 部長にも同じ回し方（ワークフロー）とみて、聞き直さない
+            route = route if _how_unknown(x.get("how")) else x["how"]
+        else:
+            route = ""
+    for x in steps:
+        for r in x.get("receive") or []:
+            if r.get("from") and _how_unknown(r.get("how")) and _LOCAL_RX.search(r["from"]):
+                r["how"] = "自分のPCで見る"  # 「自分のPCにあるテンプレート」: どこにあるかは、もう言ってある
+    for x in steps:
+        act = x.get("action") or ""
+        row = vocab_row("methods", method_of(act)) if method_of(act) else None
+        way = ""
+        if row and row["kind"] == "channel" and row["key"] != "other":  # 手順の文にある言葉をそのまま使う（「Teams」「メール」）
+            way = next((w for w in _split_choices(row["words"]) if w and w.lower() in act.lower()), row["label"])
+        got = [r for r in (x.get("receive") or []) if r.get("from") and not is_step_ref(r["from"]) and _how_unknown(r.get("how"))]
+        if x.get("to"):
+            if way and not got and _how_unknown(x.get("how")):
+                x["how"] = way
+        elif len(got) == 1:
+            got[0]["how"] = way or ("取りに行く" if _FETCH_RX.search(act) else got[0].get("how") or "")
+
+
+def _how_unknown(how):
+    """受け取り方・渡し方が、まだ分かっていない（空。または「Wordで届く」のように、ファイルの形だけで、メール・共有フォルダなどの手段が分からない）"""
+    how = str(how or "").strip()
+    return not how or (not method_of(how) and medium_of(how) in ("word", "excel", "pdf", "ppt", "csv"))
+
+
+# 相手に用件を伝える・頼む手順（ものを渡すのではない）と、そのとき相手がすること。「報告書」「依頼書」「申請書」のような、ものの名前は除く
+_TELL_USES = (
+    (re.compile(r"承認|決裁|押印|はんこ|ハンコ|判子|サイン|確認して(?:もら|いただ)|見て(?:もら|いただ)|チェックして(?:もら|いただ)"), "確認・承認する"),
+    (re.compile(r"依頼|お願い|催促|督促|頼む|頼ん"), "依頼を受ける"),
+    (re.compile(r"指示"), "指示を受ける"),
+    (re.compile(r"注文|発注"), "注文を受ける"),
+    (re.compile(r"報告(?!書)"), "報告を受ける"),
+    (re.compile(r"問い?合わ?せ|相談"), "問い合わせに答える"),
+    (re.compile(r"申請|稟議"), "申請を受ける"),
+    (re.compile(r"回答(?!書)|返信|返事"), "回答を受ける"),
+    (re.compile(r"引き?継"), "引継ぎを受ける"),
+    (re.compile(r"連絡(?![票書帳])|知らせ|通知(?!書)|伝え|案内(?![状文])|周知"), "連絡を受ける"),
+    (re.compile(r"もらう|もらい|もらっ"), "確認・承認する"),
+)
+
+
+USE_ASK_MAX = 3  # 1回の聞き取りで、使いみちを確かめる手順の数（手順の多い業務で、同じ形の質問が続かないようにする）
+_OUTSIDE_RX = re.compile(r"客先|顧客|お客|得意先|取引先|仕入先|外注|業者|メーカー|商社|乙仲|協力会社|代理店|ポータル|EDI")  # 社外の相手（渡したものの使いみちは、本人には分からない）
+_USE_ASK_RX = re.compile(r"報告|レポート|一覧|集計|[日週月年]報|資料|まとめ|分析|グラフ|議事|統計|推移|状況")
+
+
+def handed_thing(x, prev=None):
+    """その手順で相手に渡すものの名前（書いていなければ、直前の手順でできたもの）"""
+    return (x.get("output") or x.get("input") or next((r["what"] for r in step_receives(x) if r["what"]), "") or (prev.get("output") if prev else "") or "").strip()
+
+
+def use_matters(x, prev=None):
+    """渡したものが何に使われるかを、本人に確かめるか。報告・一覧・集計・資料のように、使われ方が大事なもの（使われていなければ、なくせる）だけ確かめる。
+    指示書・依頼書・リスト・請求書のように、渡せば何に使うか分かるものは聞かない"""
+    return bool(_USE_ASK_RX.search(handed_thing(x, prev) + " " + (x.get("action") or ""))) and not _OUTSIDE_RX.search(x.get("to") or "")
+
+
+def _use_known(steps, i):
+    """同じ相手に同じものを渡す、ほかの手順で、使いみちが分かっている（「課長に送ってチェックしてもらう」のあとの「直して課長に送り直す」）"""
+    x = steps[i]
+    to, thing = normalize_text(x.get("to")), normalize_text(handed_thing(x, steps[i - 1] if i else None))
+    for k, y in enumerate(steps):
+        if k == i or normalize_text(y.get("to")) != to or not (y.get("use") or tell_use(y.get("action"))):
+            continue
+        other = normalize_text(handed_thing(y, steps[k - 1] if k else None))
+        if thing and other and (thing in other or other in thing):
+            return True
+    return False
+
+
+def tell_use(action):
+    """依頼・連絡・報告・承認の手順で、相手がすること（「依頼を受ける」「確認・承認する」）。ものを渡すだけの手順なら空"""
+    text = str(action or "")
+    return next((use for rx, use in _TELL_USES if rx.search(text)), "")
+
+
+def tell_thing(action):
+    """依頼・連絡・報告・承認の手順で、相手に伝えるもの（「依頼」「連絡」「確認・承認の依頼」）。ものを渡すだけの手順なら空"""
+    use = tell_use(action)
+    return use[:-4] if use.endswith("を受ける") else {"確認・承認する": "確認・承認の依頼", "問い合わせに答える": "問い合わせ"}.get(use, "")
 
 
 def _gap_label(gap):
     no, key, kind, name = gap
     text = {("receive", "none"): "受け取るものと受け取り元", ("receive", "from"): f"「{name}」の受け取り元",
+            ("receive", "name"): f"「{name}」の名前", ("to_use", "name"): f"「{name}」の名前",
             ("how", "from"): f"{name}からの受け取り方", ("how", "to"): f"{name}への渡し方",
-            ("to_use", "none"): "入力先・できるもの・渡す相手", ("to_use", "use"): f"{name}に渡したものの使いみち"}[(key, kind)]
+            ("to_use", "none"): "入力先・できるもの・渡す相手", ("to_use", "what"): f"{name}に渡すもの", ("to_use", "use"): f"{name}に渡したものの使いみち"}[(key, kind)]
     return mask_person_names(f"{_circled(no)}の{text}")
+
+
+def _hand_chips():
+    """渡し方を確かめるときの選択肢（よく使う順。名前は業務マップの区分のもの）"""
+    rows = {r["key"]: r["label"] for r in map_vocab()["methods"]}
+    return [rows[k] for k in ("mail", "hand", "chat", "folder", "verbal", "phone") if k in rows]
 
 
 def _item_choices(cfg, key):
@@ -6070,27 +6627,60 @@ def _item_choices(cfg, key):
     return out
 
 
-def _gap_question(gap, x, cfg):
-    """サーバーが本人に確かめる質問と選択肢（AI が必須要素を確かめないまま、先へ進もうとしたとき）"""
-    no, key, kind, name = gap
+def _gap_questions(gaps, steps, cfg):
+    """サーバーが本人に確かめる質問・選択肢・確かめる要素（「手順の番号:要素」）。番号のいちばん若い手順の足りない要素を、1つの質問にまとめる
+    （受け取るもの・受け取り方が先、渡し方・使いみちがあと）"""
+    no = gaps[0][0]
+    kinds = {(key, kind): name for g_no, key, kind, name in gaps if g_no == no}
+    x = next(s for s in steps if s["no"] == no)
     n, act, extra = _circled(no), "『" + _plain_clip(x["action"], 30) + "』", []
-    if (key, kind) == ("receive", "none"):
-        q, extra = f"{n}{act}で使う情報は、どこから何を受け取りますか？", ["受け取るものはない"]
-    elif (key, kind) == ("receive", "from"):
-        q = f"{n}の「{name}」は、どこから（だれから）受け取りますか？"
-    elif (key, kind) == ("how", "from"):
-        q, extra = f"{n}で、{name}からはどうやって受け取りますか？", _item_choices(cfg, "sources")
-    elif (key, kind) == ("how", "to"):
-        q, extra = f"{n}で、{name}にはどうやって渡しますか？", _intake_methods()
-    elif (key, kind) == ("to_use", "none"):
-        q, extra = f"{n}{act}のあと、どこかに入力したり、誰かに渡したりしますか？", ["どちらもしない"]
+    at = steps.index(x)
+    made = x.get("output") or (steps[at - 1].get("output") if at else "")  # 相手に渡すもの（書いていなければ、直前の手順でできたもの）
+    thing = f"「{_plain_clip(made, 20)}」" if made else "それ"
+    give = "伝え" if tell_use(x["action"]) else "渡し"
+    name_key = next((k for k in ("receive", "to_use") if (k, "name") in kinds), "")
+    if name_key:
+        name = kinds[(name_key, "name")]
+        base = vague_name(name)
+        ask = "どの部署・役職の人ですか？" if not base else "何のことですか？" if base in ("やつ", "もの", "あれ", "それ") else f"何という{base}ですか？"
+        q, keys = f"{n}{act}の「{name}」は、{ask}", [k for k in ("receive", "to_use") if kinds.get((k, "name")) == name]
+    elif ("receive", "none") in kinds:
+        q, extra, keys = f"{n}{act}で使う情報は、どこから（だれから）何を、どうやって受け取りますか？", ["受け取るものはない"], ["receive"]
+    elif ("receive", "from") in kinds:
+        q, keys = f"{n}の「{kinds[('receive', 'from')]}」は、どこから（だれから）、どうやって受け取りますか？", ["receive"]
+    elif ("how", "from") in kinds:
+        names = list(dict.fromkeys(r["from"] for r in step_receives(x) if r["from"] and not is_step_ref(r["from"]) and _how_unknown(r["how"])))
+        if len(names) > 1 and not any(is_actor_name(v) or place_box_name(v) for v in names):
+            q = f"{n}{act}の{''.join('「' + v + '」' for v in names[:3])}は、それぞれどこにありますか？ どうやって見ますか？"  # ファイル・帳票（人でも置き場所でもない）
+            extra = _item_choices(cfg, "sources")
+        elif len(names) > 1:
+            q = f"{n}{act}で、{'・'.join(names[:3])}からは、それぞれどうやって受け取りますか？"
+        else:
+            src = kinds[("how", "from")]
+            what = next((r["what"] for r in step_receives(x) if r["from"] == names[0] and r["what"]), "") if names else ""
+            if not is_actor_name(src) and not place_box_name(src):
+                q = f"{n}{act}の「{src}」は、どこにありますか？ どうやって見ますか？"  # ファイル・ノート・帳票（人でも置き場所でもない）
+            else:
+                q = f"{n}{act}で、{src}からの「{what}」は、どうやって受け取りますか？" if what else f"{n}{act}で、{src}からはどうやって受け取りますか？"
+            extra = _item_choices(cfg, "sources")
+        keys = ["how"]
+    elif ("how", "to") in kinds and ("to_use", "what") in kinds:
+        q, keys = f"{n}{act}で、{kinds[('how', 'to')]}には何を、どうやって{give}ますか？", ["how", "to_use"]
+    elif ("how", "to") in kinds and ("to_use", "use") in kinds:
+        q, keys = f"{n}{act}で、{kinds[('how', 'to')]}にはどうやって渡しますか？ {kinds[('how', 'to')]}は、{thing}を何に使いますか？", ["how", "to_use"]
+    elif ("how", "to") in kinds:
+        q, extra, keys = f"{n}{act}で、{kinds[('how', 'to')]}にはどうやって{give}ますか？", _hand_chips(), ["how"]
+    elif ("to_use", "what") in kinds:
+        q, keys = f"{n}{act}で、{kinds[('to_use', 'what')]}には何を{give}ますか？", ["to_use"]
+    elif ("to_use", "none") in kinds:
+        q, extra, keys = f"{n}{act}のあと、どこかに入力したり、誰かに渡したりしますか？", ["どちらもしない"], ["to_use"]
     else:
-        q = f"{n}で{name}に渡したものは、何に使われますか？"
-    return mask_person_names(q), _limit_chips(list(dict.fromkeys(extra + _split_choices(cfg["unknown_chips"]))), cfg)
+        q, keys = f"{n}{act}で、{kinds[('to_use', 'use')]}は{thing}を何に使いますか？", ["to_use"]
+    return mask_person_names(q), _limit_chips(list(dict.fromkeys(extra + _split_choices(cfg["unknown_chips"]))), cfg), [f"{no}:{k}" for k in keys]
 
 
 GAP_ASK_LIMIT = 2  # 1つの手順の1つの要素を本人に確かめる回数（これだけ聞いたら、分からないものとして先へ進む）
-_NONE_ANSWER_RE = re.compile(r"(?:ない|なし|ません|不明|いいえ)(?:です|よ|ね)?[。．！!]?$")
+_NONE_ANSWER_RE = re.compile(r"(?:ない|なし|ません|不明|いいえ|[分わ]からん|[分わ]からへん|知らん|あらへん|せえへん|しいひん)(?:です|っす|よ|ね|わ|で|な|けど|かな)*[。．！!]?$")
 
 
 def _is_none_answer(text, cfg):
@@ -6099,13 +6689,21 @@ def _is_none_answer(text, cfg):
     return bool(t) and len(t) <= 20 and (t in _split_choices(cfg["unknown_chips"]) or bool(_NONE_ANSWER_RE.search(t)))
 
 
-_DONE_ANSWER_RX = re.compile(r"以上|終わり|おわり|これで全部|これだけ|全部です")
+_DONE_ANSWER_RX = re.compile(r"(?:(?:手順|作業|やること)は)?(?:もう|これで|それで|あとは)?(?:以上|終わり|おわり|おしまい|全部|これだけ|完了)(?:です|だ|だよ|ですね|になります|かな)?[。．！!\s]*")
+_DONE_TAIL = r"(?:です|だ|だよ|ですね|でいい(?:です)?|で(?:OK|大丈夫|終わり|全部|以上)(?:です)?)?[。．！!\s]*"
+
+
+# 作業を言ったあとに「〜しておわり」「〜したら終了」「。以上です」と言った答え（その作業を手順に足して、手順を言い終えたものとする）
+_ENDS_DONE_RX = re.compile(r"(?:て|で|たら|[、。，,\s])(?:それで|これで)?(?:おわり|終わり|おしまい|終了|完了|以上)(?:です|だ|かな|ですね|になります|や|やな)?[。．！!\s]*$")
 
 
 def _is_done_answer(text, cfg):
-    """本人の「ここまで」「以上」「終わり」という答え（手順を言い終えた。短い答えだけ）"""
+    """本人の「ここまで」「以上」「終わり」という答え（手順を言い終えた）。答えの全体がその言葉のときだけ
+    （「50万円以上は部長の承認をもらう」「ここまでを午前にやる」のような、作業の文の中の言葉は数えない）"""
     t = str(text or "").strip()
-    return bool(t) and len(t) <= 30 and (_done_word(cfg["chip_done"]) in t or bool(_DONE_ANSWER_RX.search(t)))
+    if not t or len(t) > 30:
+        return False
+    return t == cfg["chip_done"] or bool(re.fullmatch(re.escape(_done_word(cfg["chip_done"])) + _DONE_TAIL, t)) or bool(_DONE_ANSWER_RX.fullmatch(t))
 
 
 def _settle_gaps(steps, keys):
@@ -6119,9 +6717,12 @@ def _settle_gaps(steps, keys):
 
 
 def _lead_sentence(reply):
-    """AI の返事の最初の一言（「なるほど、〜ですね。」）。質問や長い文は使わない"""
+    """AI の返事の最初の一言（「なるほど、〜ですね。」）。質問・お願い・手順の番号の入った文（サーバーが書く質問と重なる）や、長い文は使わない"""
     m = re.match(r"[^。？?！!\n]{1,60}。", reply)
-    return m.group(0) if m else ""
+    lead = m.group(0) if m else ""
+    if re.search(r"ください|教えて|ですか|ますか", lead) or (re.search(r"[①-⑳]", lead) and not re.search(r"直し|変え|修正|消し|外し|足し|追加|入れ替え", lead)):
+        return ""  # 手順の番号が入っていてよいのは、直したことを伝える一言（「④の報告先を班長に直しました。」）だけ
+    return lead
 
 
 def _drop_done_chip(reply, chips, chip_done):
@@ -8026,7 +8627,7 @@ def _flow_views(state, r, shown=0):
             at.setdefault(key, i)
     # graph: 図の上で手直しする部品に渡す図。cuts: 図の線を手で消すときに、手順から外す項目
     return {"view": {"title": view["title"], "steps": steps}, "frames": [part.render() for part in parts.values()],
-            "diagram": whole.render() if whole else "", "cuts": whole.cuts() if whole else [], "graph": steps_graph(whole, at) if whole else None}
+            "diagram": whole.render() if whole else "", "cuts": whole.cuts() if whole else [], "graph": steps_graph(whole, at, own, me) if whole else None}
 
 
 def _steps_diagram(view, r):
@@ -10212,7 +10813,7 @@ TEMPLATES = {
 <h2 class="mb-3">AI の聞き取りの設定{{ C.tip("「自動化したい業務を登録」で AI が本人に聞くときの、項目・順番・聞き方・ルール・道具を決めます。保存するとすぐ効きます（再起動は不要）。ここで変えられないのは、1回に1問だけ聞くこと、答えの形（JSON と state）、推測で手順を作らないこと、返事に氏名を書かないこと、「分からない」を unknowns に入れて先へ進むことです。") }}</h2>
 <div id="iq-app">
   <div class="card mb-3"><div class="card-body">
-    <h5 class="card-title">聞き方のルール{{ C.tip("返事の長さは1回の返事の字数の上限。選択肢の数は、答えが選択で済むときに AI が出すボタンの数。「必ず入れる選択肢」は、どの質問の選択肢にも足す語（空なら足さない）。「手順の終わりの選択肢」は、手順が「完了に必要な手順の数」に届き、入っている手順の確かめる要素（下の「手順ごとに確かめる要素」）を確かめ終えてから出すボタンの文言。「回数に数える質問の上限」は、手順を聞く質問と必須要素の確認を除いた質問の数。「完了に必要な手順の数」に届き、任意でない項目がそろうと、AI は「この流れで合っていますか？」と確認に入ります。") }}</h5>
+    <h5 class="card-title">聞き方のルール{{ C.tip("返事の長さは1回の返事の字数の上限。選択肢の数は、答えが選択で済むときに AI が出すボタンの数。「必ず入れる選択肢」は、どの質問の選択肢にも足す語（空なら足さない）。「手順の終わりの選択肢」は、手順が「完了に必要な手順の数」に届き、入っている手順の確かめる要素（下の「手順ごとに確かめる要素」）を確かめ終えてから出すボタンの文言。「回数に数える質問の上限」は、手順を聞く質問と必須要素の確認を除いた質問の数。「完了に必要な手順の数」に届き、任意でない項目がそろうと、「この流れで合っていますか？」と確認に入ります。本人が「ここまで」「以上です」と答えるか、確認のあとで「まだあります」と答えたときの進め方は、サーバーが決めます（AI を呼ばないので、すぐ返ります）。手順の上限は、複雑な業務でも途中で打ち切られないように 30 を既定にしています。") }}</h5>
     <div class="row g-2 align-items-end">
       {{ rule_input('reply_chars', '返事の長さ（字以内）') }}
       {{ rule_input('chips_min', '選択肢の数（最少）') }}
@@ -10232,7 +10833,7 @@ TEMPLATES = {
   </div></div>
   <div class="row g-3 mb-3">
     <div class="col-lg-6"><div class="card h-100"><div class="card-body">
-      <h5 class="card-title">手順ごとに確かめる要素{{ C.tip("手順を聞くたびに AI がそろえようとする要素。足りなければ、その手順の番号と名前を添えて確かめます。「どうする」（何を・どこから・どうするが分かる文に直す）はいつも確かめます。\n「だれが」のほかの要素は、手順に入っているか（本人が「ない」「分からない」と答えたか）をサーバーも確かめます。確かめ終えるまで「手順の終わりの選択肢」は出さず、AI が聞かずに先へ進もうとしたら、サーバーが代わりに本人に聞きます（同じ要素を聞くのは2回まで）。\n「だれが」は、本人が言わなければ本人とします。2番目からの手順の「なにを・どこから」は、本人が言わなければ前の手順の結果を使うものとします。\n入力先も渡す相手もない手順（確認するだけの手順）は、途中なら次の手順に続くものとし、最後の手順だけ、本人が手順を言い終えたときに「どこへ・だれに」を確かめます。") }}</h5>
+      <h5 class="card-title">手順ごとに確かめる要素{{ C.tip("手順ごとにそろえる要素。AI は本人の答えを読み取って手順に入れ、足りない要素はサーバーが見つけて、その手順の番号と名前を添えて本人に聞きます（質問の文はサーバーが書くので、聞き方がぶれません）。「どうする」（何を・どこから・どうするが分かる文に直す）はいつも確かめます。\n「だれが」のほかの要素は、手順に入っているか（本人が「ない」「分からない」と答えたか）を確かめます。確かめ終えるまで「手順の終わりの選択肢」は出しません（同じ要素を聞くのは2回まで）。\n「システム」「あのExcel」「関係者」「上」のようなあいまいな名前は、何というシステム・ファイルか、どの部署・役職の人かを聞き直します。受け取り方が手順の文で分かるとき（「メールで受け取る」「借りてくる」）は聞きません。依頼・連絡・承認の手順は、何を伝えるかを聞きません。\n「だれが」は、本人が言わなければ本人とします。2番目からの手順の「なにを・どこから」は、本人が言わなければ前の手順の結果を使うものとします。\n入力先も渡す相手もない手順（確認するだけの手順）は、途中なら次の手順に続くものとし、最後の手順だけ、本人が手順を言い終えたときに「どこへ・だれに」を確かめます。") }}</h5>
       <div id="iq-elements"></div>
     </div></div></div>
     <div class="col-lg-6"><div class="card h-100"><div class="card-body">
@@ -10405,12 +11006,12 @@ TEMPLATES = {
     <h5 class="card-title">大きな見出し</h5>
     <div class="row g-2">
       <div class="col-md-6"><label class="form-label small mb-0" for="pv-headline">1行目</label><input type="text" class="form-control form-control-sm" id="pv-headline" name="headline" maxlength="{{ limits.headline }}" value="{{ p.headline }}"></div>
-      <div class="col-md-6"><label class="form-label small mb-0" for="pv-accent">2行目{{ C.tip("青から紫のグラデーションの色を付けて出します。") }}</label><input type="text" class="form-control form-control-sm" id="pv-accent" name="accent" maxlength="{{ limits.accent }}" value="{{ p.accent }}"></div>
+      <div class="col-md-6"><label class="form-label small mb-0" for="pv-accent">2行目{{ C.tip("青い色を付けて出します。") }}</label><input type="text" class="form-control form-control-sm" id="pv-accent" name="accent" maxlength="{{ limits.accent }}" value="{{ p.accent }}"></div>
       <div class="col-12"><label class="form-label small mb-0" for="pv-lead">見出しの下の一文</label><input type="text" class="form-control form-control-sm" id="pv-lead" name="lead" maxlength="{{ limits.lead }}" value="{{ p.lead }}"></div>
     </div>
   </div></div>
   <div class="card mb-3"><div class="card-body">
-    <h5 class="card-title">目指す姿{{ C.tip("見出しの下に、暗い色の帯で大きく出します。改行したところで行を分けます。両方空にすると出しません。") }}</h5>
+    <h5 class="card-title">目指す姿{{ C.tip("見出しの下に、白いカードで大きく出します。改行したところで行を分けます。両方空にすると出しません。") }}</h5>
     <div class="mb-2"><label class="form-label small mb-0" for="pv-vision">大きな文</label><textarea class="form-control form-control-sm" id="pv-vision" name="vision" rows="2" maxlength="{{ limits.vision }}">{{ p.vision }}</textarea></div>
     <div><label class="form-label small mb-0" for="pv-vision-text">その下の文</label><textarea class="form-control form-control-sm" id="pv-vision-text" name="vision_text" rows="2" maxlength="{{ limits.vision_text }}">{{ p.vision_text }}</textarea></div>
   </div></div>
@@ -10432,7 +11033,7 @@ TEMPLATES = {
   </div></div>
   {% endfor %}
   <div class="card mb-3"><div class="card-body">
-    <h5 class="card-title">一番下のメッセージ{{ C.tip("ページの一番下に、色を付けて大きく出します。空にすると出しません。") }}</h5>
+    <h5 class="card-title">一番下のメッセージ{{ C.tip("ページの一番下に、青い色で大きく出します。空にすると出しません。") }}</h5>
     <input type="text" class="form-control form-control-sm" id="pv-closing" name="closing" maxlength="{{ limits.closing }}" value="{{ p.closing }}" aria-label="一番下のメッセージ" placeholder="例: 一緒に、製造部を変えていきましょう！">
   </div></div>
   <div class="d-flex flex-wrap gap-2 mb-4">
@@ -11943,11 +12544,13 @@ document.addEventListener("click", function (e) {
         <marker id="fe-arrow-work" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#57514b"/></marker>
         <marker id="fe-arrow-temp" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#f08c00"/></marker>
       </defs>
+      <g id="fe-lanes"></g>
       <g id="fe-frames"></g>
       <g id="fe-edges"></g>
       <g id="fe-temp"></g>
     </svg>
     <div id="fe-nodes"></div>
+    <svg class="fe-svg fe-svg-top" id="fe-top"></svg>
     <div id="fe-grips"></div>
   </div>
   <div class="fe-selection" id="fe-selection"></div>
@@ -13365,8 +13968,8 @@ document.addEventListener("click", function (e) {
       <div id="rq-intake" class="rq-intake d-none">
         <div class="rq-flowpane" id="rq-flowpane">
           <div class="rq-flowhead">
-            <span class="rq-flowtitle"><span id="rq-flow-title">流れ図</span>{{ C.tip("流れ図は、図の上で自由に直せます（直した内容は、手順と会話にも入ります）。\n箱をつまんで動かす（何もない所をつまむと図が動く。Ctrl を押しながらホイールで拡大・縮小）\n箱のふちの ● から引っぱると線を引く（相手の箱の上で離す。何もない所で離すと、そこに新しい箱ができる）\n線を押すと、向きを反転・渡し方を直す・消す。線の端の ● をつまむと、つなぎ替える\n番号つきの箱を押すと、図の上に入力欄が出る（だれが・受け取るもの・渡す相手まで直せる）\n情報の箱はダブルクリックで名前を直す。箱を選んで ✕（か Delete）で消す\n何もない所をダブルクリックすると、箱を足す。「＋ 手順」「＋ 情報」でも足せる\n「整える」で、箱を並べ直す。「元に戻す」で、ひとつ前の流れに戻す\n手順の左の ⋮⋮ をつまんで上下に動かしても、順番を入れ替えられます。\n流れ図と会話の境目を左右に動かすと、幅を変えられます。") }}</span>
-            <span class="rq-flowhead-right"><button type="button" class="btn btn-sm rq-step-add d-none" id="rq-step-add" title="手順を足す（図の上に入力欄が出ます）"><i class="bi bi-plus-lg"></i> 手順</button><button type="button" class="btn btn-sm rq-step-add rq-fe-tool d-none" id="fe-add-info" title="情報（ファイル・帳票・相手など）の箱を足す"><i class="bi bi-plus-lg"></i> 情報</button><button type="button" class="btn btn-link btn-sm rq-undo rq-fe-tool d-none" id="fe-layout" title="箱を並べ直して、全体を出す"><i class="bi bi-grid-3x2-gap"></i> 整える</button><button type="button" class="btn btn-link btn-sm rq-undo d-none" id="rq-undo"><i class="bi bi-arrow-counterclockwise"></i> 元に戻す</button><button type="button" class="btn btn-link btn-sm rq-replay d-none" id="rq-replay"><i class="bi bi-play-fill"></i> 最初から見る</button><span class="rq-stepcount" id="rq-stepcount">手順 0</span></span>
+            <span class="rq-flowtitle"><span id="rq-flow-title">流れ図</span>{{ C.tip("流れ図は、人・部署ごとの列（レーン）に分けて、手順を上から下へ並べます。左の列がシステム・ファイル、そのとなりが自分、右が相手です。太い線は仕事の流れ、青い線は情報の流れです（「レーン」を押すと、自由な並びと切り替わります。列が多いときは、会話との境目を右へ動かすと列が増えます）。\n流れ図は、図の上で自由に直せます（直した内容は、手順と会話にも入ります）。\n箱をつまんで動かす（何もない所をつまむと図が動く。Ctrl を押しながらホイールで拡大・縮小）\n箱のふちの ● から引っぱると線を引く（相手の箱の上で離す。何もない所で離すと、そこに新しい箱ができる）\n線を押すと、向きを反転・渡し方を直す・消す。線の端の ● をつまむと、つなぎ替える\n番号つきの箱を押すと、図の上に入力欄が出る（だれが・受け取るもの・渡す相手まで直せる）\n情報の箱はダブルクリックで名前を直す。箱を選んで ✕（か Delete）で消す\n何もない所をダブルクリックすると、箱を足す。「＋ 手順」「＋ 情報」でも足せる\n「整える」で、箱を並べ直す。「元に戻す」で、ひとつ前の流れに戻す\n手順の左の ⋮⋮ をつまんで上下に動かしても、順番を入れ替えられます。\n流れ図と会話の境目を左右に動かすと、幅を変えられます。") }}</span>
+            <span class="rq-flowhead-right"><button type="button" class="btn btn-sm rq-step-add d-none" id="rq-step-add" title="手順を足す（図の上に入力欄が出ます）"><i class="bi bi-plus-lg"></i> 手順</button><button type="button" class="btn btn-sm rq-step-add rq-fe-tool d-none" id="fe-add-info" title="情報（ファイル・帳票・相手など）の箱を足す"><i class="bi bi-plus-lg"></i> 情報</button><button type="button" class="btn btn-link btn-sm rq-undo rq-lane rq-fe-tool d-none" id="fe-lane" aria-pressed="true" title="人・部署ごとの列（スイムレーン）に並べる。もう一度押すと、自由な並びに戻す"><i class="bi bi-layout-three-columns"></i> レーン</button><button type="button" class="btn btn-link btn-sm rq-undo rq-fe-tool d-none" id="fe-layout" title="箱を並べ直して、全体を出す"><i class="bi bi-grid-3x2-gap"></i> 整える</button><button type="button" class="btn btn-link btn-sm rq-undo d-none" id="rq-undo"><i class="bi bi-arrow-counterclockwise"></i> 元に戻す</button><button type="button" class="btn btn-link btn-sm rq-replay d-none" id="rq-replay"><i class="bi bi-play-fill"></i> 最初から見る</button><span class="rq-stepcount" id="rq-stepcount">手順 0</span></span>
           </div>
           <div class="rq-flowwrap">
             <div class="rq-flowbox" id="rq-flow"><div class="rq-flow-empty">ここに流れができていきます</div></div>
@@ -13496,36 +14099,35 @@ document.addEventListener("click", function (e) {
 {% macro lines(items) %}{% for line in items %}{{ line }}{% if not loop.last %}<br>{% endif %}{% endfor %}{% endmacro %}
 {% block content %}
 <article class="pv">
+  <h1 class="pv-page">{{ C.tab('purpose') }}</h1>
+  {% if p.headline or p.accent or p.lead %}
   <header class="pv-hero">
-    <h1 class="pv-kicker">{{ C.tab('purpose') }}</h1>
-    {% if p.headline or p.accent %}<p class="pv-headline">{{ p.headline }}{% if p.headline and p.accent %}<br>{% endif %}{% if p.accent %}<span class="pv-grad">{{ p.accent }}</span>{% endif %}</p>{% endif %}
+    {% if p.headline or p.accent %}<p class="pv-headline">{{ p.headline }}{% if p.headline and p.accent %}<br>{% endif %}{% if p.accent %}<span class="pv-accent">{{ p.accent }}</span>{% endif %}</p>{% endif %}
     {% if p.lead %}<p class="pv-sub">{{ p.lead }}</p>{% endif %}
   </header>
+  {% endif %}
   {% if p.vision_lines or p.vision_text_lines %}
-  <section class="pv-vision" aria-labelledby="pv-vision-h">
-    <h2 class="pv-kicker" id="pv-vision-h">目指す姿</h2>
+  <h2 class="section-title" id="pv-vision-h">目指す姿</h2>
+  <section class="card pv-vision" aria-labelledby="pv-vision-h"><div class="card-body">
     {% if p.vision_lines %}<p class="pv-vision-title">{{ lines(p.vision_lines) }}</p>{% endif %}
     {% if p.vision_text_lines %}<p class="pv-vision-text">{{ lines(p.vision_text_lines) }}</p>{% endif %}
-  </section>
+  </div></section>
   {% endif %}
   {% if p.chapters %}
-  <section class="pv-steps" aria-labelledby="pv-steps-h">
-    <h2 class="pv-kicker" id="pv-steps-h">そのために、やること</h2>
+  <h2 class="section-title" id="pv-steps-h">そのために、やること</h2>
+  <div class="pv-steps">
     {% for ch in p.chapters %}
-    <div class="pv-chapter">
-      <span class="pv-no" aria-hidden="true">{{ "%02d"|format(loop.index) }}</span>
-      <div class="pv-body">
-        {% if ch.title %}<h3 class="pv-title">{{ ch.title }}</h3>{% endif %}
-        {% if ch.lines %}<p class="pv-text">{{ lines(ch.lines) }}</p>{% endif %}
-        {% if ch.links %}<div class="pv-links">
-          {% for ln in ch.links %}<a class="pv-link" href="{{ ln.href }}">{{ ln.label }}<i class="bi bi-arrow-right" aria-hidden="true"></i></a>
-          {% endfor %}</div>{% endif %}
-      </div>
-    </div>
+    <section class="card pv-chapter"><div class="card-body">
+      <div class="pv-head"><span class="pv-no" aria-hidden="true">{{ "%02d"|format(loop.index) }}</span>{% if ch.title %}<h3 class="pv-title">{{ ch.title }}</h3>{% endif %}</div>
+      {% if ch.lines %}<p class="pv-text">{{ lines(ch.lines) }}</p>{% endif %}
+      {% if ch.links %}<div class="pv-links">
+        {% for ln in ch.links %}<a class="btn btn-primary pv-link" href="{{ ln.href }}">{{ ln.label }}<i class="bi bi-arrow-right" aria-hidden="true"></i></a>
+        {% endfor %}</div>{% endif %}
+    </div></section>
     {% endfor %}
-  </section>
+  </div>
   {% endif %}
-  {% if p.closing %}<p class="pv-closing"><span>{{ p.closing }}</span></p>{% endif %}
+  {% if p.closing %}<p class="pv-closing">{{ p.closing }}</p>{% endif %}
 </article>
 {% endblock %}
 ''',
@@ -14073,6 +14675,9 @@ document.addEventListener("DOMContentLoaded", function () {
     if (SHAPE_PATHS[shape]) div.appendChild(shapeBg(shape));
     div.style.left = (n.x || 0) + "px";
     div.style.top = (n.y || 0) + "px";
+    if (n.w) { div.style.width = n.w + "px"; div.style.maxWidth = "none"; }
+    if (n.who_off) div.classList.add("fe-who-off");
+    if (n.ghost_on) div.classList.add("fe-ghost");
     if (selected.indexOf(n.id) !== -1) div.classList.add("fe-selected");
     if (linkSource === n.id) div.classList.add("fe-link-source");
 
@@ -14196,7 +14801,12 @@ document.addEventListener("DOMContentLoaded", function () {
     var c1x = p.x1 + p.n1[0] * k1, c1y = p.y1 + p.n1[1] * k1, c2x = p.x2 + p.n2[0] * k2, c2y = p.y2 + p.n2[1] * k2;
     return { d: "M " + p.x1 + " " + p.y1 + " C " + c1x + " " + c1y + ", " + c2x + " " + c2y + ", " + p.x2 + " " + p.y2,
       mx: 0.125 * p.x1 + 0.375 * c1x + 0.375 * c2x + 0.125 * p.x2,
-      my: 0.125 * p.y1 + 0.375 * c1y + 0.375 * c2y + 0.125 * p.y2 };
+      my: 0.125 * p.y1 + 0.375 * c1y + 0.375 * c2y + 0.125 * p.y2,
+      at: function (t) {
+        var u = 1 - t;
+        return [u * u * u * p.x1 + 3 * u * u * t * c1x + 3 * u * t * t * c2x + t * t * t * p.x2, u * u * u * p.y1 + 3 * u * u * t * c1y + 3 * u * t * t * c2y + t * t * t * p.y2];
+      },
+      ends: [p.x1, p.y1, p.x2, p.y2] };
   }
 
   function svgEl(tag, attrs) {
@@ -14239,14 +14849,21 @@ document.addEventListener("DOMContentLoaded", function () {
     });
   }
 
+  var drawnEnds = {};  // 線の id → いま描いている線の両はし（選んだ線の ● を、描いた線のはしに出す）
   function drawEdges() {
+    drawLanes();
     drawFrames();
     els.edges.innerHTML = "";
+    drawnEnds = {};
+    var topLayer = document.getElementById("fe-top"), lanes = laneMode() && !!laneGeo, merged = lanes ? laneMerged() : null, rects = lanes ? laneRects() : null, seq = 0;
+    if (topLayer) topLayer.innerHTML = "";
     G.edges.forEach(function (e) {
-      if (hiddenEdge(e)) return;
-      var p = endpoints(tailOf(e), headOf(e));
+      if (hiddenEdge(e) || (merged && merged.hide[e.id])) return;
+      var tail = (merged && merged.tail[e.id]) || tailOf(e);
+      var p = endpoints(tail, headOf(e));
       if (!p) return;
-      var c = curve(p);
+      var c = (lanes && laneRoute(tail, headOf(e), rects, seq++)) || curve(p);
+      drawnEnds[e.id] = c.ends;
       var type = e.type === "work" ? "work" : "info";
       var g = svgEl("g", { "class": "fe-edge-group" + (e.id === selectedEdge ? " fe-edge-selected" : ""), "data-id": e.id });
       var hit = svgEl("path", { d: c.d, "class": "fe-hit" });
@@ -14254,19 +14871,33 @@ document.addEventListener("DOMContentLoaded", function () {
       path.setAttribute("marker-end", "url(#fe-arrow-" + type + ")");
       g.appendChild(hit);
       g.appendChild(path);
-      var lab = edgeLabel(e);
+      var lab = lanes && type === "work" ? "" : edgeLabel(e);  // スイムレーンでは、仕事の線に「前が伝えに行く」などを書かない
       if (lab) {
-        var t = svgEl("text", { x: c.mx, y: c.my - 4, "class": "fe-edge-label", "text-anchor": "middle" });
+        var ly = c.my - 4;
+        if (lanes && c.at && Math.abs(c.ends[3] - c.ends[1]) > 150) ly = c.ends[3] + (c.ends[3] > c.ends[1] ? -20 : 28);  // 縦に長い線は、まん中ではなく矢印の先のそばに名前を出す
+        var t = svgEl("text", { x: c.mx, y: ly, "class": "fe-edge-label", "text-anchor": "middle" });
         var mr = edgeMethodRow(e), glyph = mr && mr.icon ? iconGlyph(mr.icon) : "", gc = e.method_guess ? "fe-edge-guess" : "";
         if (mr) {
-          var before = lab.slice(0, lab.length - mr.label.length);
+          // スイムレーンは列のあいだが狭いので、渡し方だけを書く（何を渡すかは、手順の箱とできるものの箱で分かる）
+          var before = lanes ? "" : lab.slice(0, lab.length - mr.label.length), name = lanes ? mr.label.replace(/（[^）]*）$/, "") : mr.label;
           if (before) tspan(t, {}, before);
           if (glyph) tspan(t, { "class": ("fe-edge-icon " + gc).trim() }, glyph);
-          tspan(t, glyph ? { dx: 2, "class": gc } : { "class": gc }, mr.label);
+          tspan(t, glyph ? { dx: 2, "class": gc } : { "class": gc }, name);
         } else {
-          t.textContent = lab;
+          t.textContent = lanes && lab.length > 9 ? lab.slice(0, 8) + "…" : lab;
         }
-        g.appendChild(t);
+        if (lanes && topLayer) {
+          // スイムレーンは列のあいだが狭いので、線の名前は箱より上の層に、白い札にして出す（箱のふちに少し重なっても読める）
+          var pill = svgEl("g", { "class": "fe-edge-pill" });
+          topLayer.appendChild(pill);
+          pill.appendChild(t);
+          try {
+            var bb = t.getBBox();
+            pill.insertBefore(svgEl("rect", { x: bb.x - 4, y: bb.y - 1, width: bb.width + 8, height: bb.height + 2, rx: 7 }), t);
+          } catch (err) { /* 図が出ていないあいだは、札の大きさを測れない */ }
+        } else {
+          g.appendChild(t);
+        }
       }
       g.addEventListener("click", function (ev) { ev.stopPropagation(); selectEdge(e.id); openEdgePopover(e.id, ev); });
       els.edges.appendChild(g);
@@ -14279,8 +14910,9 @@ document.addEventListener("DOMContentLoaded", function () {
     els.grips.innerHTML = "";
     var e = selectedEdge ? edgeById(selectedEdge) : null;
     if (!e) { selectedEdge = null; return; }
-    var p = endpoints(tailOf(e), headOf(e));
+    var p = endpoints(tailOf(e), headOf(e)), drawn = drawnEnds[e.id];
     if (!p) return;
+    if (drawn) p = { x1: drawn[0], y1: drawn[1], x2: drawn[2], y2: drawn[3] };
     [["tail", p.x1, p.y1, "線の出どころ"], ["head", p.x2, p.y2, "線の行き先"]].forEach(function (row) {
       var grip = uiEl("span", "fe-grip fe-grip-" + row[0]);
       grip.style.left = row[1] + "px";
@@ -15206,6 +15838,12 @@ document.addEventListener("DOMContentLoaded", function () {
     if (HOSTED) { if (G.nodes.length) { hostLayout(); if (host) host.arranged(); } return; }
     if (autoLayout()) { fitView(); pushHistory(); }  // 並べられなかったときは、画面も履歴も変えない
   });
+  onClick("fe-lane", function () {
+    laneOn = !laneOn;
+    try { localStorage.setItem(LANE_KEY, laneOn ? "1" : "0"); } catch (err) { /* 覚えられなくても切り替えられる */ }
+    laneButton();
+    if (G.nodes.length) { hostLayout(); if (host) host.arranged(); }
+  });
   onClick("fe-fit", function () { if (HOSTED) hostFit(); else fitView(); });
   onClick("fe-zoom-in", function () { zoomAt(1.25); });
   onClick("fe-zoom-out", function () { zoomAt(1 / 1.25); });
@@ -15225,6 +15863,10 @@ document.addEventListener("DOMContentLoaded", function () {
       l = Math.min(l, n.x - (f ? FRAME_PAD : 0)); t = Math.min(t, n.y - (f ? FRAME_TOP : 0));
       r = Math.max(r, n.x + s.w + (f ? FRAME_PAD : 0)); b = Math.max(b, n.y + s.h + (f ? FRAME_PAD : 0));
     });
+    if (l !== Infinity && laneMode() && laneGeo) {  // スイムレーンは、列の帯まで入れる
+      l = Math.min(l, 0); t = Math.min(t, 0);
+      r = Math.max(r, laneGeo.right); b = Math.max(b + LG.pad, laneGeo.bottom) + LG.edge;
+    }
     return l === Infinity ? null : { x: l, y: t, w: Math.max(1, r - l), h: Math.max(1, b - t) };
   }
   function hostRoom() { return { w: Math.max(120, els.container.clientWidth - 56), h: Math.max(280, window.innerHeight - 190) }; }
@@ -15244,6 +15886,8 @@ document.addEventListener("DOMContentLoaded", function () {
   }
   // 横並びと縦並びの両方で並べてみて、大きく出せるほうにする（いまの向きと大差なければ、向きを変えない）
   function hostLayout() {
+    if (laneMode()) { laneLayout(); hostFit(); return; }
+    laneOff();
     var room = hostRoom(), tried = {};
     ["LR", "TB"].forEach(function (dir) {
       if (!autoLayout(dir)) return;
@@ -15330,7 +15974,7 @@ document.addEventListener("DOMContentLoaded", function () {
     var nodes = (graph ? graph.nodes || [] : []).map(function (n) { return Object.assign({}, n); }), fresh = [];
     nodes.forEach(function (n) {
       var prev = (old[keyOf(n)] || []).shift();
-      if (prev) { n.x = prev.x; n.y = prev.y; taken.push(prev); if (!opts.replay) n.at = 0; }  // 前からある箱は、すぐ出す（最初から見るときは、出てくる順番のまま）
+      if (prev) { n.x = prev.x; n.y = prev.y; n.w = prev.w; n.who_off = prev.who_off; n.ghost_on = prev.ghost_on; taken.push(prev); if (!opts.replay) n.at = 0; }  // 前からある箱は、すぐ出す（最初から見るときは、出てくる順番のまま）
     });
     // 手で足した箱のうち、手順に入ったもの（used）の位置は、同じ種類の新しい箱が引き継ぐ。まだ手順に入っていない箱は、そのまま残す
     G.nodes.forEach(function (n) {
@@ -15345,13 +15989,301 @@ document.addEventListener("DOMContentLoaded", function () {
       n.x = 0; n.y = 0; n.isNew = had;
       fresh.push(n.id);
     });
-    G = { nodes: nodes, edges: (graph ? graph.edges || [] : []).map(function (e) { return Object.assign({}, e); }), frames: (graph && graph.frames) || {}, suppressed_nodes: [], suppressed_edges: [] };
+    G = { nodes: nodes, edges: (graph ? graph.edges || [] : []).map(function (e) { return Object.assign({}, e); }), frames: (graph && graph.frames) || {}, lanes: (graph && graph.lanes) || (had ? G.lanes : null) || [],
+      suppressed_nodes: [], suppressed_edges: [] };
     revealUpto = opts.upto === undefined ? Infinity : opts.upto;
     renderAll();
+    laneButton();
     if (!nodes.length) return fresh;
     if (!opts.pinned || !had || fresh.length === nodes.length) hostLayout();
-    else if (fresh.length) { placeFresh(fresh); hostFit(); }
+    else if (fresh.length) { if (laneMode() && laneGeo) lanePlaceFresh(fresh); else placeFresh(fresh); hostFit(); }
     return fresh;
+  }
+
+  // ---------- スイムレーン（聞き取りの流れ図）: 人・部署ごとの縦の列に分け、手順を上から下へ並べる ----------
+  // 手順が多くても字が小さくならないように、幅は欄に合わせ（列が多いときは箱を細くして字を折り返す）、縦に伸びるぶんはページのスクロールに任せる。
+  // 「レーン」のボタンで、いままでの自由な並びと切り替える（選んだほうを、このブラウザーに覚える）
+  var LANE_KEY = "rq-flow-lanes", laneOn = true, laneGeo = null;
+  try { laneOn = localStorage.getItem(LANE_KEY) !== "0"; } catch (err) { laneOn = true; }
+  // gut: 列と列のあいだ / gap: 手順の段と段のあいだ / sub: 同じ段の箱のあいだ / head: 列の見出しの高さ / side: 箱の左右にはみ出す列の帯 / edge: 図のふち
+  var LG = { gut: 50, gap: 30, sub: 12, head: 42, side: 16, edge: 8, pad: 16 };
+  var LANE_W = { things: [116, 150], me: [156, 204], people: [104, 142], others: [112, 150] };  // 列の箱の幅（いちばん細いとき・ふつう）
+  var LANE_DEFS = { things: { key: "things", title: "システム・ファイル", icon: "bi-hdd-stack", kind: "things" }, me: { key: "me", title: "自分", icon: "bi-person-circle", kind: "me" },
+    others: { key: "others", title: "そのほか", icon: "bi-people-fill", kind: "others" } };
+  var LANE_MIN_ZOOM = 0.8, laneAlias = {};  // laneAlias: 欄の幅に収まらず「そのほか」の列にまとめた列
+  function laneMode() { return HOSTED && laneOn && !!(G.lanes && G.lanes.length); }
+  function laneKey(n) { var k = n.lane || (typeOf(n) === "info" ? "things" : "me"); return laneAlias[k] || k; }  // 手で足した箱: 情報は「システム・ファイル」、作業は「自分」
+  function laneButton() {
+    var b = document.getElementById("fe-lane");
+    if (!b) return;
+    b.classList.toggle("active", laneOn);
+    b.setAttribute("aria-pressed", laneOn ? "true" : "false");
+  }
+  // いま出す列（箱のある列だけ。左から: システム・ファイル → 自分 → 人・部署）
+  function laneList() {
+    var used = {}, have = {}, out = [];
+    G.nodes.forEach(function (n) { used[laneKey(n)] = true; });
+    (G.lanes || []).forEach(function (l) { have[l.key] = l; });
+    if (used.things) out.push(have.things || LANE_DEFS.things);
+    out.push(have.me || LANE_DEFS.me);
+    (G.lanes || []).forEach(function (l) { if (l.key !== "things" && l.key !== "me" && used[l.key]) out.push(l); });
+    return out;
+  }
+  function laneOff() {
+    laneGeo = null;
+    G.nodes.forEach(function (n) {
+      var el = nodeEl(n.id);
+      delete n.w; delete n.who_off; delete n.ghost_on;
+      if (el) { el.style.width = ""; el.style.maxWidth = ""; el.classList.remove("fe-who-off", "fe-ghost"); }
+    });
+  }
+  function laneSet(n, col) {
+    var el = nodeEl(n.id);
+    n.w = col.w;
+    n.who_off = col.lane.kind !== "others";  // 列の見出しに名前があるので、箱の「だれが」は出さない（「そのほか」の列だけ出す）
+    if (el) { el.style.width = col.w + "px"; el.style.maxWidth = "none"; el.classList.toggle("fe-who-off", n.who_off); }
+  }
+  function laneLayout() {
+    laneAlias = {};
+    var lanes = laneList(), at = {}, room = hostRoom();
+    function total(t) { return lanes.reduce(function (s, l) { var w = LANE_W[l.kind] || LANE_W.people; return s + w[0] + (w[1] - w[0]) * t; }, 0) + LG.gut * (lanes.length - 1) + (LG.side + LG.edge) * 2; }
+    // 列が多くて、欄の幅に収めると字が小さくなりすぎるとき: 線の少ない人・部署から「そのほか」の列にまとめる（会話との境目を動かして欄を広げれば、列は増える）
+    var named = lanes.filter(function (l) { return l.kind === "people"; });
+    named.sort(function (p, q) { return (p.links || 0) - (q.links || 0) || lanes.indexOf(q) - lanes.indexOf(p); });
+    while (named.length > 1 && total(0) > room.w / LANE_MIN_ZOOM) {
+      var drop = named.shift();
+      laneAlias[drop.key] = "others";
+      lanes = lanes.filter(function (l) { return l !== drop; });
+      if (!lanes.some(function (l) { return l.key === "others"; })) lanes.push(LANE_DEFS.others);
+    }
+    // 欄の幅に合わせて箱の幅を決める（列が多ければ細く、少なければ少し太く。字は箱の中で折り返す）
+    var t = total(1) === total(0) ? 1 : Math.max(0, Math.min(1.45, (room.w - total(0)) / (total(1) - total(0))));
+    var x = LG.side + LG.edge;
+    var cols = lanes.map(function (l, i) {
+      var w = LANE_W[l.kind] || LANE_W.people, c = { key: l.key, x: x, w: Math.round(w[0] + (w[1] - w[0]) * t), lane: l, i: i };
+      at[l.key] = c;
+      x += c.w + LG.gut;
+      return c;
+    });
+    function colOf(n) { return at[laneKey(n)] || at.me; }
+    var ghost = laneMerged().ghost;
+    G.nodes.forEach(function (n) {
+      var el = nodeEl(n.id);
+      laneSet(n, colOf(n));
+      n.ghost_on = !!ghost[n.id];
+      if (el) el.classList.toggle("fe-ghost", n.ghost_on);
+    });
+    function size(n) { return bounds(n.id) || { w: colOf(n).w, h: 40 }; }
+    // 段: 手順1つが1段。ほかの箱は、つながっている手順のうち一番はじめの段に置く（手順につながっていない箱は、となりの箱と同じ段）
+    var steps = G.nodes.filter(function (n) { return n.step; }).sort(function (a, b) { return a.step - b.step; }), bandOf = {};
+    steps.forEach(function (s, i) { bandOf[s.id] = i; });
+    function spread(stepsOnly) {
+      var got = {};
+      G.edges.forEach(function (e) {
+        [[e.from, e.to], [e.to, e.from]].forEach(function (pair) {
+          var n = nodeById(pair[0]), m = nodeById(pair[1]);
+          if (!n || !m || bandOf[n.id] !== undefined || bandOf[m.id] === undefined || (stepsOnly && !m.step)) return;
+          got[n.id] = Math.min(got[n.id] === undefined ? Infinity : got[n.id], bandOf[m.id]);
+        });
+      });
+      Object.keys(got).forEach(function (id) { bandOf[id] = got[id]; });
+    }
+    spread(true); spread(false); spread(false);
+    G.nodes.forEach(function (n) { if (bandOf[n.id] === undefined) bandOf[n.id] = steps.length; });
+    var top = LG.edge, y = top + LG.head + LG.gap, bands = [], order = {};
+    G.nodes.forEach(function (n, i) { order[n.id] = i; });
+    for (var b = 0; b <= steps.length; b++) {
+      var step = steps[b] || null, stepCol = step ? colOf(step) : at.me;
+      var rest = G.nodes.filter(function (n) { return bandOf[n.id] === b && n !== step && colOf(n) !== at.things && !n.ghost_on; });
+      if (!step && !rest.length) continue;
+      // 手順の列から遠い列の箱ほど上に置く（遠い列への線が、近い列の箱の上を通らないように、段の中で階段に並べる）
+      rest.sort(function (p, q) { return Math.abs(colOf(q).i - stepCol.i) - Math.abs(colOf(p).i - stepCol.i) || order[p.id] - order[q.id]; });
+      var bandTop = y, cur = y, own = y, h = 0;
+      if (step) { step.x = stepCol.x; step.y = y; h = size(step).h; own = y + h + LG.sub; }
+      rest.forEach(function (n) {
+        var c = colOf(n), s = size(n);
+        n.x = c.x;
+        n.y = c === stepCol ? Math.max(cur, own) : cur;
+        cur = n.y + s.h + LG.sub;
+        h = Math.max(h, n.y + s.h - bandTop);
+      });
+      bands.push({ y: bandTop, h: h });
+      y = bandTop + h + LG.gap;
+    }
+    var bottom = y - LG.gap;
+    // システム・ファイルの列: 同じ置き場所（枠）のものをまとめて、はじめに使う段の高さから下へ並べる
+    if (at.things) {
+      var groups = [], byKey = {};
+      G.nodes.forEach(function (n) {
+        if (colOf(n) !== at.things || n.ghost_on) return;
+        var key = frameOf(n) ? "f:" + n.group : "n:" + n.id, g = byKey[key];
+        if (!g) { g = byKey[key] = { band: Infinity, nodes: [], frame: !!frameOf(n) }; groups.push(g); }
+        g.nodes.push(n);
+        g.band = Math.min(g.band, bandOf[n.id]);
+      });
+      groups.sort(function (p, q) { return p.band - q.band; });
+      var cur2 = top + LG.head + LG.gap;
+      groups.forEach(function (g) {
+        var band = bands[Math.min(g.band, bands.length - 1)], ty = Math.max(cur2, band ? band.y : cur2) + (g.frame ? FRAME_TOP : 0);
+        g.nodes.sort(function (p, q) { return bandOf[p.id] - bandOf[q.id]; });
+        g.nodes.forEach(function (n) { n.x = at.things.x; n.y = ty; ty += size(n).h + LG.sub; });
+        cur2 = ty + (g.frame ? FRAME_PAD + 8 : 0);
+      });
+      bottom = Math.max(bottom, cur2 - LG.sub);
+    }
+    // 出さない箱は、作った手順の箱の所に重ねておく（図の範囲を広げない）
+    G.nodes.forEach(function (n) {
+      if (!n.ghost_on) return;
+      var made = null;
+      G.edges.forEach(function (e) { if (!made && e.to === n.id && nodeById(e.from) && nodeById(e.from).step) made = nodeById(e.from); });
+      n.x = made ? made.x : at.me.x;
+      n.y = made ? made.y : top + LG.head + LG.gap;
+    });
+    var last = cols[cols.length - 1];
+    laneGeo = { cols: cols, bands: bands, top: top, bottom: bottom + LG.pad, right: last.x + last.w + LG.side + LG.edge };
+    hostDir = "TB";
+    updateNodePositions();
+    drawEdges();
+  }
+  // 箱を手で動かしたあと（並べ直さない）に増えた箱: その箱の列の、つながっている箱の高さに置く（ほかの箱に重なるなら、その下へ）
+  function lanePlaceFresh(ids) {
+    var placed = G.nodes.filter(function (n) { return ids.indexOf(n.id) < 0; }), ghost = laneMerged().ghost;
+    function colFor(n) { return laneGeo.cols.filter(function (c) { return c.key === laneKey(n); })[0] || null; }
+    // 新しい列が要るとき（はじめて出てくる人・部署）は、全体を並べ直す
+    if (ids.some(function (id) { var n = nodeById(id); return n && !ghost[id] && !colFor(n); })) {
+      laneLayout();
+      if (host) host.arranged();
+      return;
+    }
+    ids.forEach(function (id) {
+      var n = nodeById(id), near = null;
+      if (!n) return;
+      var col = colFor(n) || laneGeo.cols[0], el = nodeEl(id);
+      laneSet(n, col);
+      if (ghost[id]) {  // 出さない箱（依頼・連絡の「渡すもの」）は、作った手順の箱の所に重ねておく
+        var made = null;
+        G.edges.forEach(function (e) { if (!made && e.to === id && nodeById(e.from) && nodeById(e.from).step) made = nodeById(e.from); });
+        n.ghost_on = true;
+        if (el) el.classList.add("fe-ghost");
+        n.x = made ? made.x : col.x;
+        n.y = made ? made.y : laneGeo.top + LG.head + LG.gap;
+        return;
+      }
+      var s = bounds(id) || { w: col.w, h: 40 };
+      G.edges.forEach(function (e) {
+        var other = e.from === id ? nodeById(e.to) : e.to === id ? nodeById(e.from) : null;
+        if (!near && other && placed.indexOf(other) >= 0) near = other;
+      });
+      var low = 0;
+      placed.forEach(function (m) { var mb = bounds(m.id); if (mb && Math.abs(m.x - col.x) < 12) low = Math.max(low, m.y + mb.h); });
+      n.x = col.x;
+      n.y = near ? near.y : (low ? low + LG.gap : laneGeo.top + LG.head + LG.gap);
+      for (var k = 0; k < 80 && overlaps(n, s, placed); k++) n.y += 22;
+      placed.push(n);
+    });
+    updateNodePositions(ids);
+    drawEdges();
+  }
+  // 列の帯と見出し（箱を手で動かして下に伸びたら、帯も伸ばす）
+  function drawLanes() {
+    var layer = document.getElementById("fe-lanes");
+    if (!layer) return;
+    layer.innerHTML = "";
+    var on = laneMode() && !!laneGeo;
+    app.classList.toggle("fe-lane-on", on);
+    if (!on) return;
+    var bottom = laneGeo.bottom;
+    G.nodes.forEach(function (n) { var s = bounds(n.id); if (s) bottom = Math.max(bottom, n.y + s.h + LG.pad); });
+    function clip(text, n) { text = String(text || ""); return text.length > n ? text.slice(0, Math.max(1, n - 1)) + "…" : text; }
+    var people = 0;
+    laneGeo.cols.forEach(function (c) {
+      var x = c.x - LG.side, w = c.w + LG.side * 2, kind = c.lane.kind, tone = kind === "people" || kind === "others" ? (people++ % 2 ? " fe-lane-b" : " fe-lane-a") : "";
+      layer.appendChild(svgEl("rect", { x: x, y: laneGeo.top, width: w, height: bottom - laneGeo.top, rx: 12, "class": "fe-lane fe-lane-" + kind + tone }));
+      layer.appendChild(svgEl("rect", { x: x, y: laneGeo.top, width: w, height: LG.head, rx: 12, "class": "fe-lane-head fe-lane-" + kind + tone }));
+      var mark = c.lane.icon ? iconGlyph(c.lane.icon) : "", sub = c.lane.sub || "";
+      var title = svgEl("text", { x: x + w / 2, y: laneGeo.top + (sub ? 18 : 26), "class": "fe-lane-title", "text-anchor": "middle" });
+      if (mark) tspan(title, { "class": "fe-frame-icon" }, mark);
+      tspan(title, mark ? { dx: 5 } : {}, clip(c.lane.title, Math.floor((w - (mark ? 24 : 8)) / 12.6)));
+      layer.appendChild(title);
+      if (sub) layer.appendChild(svgEl("text", { x: x + w / 2, y: laneGeo.top + 33, "class": "fe-lane-sub", "text-anchor": "middle" })).textContent = clip(sub, Math.floor((w - 10) / 10.5));
+    });
+  }
+  // 「手順 → できるもの → 相手」の渡す線は、手順から相手へじかに引く（できるものは左の列にあるので、手順をまたぐ遠回りの線にしない）。
+  // 同じ手順から同じ相手への仕事の線は、それに重なるので描かない
+  function laneMerged() {
+    var tail = {}, hide = {}, maker = {}, work = {}, ghost = {};
+    var user = {}, giver = {}, taken = {};
+    G.edges.forEach(function (e) {
+      var a = nodeById(e.from), b = nodeById(e.to);
+      if (e.reversed || !a || !b) return;
+      if (a.step && typeOf(b) === "info" && e.type !== "work") (maker[b.id] = maker[b.id] || []).push(a.id);
+      if (b.step && typeOf(a) === "info" && e.type !== "work") (user[a.id] = user[a.id] || []).push(b.id);
+      if (a.step && typeOf(b) === "work" && !b.step && e.type === "work") { work[a.id + ">" + b.id] = e; (giver[b.id] = giver[b.id] || []).push(a.id); }
+    });
+    // 渡す手順: そのものを作った手順 → そのものを使う手順 → 相手に渡している手順が1つだけならその手順
+    G.edges.forEach(function (e) {
+      var a = nodeById(e.from), b = nodeById(e.to);
+      if (e.reversed || e.type === "work" || !a || !b || typeOf(a) !== "info" || typeOf(b) !== "work" || b.step) return;
+      var cand = (giver[b.id] || []).filter(function (s) { return !taken[s + ">" + b.id]; });
+      function among(list) { return (list || []).filter(function (s) { return cand.indexOf(s) >= 0; })[0]; }
+      var s = among(maker[a.id]) || among(user[a.id]) || (cand.length === 1 ? cand[0] : null);
+      if (!s) return;
+      taken[s + ">" + b.id] = true;
+      tail[e.id] = s;
+      hide[work[s + ">" + b.id].id] = true;
+    });
+    // 名前のない「渡すもの」の箱（依頼・連絡など）は、出ていく線をぜんぶ手順からじかに引けるなら、箱を出さない
+    G.nodes.forEach(function (n) {
+      if (!n.ghost) return;
+      var out = G.edges.filter(function (e) { return e.from === n.id; }), into = G.edges.filter(function (e) { return e.to === n.id; });
+      if (out.length && out.every(function (e) { return !!tail[e.id]; }) && into.length === 1 && !into[0].reversed) { ghost[n.id] = true; hide[into[0].id] = true; }
+    });
+    return { tail: tail, hide: hide, ghost: ghost };
+  }
+  function laneRects() {
+    var out = [];
+    G.nodes.forEach(function (n) {
+      var s = hiddenNode(n) ? null : bounds(n.id);
+      if (s && !n.ghost_on) out.push({ id: n.id, l: n.x - 5, t: n.y - 5, r: n.x + s.w + 5, b: n.y + s.h + 5 });
+    });
+    return out;
+  }
+  // 箱が乗っている列（手で動かして列から外れた箱は -1）
+  function laneColAt(box) {
+    for (var i = 0; i < laneGeo.cols.length; i++) if (Math.abs(box.cx - box.rx - laneGeo.cols[i].x) <= 8) return i;
+    return -1;
+  }
+  function roundPath(pts, r) {
+    var d = "M " + pts[0][0] + " " + pts[0][1];
+    for (var i = 1; i < pts.length - 1; i++) {
+      var a = pts[i - 1], c = pts[i], b = pts[i + 1];
+      var da = Math.abs(c[0] - a[0]) + Math.abs(c[1] - a[1]), db = Math.abs(b[0] - c[0]) + Math.abs(b[1] - c[1]), rr = Math.min(r, da / 2, db / 2);
+      if (rr < 1) { d += " L " + c[0] + " " + c[1]; continue; }
+      d += " L " + (c[0] + (a[0] - c[0]) * rr / da) + " " + (c[1] + (a[1] - c[1]) * rr / da) + " Q " + c[0] + " " + c[1] + " " + (c[0] + (b[0] - c[0]) * rr / db) + " " + (c[1] + (b[1] - c[1]) * rr / db);
+    }
+    return d + " L " + pts[pts.length - 1][0] + " " + pts[pts.length - 1][1];
+  }
+  // 2つ以上はなれた列を結ぶ線が、ほかの箱の上を通るとき: 列と列のあいだ・段と段のあいだ（箱のない通り道）を、かぎ形に通す。通らないなら null（いままでの曲線）
+  function laneRoute(aId, bId, rects, seq) {
+    var A = bounds(aId), B = bounds(bId);
+    if (!A || !B) return null;
+    var ca = laneColAt(A), cb = laneColAt(B), cols = laneGeo.cols, bands = laneGeo.bands;
+    if (ca < 0 || cb < 0 || Math.abs(ca - cb) < 2 || !bands.length) return null;
+    var plain = curve(link(A, B)), hit = false;
+    for (var k = 1; k < 24 && !hit; k++) {
+      var pt = plain.at(k / 24);
+      hit = rects.some(function (r) { return r.id !== aId && r.id !== bId && pt[0] > r.l && pt[0] < r.r && pt[1] > r.t && pt[1] < r.b; });
+    }
+    if (!hit) return null;
+    var dir = cb > ca ? 1 : -1, off = ((seq % 5) - 2) * 4;
+    function gutter(i) { return (cols[i].x + cols[i].w + cols[i + 1].x) / 2 + off; }  // i 番目と i+1 番目の列のあいだ
+    var bi = 0;
+    bands.forEach(function (band, i) { if (band.y <= B.cy) bi = i; });
+    var below = B.cy > A.cy || (A.cy >= bands[bi].y && A.cy <= bands[bi].y + bands[bi].h);  // 相手の段の上の通り道を使うか（相手が上の段にあるときは、相手の段の下）
+    var yc = (below ? bands[bi].y - LG.gap / 2 : bands[bi].y + bands[bi].h + LG.gap / 2) + off;
+    var gA = gutter(dir > 0 ? ca : ca - 1), gB = gutter(dir > 0 ? cb - 1 : cb);
+    var ax = A.cx + dir * A.rx, bx = B.cx - dir * (B.rx + TIP_GAP);
+    return { d: roundPath([[ax, A.cy], [gA, A.cy], [gA, yc], [gB, yc], [gB, B.cy], [bx, B.cy]], 9), mx: (gA + gB) / 2, my: yc, ends: [ax, A.cy, bx, B.cy] };
   }
 
   applyView();
@@ -16175,6 +17107,14 @@ body.flow-max-open { overflow: hidden; }
   --ui-fill: #f4f1ec;
   --ui-place: #faf7f2;       /* 流れ図の置き場所の枠（PLACE_FRAME_STYLE と同じ色） */
   --ui-place-line: #cfc6ba;
+  --lane-me: #fff7e6;        /* 流れ図のスイムレーン: 自分の列 */
+  --lane-me-head: #fbe3b0;
+  --lane-things: #f0f4ea;    /* システム・ファイルの列 */
+  --lane-things-head: #dbe6cf;
+  --lane-a: #f8f2ea;         /* 人・部署の列（1つおきに色を変える） */
+  --lane-a-head: #ecdfcc;
+  --lane-b: #faeee8;
+  --lane-b-head: #f2d9cc;
   --ui-accent: #4a6fdc;
   --ui-accent-hover: #3e5fc8;
   --ui-accent-soft: #ecf0fd;
@@ -16643,49 +17583,33 @@ summary { transition: color 0.15s ease; }
 .qe-orig:empty { display: none; }
 @media (max-width: 575.98px) { .qe-q.qe-sub { margin-left: 0.75rem; } .qe-choice { grid-template-columns: 1fr; } }
 /* ---- 自動化したい業務を登録（入口・AI と対話して登録・手順書を送り登録） ---- */
-/* 活動目的: 大きな文字と余白で読ませる（カード・アイコンは使わない） */
-.pv { position: relative; isolation: isolate; word-break: auto-phrase; text-wrap: pretty; max-width: 60rem; margin: 0 auto; padding: clamp(1.5rem, 5vw, 4.5rem) 0 clamp(3rem, 6vw, 5rem); }
-.pv::before { content: ""; position: absolute; z-index: -1; top: 0; right: 0; width: min(40rem, 80%); height: 30rem; pointer-events: none;
-  background: radial-gradient(closest-side at 65% 40%, rgba(255, 190, 150, 0.2), transparent), radial-gradient(closest-side at 35% 60%, rgba(150, 165, 240, 0.18), transparent); }
-.pv-kicker { display: flex; align-items: center; gap: 0.75rem; margin: 0 0 1.5rem; font-size: 0.82rem; font-weight: 600; letter-spacing: 0.16em; color: var(--ui-text-2); }
-.pv-kicker::before { content: ""; width: 2rem; height: 2px; border-radius: 2px; background: linear-gradient(90deg, var(--c-blue), var(--c-indigo)); }
-.pv-headline { margin: 0; font-size: clamp(2.1rem, 5.2vw, 4.25rem); font-weight: 800; line-height: 1.22; letter-spacing: -0.045em; color: var(--ui-text); }
-.pv-grad { background: linear-gradient(100deg, #5b7fe3 0%, #8b77dd 55%, #cf86b6 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
-.pv-sub { margin: 1.75rem 0 0; font-size: clamp(1rem, 1.5vw, 1.2rem); font-weight: 500; color: var(--ui-text-2); letter-spacing: 0.01em; }
-.pv-hero { margin-bottom: clamp(3rem, 7vw, 5rem); }
-.pv-vision { position: relative; overflow: hidden; margin-bottom: clamp(3.5rem, 8vw, 6rem); padding: clamp(2rem, 5vw, 3.75rem); border-radius: 28px; color: var(--ui-text);
-  background: radial-gradient(60% 90% at 95% 0%, rgba(255, 200, 165, 0.5), transparent 65%), radial-gradient(55% 85% at 0% 100%, rgba(165, 182, 245, 0.42), transparent 65%), linear-gradient(135deg, #f3f4fe, #faf3f8);
-  box-shadow: 0 18px 48px rgba(110, 90, 160, 0.1), inset 0 0 0 1px rgba(255, 255, 255, 0.7); }
-.pv-vision .pv-kicker { color: var(--ui-text-2); }
-.pv-vision-title { margin: 0; font-size: clamp(1.7rem, 3.8vw, 3rem); font-weight: 800; line-height: 1.3; letter-spacing: -0.04em; }
-.pv-vision-text { margin: 1.5rem 0 0; font-size: clamp(1rem, 1.4vw, 1.15rem); line-height: 1.95; color: var(--ui-text-2); }
-.pv-steps .pv-kicker { margin-bottom: 0.5rem; }
-.pv-chapter { display: grid; grid-template-columns: clamp(4.5rem, 10vw, 8rem) minmax(0, 1fr); gap: 1.5rem; padding: clamp(2rem, 4vw, 3rem) 0; border-top: 1px solid rgba(60, 44, 28, 0.08); }
-.pv-no { font-size: clamp(2.25rem, 4.5vw, 3.5rem); font-weight: 200; line-height: 1; letter-spacing: -0.04em; font-variant-numeric: tabular-nums;
-  background: linear-gradient(180deg, #7a6fe0, rgba(122, 111, 224, 0.35)); -webkit-background-clip: text; background-clip: text; color: transparent; }
-.pv-title { margin: 0.2rem 0 1.1rem; font-size: clamp(1.45rem, 2.6vw, 2.1rem); font-weight: 700; letter-spacing: -0.035em; line-height: 1.3; }
-.pv-text { margin: 0; font-size: clamp(0.98rem, 1.2vw, 1.08rem); line-height: 2.05; color: var(--ui-text-2); }
-.pv-links { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 1.6rem; }
-.pv-link { display: inline-flex; align-items: center; gap: 0.55rem; padding: 0.66rem 1.2rem 0.66rem 1.35rem; border-radius: 999px; font-size: 0.92rem; font-weight: 600; letter-spacing: 0.01em; color: #fff; text-decoration: none;
-  background: var(--ui-accent); box-shadow: 0 4px 14px rgba(74, 111, 220, 0.22); transition: background-color 0.2s, box-shadow 0.2s, transform 0.2s; }
+/* 活動目的: 大きな文字と短い文で読ませる。色と部品は他のページと同じ（題名・区切りの見出し・白いカード・青いボタン。アイコンは使わない） */
+.pv { word-break: auto-phrase; text-wrap: pretty; }
+.pv-page { margin: 0 0 1rem; font-size: 1.65rem; }
+.pv-hero { margin: 1.75rem 0 2.5rem; animation: ui-fade-up 0.55s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
+.pv-headline { margin: 0; font-size: clamp(1.9rem, 3.8vw, 3.1rem); font-weight: 800; line-height: 1.28; letter-spacing: -0.04em; color: var(--ui-text); }
+.pv-accent { color: var(--ui-accent); }
+.pv-sub { margin: 1rem 0 0; font-size: clamp(1rem, 1.3vw, 1.12rem); font-weight: 500; color: var(--ui-text-2); }
+.pv .card > .card-body { padding: clamp(1.4rem, 2.6vw, 2.25rem) clamp(1.5rem, 3vw, 2.5rem); }
+.pv-vision-title { margin: 0; font-size: clamp(1.4rem, 2.5vw, 2rem); font-weight: 800; line-height: 1.4; letter-spacing: -0.03em; color: var(--ui-text); }
+.pv-vision-text { margin: 0.9rem 0 0; font-size: 1rem; line-height: 1.9; color: var(--ui-text-2); }
+.pv-vision-title:only-child, .pv-vision-text:only-child { margin: 0; }
+.pv-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); gap: 1rem; }
+.pv-chapter:nth-child(2) { animation-delay: 0.06s; }
+.pv-chapter:nth-child(3) { animation-delay: 0.12s; }
+.pv-chapter > .card-body { display: flex; flex-direction: column; height: 100%; }
+.pv-head { display: flex; align-items: baseline; gap: 0.9rem; margin-bottom: 0.9rem; }
+.pv-no { flex: 0 0 auto; font-size: clamp(1.9rem, 2.8vw, 2.4rem); font-weight: 300; line-height: 1; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; color: var(--ui-accent); }
+.pv-title { margin: 0; min-width: 0; font-size: clamp(1.2rem, 1.8vw, 1.45rem); letter-spacing: -0.03em; }
+.pv-text { margin: 0; font-size: 0.98rem; line-height: 1.95; color: var(--ui-text-2); }
+.pv-links { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: auto; padding-top: 1.25rem; }
+.pv-link { display: inline-flex; align-items: center; gap: 0.5rem; }
 .pv-link i { font-size: 0.95em; transition: transform 0.2s; }
-.pv-link:hover { color: #fff; text-decoration: none; background: var(--ui-accent-hover); box-shadow: 0 8px 22px rgba(74, 111, 220, 0.3); transform: translateY(-1px); }
 .pv-link:hover i { transform: translateX(3px); }
-.pv-hero > *, .pv-chapter { animation: pv-in 0.9s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
-.pv-headline { animation-delay: 0.08s; }
-.pv-sub { animation-delay: 0.18s; }
-.pv-vision, .pv-steps .pv-kicker { animation: pv-in 0.9s 0.28s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
-.pv-chapter:nth-of-type(1) { animation-delay: 0.4s; }
-.pv-chapter:nth-of-type(2) { animation-delay: 0.52s; }
-.pv-chapter:nth-of-type(3) { animation-delay: 0.64s; }
-.pv-closing { margin: 0; padding: clamp(3rem, 7vw, 5.5rem) 0 0; border-top: 1px solid rgba(60, 44, 28, 0.08); text-align: center; font-size: clamp(1.5rem, 3.4vw, 2.5rem); font-weight: 800; line-height: 1.35; letter-spacing: -0.04em;
-  animation: pv-in 0.9s 0.6s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
-.pv-closing span { background: linear-gradient(100deg, #5b7fe3, #8b77dd 55%, #cf86b6); -webkit-background-clip: text; background-clip: text; color: transparent; }
-@keyframes pv-in { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
+.pv-closing { margin: 2.75rem 0 0; text-align: center; font-size: clamp(1.3rem, 2.4vw, 1.9rem); font-weight: 800; line-height: 1.4; letter-spacing: -0.03em; color: var(--ui-accent);
+  animation: ui-fade-up 0.55s 0.15s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
 @media (max-width: 767.98px) {
-  .pv-chapter { grid-template-columns: 1fr; gap: 0.75rem; }
   .pv-text br { display: none; }
-  .pv-vision { border-radius: 20px; }
 }
 .rq { margin: 0 auto; }
 .rq-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem 1.5rem; margin-bottom: 1rem; }
@@ -16924,6 +17848,24 @@ body.rq-resizing { cursor: col-resize; user-select: none; }
 .rq-fe .fe-popover { z-index: 110; }
 .rq-fe #fe-handoff-row, .rq-fe #fe-edge-label, .rq-fe #fe-edge-type { display: none !important; }
 .fe-frame { fill: var(--ui-place); stroke: #cfc6ba; stroke-width: 1.2px; stroke-dasharray: 5 4; }
+/* スイムレーン（人・部署ごとの縦の列）: 列の帯と見出し。線の名前は、箱より上の層に白い札で出す */
+.fe-lane { fill: var(--lane-a); }
+.fe-lane-head { fill: var(--lane-a-head); }
+.fe-lane.fe-lane-b { fill: var(--lane-b); }
+.fe-lane-head.fe-lane-b { fill: var(--lane-b-head); }
+.fe-lane.fe-lane-me { fill: var(--lane-me); }
+.fe-lane-head.fe-lane-me { fill: var(--lane-me-head); }
+.fe-lane.fe-lane-things { fill: var(--lane-things); }
+.fe-lane-head.fe-lane-things { fill: var(--lane-things-head); }
+.fe-lane-title { font-size: 12.5px; font-weight: 700; fill: var(--ui-text); }
+.fe-lane-title .fe-frame-icon { font-family: "bootstrap-icons"; font-weight: 400; }
+.fe-lane-sub { font-size: 10px; fill: var(--ui-text-2); }
+.fe-lane-on .fe-frame { fill: rgba(255, 255, 255, 0.55); }
+.fe-node.fe-who-off .fe-who { display: none; }
+.fe-node.fe-ghost { visibility: hidden; pointer-events: none; }
+.fe-edge-pill rect { fill: #fff; stroke: var(--ui-line); stroke-width: 1px; }
+.fe-edge-pill .fe-edge-label { stroke: none; }
+.rq-lane.active { color: var(--ui-accent-text); font-weight: 700; }
 .fe-frame-title { font-size: 11.5px; font-weight: 700; fill: #6f6a64; }
 .fe-frame-title .fe-frame-icon { font-family: "bootstrap-icons"; font-weight: 400; }
 .rq-flow-empty { color: var(--ui-text-3); font-size: 0.9rem; }
@@ -17553,12 +18495,23 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     if (!FE) return;
     feApp.classList.remove("d-none");  // 箱の大きさを測るので、先に出しておく
     flowBox.classList.add("d-none");
-    FE.set(graph || null, Object.assign({ pinned: !!(conv && conv.pinned) }, opts || {}));
+    var fresh = FE.set(graph || null, Object.assign({ pinned: !!(conv && conv.pinned) }, opts || {}));
     var any = FE.graph().nodes.length > 0;
+    if (!(opts && (opts.replay || opts.quiet))) followFlow(fresh);
     feApp.classList.toggle("d-none", !any);
     flowBox.classList.toggle("d-none", any);
     document.querySelectorAll(".rq-fe-tool").forEach(function (b) { b.classList.toggle("d-none", !any); });
     placePop();
+  }
+  // 増えた手順の箱が画面の外にあるとき: その箱が見える所まで、画面を上下に動かす（流れ図は縦に長くなる。会話は画面に残る）
+  function followFlow(ids) {
+    var last = null;
+    (ids || []).forEach(function (id) { var m = /^st(\d+)$/.exec(id); if (m && (!last || Number(m[1]) > last.no)) last = { no: Number(m[1]), id: id }; });
+    var el = last && FE.graph().nodes.length > (ids || []).length ? FE.nodeEl(last.id) : null;
+    if (!el) return;
+    var r = el.getBoundingClientRect();
+    if (r.top >= 96 && r.bottom <= window.innerHeight - 24) return;
+    window.scrollTo({ top: Math.max(0, window.scrollY + r.top - window.innerHeight * 0.45), behavior: "smooth" });
   }
   // 幅が変わったとき（境目を動かした・ウィンドウの大きさを変えた）: 手で動かしていなければ並べ直し、動かしていれば位置はそのままで全体を収める
   function refitFlow() {
@@ -18087,7 +19040,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     renderChips(j.chips);
     if (conv.shownSteps > before) addNote("＋ 手順" + circled(before + 1) + (conv.shownSteps > before + 1 ? "〜" + circled(conv.shownSteps) : "") + " を流れ図に追加しました");
     if (j.done) addNote("✓ 流れができました。右上の「最初から見る」で育つ様子を再生できます");
-    if (j.done || j.remaining != null) $("rq-progress").textContent = j.done ? "流れができました！" : (j.remaining > 0 ? "あと " + j.remaining + " 問くらい" : "もう少しです");  // 残りが分からない返事（null）のときは前の表示のまま
+    if (j.done || j.remaining != null) $("rq-progress").textContent = j.done ? "流れができました！" : (j.phase === "steps" || j.phase === "start") ? "手順を聞いています" : (j.remaining > 0 ? "あと " + j.remaining + " 問くらい" : "もう少しです");  // 残りが分からない返事（null）のときは前の表示のまま
     setFlowDone(!!j.done);
     if (!j.done) input.focus();
     else $("rq-confirm").scrollIntoView({ behavior: "smooth", block: "nearest" });
