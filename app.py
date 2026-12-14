@@ -5494,7 +5494,8 @@ INTAKE_ITEMS = (
     ("purpose", "この業務をする理由", "できたものの使いみち・この業務をする理由（本人の言葉で）。答えは state.purpose に入れる", "", "all", True, False, False),
     ("frequency", "頻度", "頻度", "", "all", True, False, True),
     ("duration", "1回の時間", "1回にかかる時間", "", "all", True, False, True),
-    ("pains", "困っていること", "困っていること（余裕があれば最後に1問だけ）", "", "all", True, True, True),
+    # 既定では聞かない（自動化したい業務を登録しているのに「困っていることはありますか？」と聞くのは不自然。本人が自分から言った困りごとは、聞かなくても state.pains に入れる）
+    ("pains", "困っていること", "この業務で特に手間がかかっているところ（流れを確かめる前に1問だけ。「困っていることはありますか？」とは聞かない）", "", "all", True, True, False),
 )
 DEFAULT_INTAKE_CONFIG = {
     "max_questions": INTAKE_MAX_QUESTIONS, "step_limit": INTAKE_STEP_LIMIT, "min_steps": 2, "reply_chars": 60, "chips_min": 2, "chips_max": 6,
@@ -5607,6 +5608,7 @@ def build_intake_prompt(cfg, work_pattern=None, methods=None):
     required = [x["label"] for x in asked if not x["optional"]]
     extra = [l.strip() for l in cfg["extra"].splitlines() if l.strip()]
     freq_text, dur_text = fill["{frequencies}"], fill["{durations}"]
+    pains_text = "困っていること" if any(x["key"] == "pains" for x in items) else "本人が自分から言った困りごと。こちらからは聞かない"
     lines = [
         "あなたは製造部「PC定型業務ゼロ化プロジェクト」の聞き取り担当です。本人と短い会話をしながら、その人が行っているPCの定型・定期業務の「現状の流れ（手順）」を組み立てます。",
         "",
@@ -5671,7 +5673,7 @@ def build_intake_prompt(cfg, work_pattern=None, methods=None):
         f'  "frequency": "<頻度。次の中の1つ: {freq_text}。不明なら null>",',
         f'  "duration": "<1回の時間。次の中の1つ: {dur_text}。不明なら null>",',
         '  "shift": "<交代勤務の人だけ: 昼勤／夜勤／昼勤・夜勤の両方。普通勤務の人は「普通勤務」。不明なら null>",',
-        '  "pains": ["<困っていること>"],',
+        f'  "pains": ["<{pains_text}>"],',
         '  "unknowns": ["<相手が『分からない』と答えたこと>"],',
         '  "notes": ["<道具で分かったこと・確認済みのことの短いメモ>"]',
         "}",
