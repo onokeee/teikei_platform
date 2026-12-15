@@ -4652,7 +4652,14 @@ def map_lane_graph(d):
         if normalize_text(label) in wp_of:
             return group(wp_of[normalize_text(label)])  # Gr・役割の名前そのものは、その Gr・役割の列（同じ見出しの列を2つ作らない）
         key = "w:" + normalize_text(label)
-        row = people.setdefault(key, {"key": key, "title": label, "icon": "", "kind": "people"})
+        if key not in people:
+            people[key] = {"key": key, "title": label, "icon": "", "kind": "people"}
+            # order: 列の並び（全員の画面に渡す）の中での名前。人の名前を置き換えて、利用者に見せる図の列と同じ名前にする（並びに人の名前を覚えない・利用者の図でも同じ場所に出す）
+            masked = normalize_text(mask_person_names(label))
+            order = "g:" + wp_of[masked] if masked in wp_of else "w:" + masked
+            if order != key:
+                people[key]["order"] = order
+        row = people[key]
         row["icon"] = row["icon"] or (vocab_row("actors", actor) or {}).get("icon") or ""
         return key
 
@@ -9710,7 +9717,7 @@ def api_lane_order():
         order = []
     else:
         shown = data.get("shown") if isinstance(data.get("shown"), list) else []
-        shown = list(dict.fromkeys(k.strip()[:120] for k in shown if isinstance(k, str) and k.strip()))[:60]
+        shown = list(dict.fromkeys(k.strip()[:120] for k in shown if isinstance(k, str) and k.strip()))[:LANE_ORDER_MAX]
         moved = data.get("moved").strip()[:120] if isinstance(data.get("moved"), str) else ""
         if len(shown) < 2 or moved not in shown:
             return jsonify({"ok": False, "error": "並べ替える列がありません"}), 400
@@ -16464,7 +16471,7 @@ document.addEventListener("DOMContentLoaded", function () {
   var LANE_SAVE = app.dataset.laneSave || "", laneOrder = [];
   try { laneOrder = JSON.parse(app.dataset.laneOrder || "[]"); } catch (err) { laneOrder = []; }
   laneOrder = Array.isArray(laneOrder) ? laneOrder.filter(function (k, i) { return typeof k === "string" && laneOrder.indexOf(k) === i; }) : [];
-  // 並びの中での列の名前（聞き取りの流れ図の本人の列と Gr・役割の名前の列は、業務マップのその Gr・役割の列と同じ名前）
+  // 並びの中での列の名前（聞き取りの流れ図の本人の列と Gr・役割の名前の列は、業務マップのその Gr・役割の列と同じ名前。人の名前の入った列は、名前を置き換えた名前）
   function laneOrderKey(l) { return l.order || l.key; }
   // 並びの中の場所。決めた並びにない Gr・役割・人・部署の列は、並びにある同じ種類の列のすぐ後ろ（-1: 決まっていないので、もとの場所のまま）
   function laneRank(l) {
@@ -16513,11 +16520,17 @@ document.addEventListener("DOMContentLoaded", function () {
   function laneDrop(g, clientX) {
     var cols = laneGeo.cols, from = -1;
     cols.forEach(function (c, i) { if (c.key === g.key) from = i; });
-    var rest = cols.filter(function (c) { return c.key !== g.key; }), keys = rest.map(function (c) { return laneOrderKey(c.lane); });
+    var rest = cols.filter(function (c) { return c.key !== g.key; }), keys = [];
     var cx = from < 0 ? 0 : cols[from].x + cols[from].w / 2 + (clientX - g.startX) / view.zoom;  // 動かしている列のまん中
     var at = rest.filter(function (c) { return c.x + c.w / 2 < cx; }).length;
     var moved = from < 0 ? g.key : laneOrderKey(cols[from].lane);
-    keys.splice(at, 0, moved);
+    // 並びの中での名前が同じ列（管理者の図で、人の名前だけがちがう列）は1つに数え、動かした列の名前は、離した場所にだけ入れる
+    rest.forEach(function (c, i) {
+      var k = laneOrderKey(c.lane);
+      if (i === at) keys.push(moved);
+      if (k !== moved && keys.indexOf(k) < 0) keys.push(k);
+    });
+    if (at >= rest.length) keys.push(moved);
     return { at: at, rest: rest, keys: from < 0 || at === from ? null : keys, moved: moved };
   }
   // 見出しをつまんで動かしているあいだ: 列の写しをポインターに付け、入る場所に印を出す（離したときに並べ直す）
