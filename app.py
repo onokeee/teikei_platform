@@ -4501,8 +4501,9 @@ def _giver_name(text):
 LANE_PEOPLE_MAX = 8  # スイムレーンの人・部署の列の数の上限（これより多いときは、線の少ない人・部署を「そのほか」の列にまとめる。欄の幅に収まらないぶんは、画面の側でさらにまとめる）
 
 
-def graph_lanes(g, d, own_wp="", me=""):
+def graph_lanes(g, d, own_wp="", me="", wp_keys=None):
     """流れ図をスイムレーン（縦の列）で出すための列分け。箱に lane（列の key）を付け、列の一覧（左から: システム・ファイル → 本人 → 人・部署を出てきた順）を返す。
+    wp_keys（Gr・役割の名前 → 業務マップのその列の key）を渡すと、本人の列と Gr・役割の名前の列に order を付ける（列の並びを、業務マップと同じにするため）。
     本人の手順は本人の列（見出しは、本人が選んだ Gr・役割の名前。「自分」とは書かない）、ほかの人の手順・渡す相手・受け取り元の人や部署はその人の列、
     システム・ファイル・帳票・置き場所は「システム・ファイル」の列"""
     people, links = OrderedDict(), Counter()
@@ -4546,14 +4547,19 @@ def graph_lanes(g, d, own_wp="", me=""):
     # 本人の列の見出しは、選んだ Gr・役割（その下に、勤務形態・班）。Gr・役割が分からないときだけ「自分」
     sub = me[len(own):].lstrip("・") if own and str(me or "").startswith(own) else (me or "")
     lanes.append({"key": "me", "title": own or "自分", "sub": sub, "icon": "bi-person-circle", "kind": "me"})
-    return lanes + list(people.values())
+    lanes += list(people.values())
+    for row in lanes:  # order: 列の並び（管理者が決める。全員同じ）の中での名前
+        name = normalize_text(own) if row["key"] == "me" else row["key"][2:] if row["key"].startswith("w:") else ""
+        if name and name in (wp_keys or {}):
+            row["order"] = wp_keys[name]
+    return lanes
 
 
-def steps_graph(d, at=None, own_wp="", me=""):
+def steps_graph(d, at=None, own_wp="", me="", wp_keys=None):
     """聞き取りの流れ図を、図の上で手直しする部品（業務マップの編集と同じ部品）に渡す形にする。
     置き場所の箱と枠の両方があるときは、箱を枠の中に入れる（同じ置き場所を2つ描かない）。
     at: 箱の id／線の (from, to) → その箱・線が出てくる手順の数（育つ様子を1つずつ出すため）。
-    own_wp・me: 本人の Gr と、本人の手順の箱の「だれが」（スイムレーンの列分けに使う）"""
+    own_wp・me: 本人の Gr と、本人の手順の箱の「だれが」（スイムレーンの列分けに使う）。wp_keys: 列の並びを業務マップと同じにするための、Gr・役割の名前 → 列の key"""
     at = at or {}
     g = d.to_graph()
     alias = d.frame_alias()
@@ -4568,12 +4574,39 @@ def steps_graph(d, at=None, own_wp="", me=""):
         e["at"] = at.get((e["from"], e["to"]), 0)
     used = {n["group"] for n in g["nodes"] if n.get("group")}
     g["frames"] = {key: {"title": d.subgraphs.get(key) or "", "icon": icon or ""} for key, icon in d.places.items() if key in used}
-    g["lanes"] = graph_lanes(g, d, own_wp, me)
+    g["lanes"] = graph_lanes(g, d, own_wp, me, wp_keys)
     return g
 
 
 MAP_LANE_PEOPLE_MAX = 6  # 業務マップのスイムレーンで、Gr・役割の列のほかに出す人・部署の列の上限（多いときは、線の少ないものを「そのほか」にまとめる）
 MAP_ROW_CLASSES = TASK_CLASSES + ("pending",)  # 業務マップのスイムレーンで、1つが1段になる箱（登録した業務と、未登録の業務）
+LANE_ORDER_SETTING = "lane_order"  # スイムレーンの列の並び（管理者が決めたものを、全員の画面に同じに出す。業務マップと聞き取りの流れ図で1つ）
+LANE_ORDER_MAX = 300
+
+
+def lane_order():
+    """スイムレーンの列の並び（列の key を左から。管理者が列の見出しを動かして決める。空なら、もとの並び）"""
+    return list(dict.fromkeys(k for k in _json_typed(Setting.get(LANE_ORDER_SETTING), []) if isinstance(k, str)))
+
+
+def move_lane(order, shown, moved):
+    """列を1つ動かす。shown: いま出ている列の、動かしたあとの並び / moved: 動かした列。覚えている並び（order）の中で、moved だけを動かす
+    （ほかの列の順は変えない。いま出ていない列の場所も、そのまま）。並びにまだない列は、いま出ている順（左どなりの列のすぐ後ろ）で足す"""
+    order, shown = list(dict.fromkeys(order)), list(dict.fromkeys(shown))
+    rest = [k for k in shown if k != moved]
+    for i, k in enumerate(rest):
+        if k not in order:
+            order.insert(order.index(rest[i - 1]) + 1 if i else 0, k)
+    if moved in shown and rest:
+        order = [k for k in order if k != moved]
+        i = shown.index(moved)
+        order.insert(order.index(shown[i - 1]) + 1 if i else order.index(shown[1]), moved)  # 左どなりの列のすぐ後ろ（いちばん左なら、右どなりの列のすぐ前）
+    return order
+
+
+def lane_wp_keys():
+    """Gr・役割の名前 → 業務マップのその Gr・役割の列の key（聞き取りの流れ図の列を、業務マップと同じ並びにするのに使う）"""
+    return {normalize_text(w.name): "g:" + _frame(w.id, w.name)[0] for w in Workplace.query.all()}
 
 
 def flow_order(ids, pairs):
@@ -8923,7 +8956,7 @@ def _flow_views(state, r, shown=0):
             at.setdefault(key, i)
     # graph: 図の上で手直しする部品に渡す図。cuts: 図の線を手で消すときに、手順から外す項目
     return {"view": {"title": view["title"], "steps": steps}, "frames": [part.render() for part in parts.values()],
-            "diagram": whole.render() if whole else "", "cuts": whole.cuts() if whole else [], "graph": steps_graph(whole, at, own, me) if whole else None}
+            "diagram": whole.render() if whole else "", "cuts": whole.cuts() if whole else [], "graph": steps_graph(whole, at, own, me, lane_wp_keys()) if whole else None}
 
 
 def _steps_diagram(view, r):
@@ -9667,6 +9700,24 @@ def api_classify():
             w = doer_who(str(it.get("who") or "")[:100], str(it.get("workplace") or "")[:100])
             out.append({"id": it.get("id"), "actor": w["actor"], "who": w["label"], "who_state": w["state"]})
     return jsonify({"items": out})
+
+
+@bp_bizmap.post("/api/lane-order")
+def api_lane_order():
+    """スイムレーンの列の並びを覚える（ログイン中の人だけ。全員の画面に同じ並びで出る）。shown: いま出ている列の、動かしたあとの並び / moved: 動かした列 / reset: もとの並びに戻す"""
+    data = _json_body()
+    if data.get("reset"):
+        order = []
+    else:
+        shown = data.get("shown") if isinstance(data.get("shown"), list) else []
+        shown = list(dict.fromkeys(k.strip()[:120] for k in shown if isinstance(k, str) and k.strip()))[:60]
+        moved = data.get("moved").strip()[:120] if isinstance(data.get("moved"), str) else ""
+        if len(shown) < 2 or moved not in shown:
+            return jsonify({"ok": False, "error": "並べ替える列がありません"}), 400
+        order = move_lane(lane_order(), shown, moved)[:LANE_ORDER_MAX]
+    Setting.set(LANE_ORDER_SETTING, json.dumps(order, ensure_ascii=False))
+    db.session.commit()
+    return jsonify({"ok": True, "order": order})
 
 
 @bp_bizmap.route("/api/graph", methods=["GET"])
@@ -12044,7 +12095,7 @@ document.addEventListener("click", function (e) {
     <div class="card" id="map-info"><div class="card-body">
       <div class="d-flex justify-content-between align-items-start flex-wrap gap-2">
         <div>
-          <h5 class="mb-1">{{ C.tab('bizmap' if public else 'admin_bizmap') }}{{ C.tip("取り出し元の情報 → 業務 → できるもの → 渡す相手の作業。箱は作業（四角・だれつき）と情報（媒体の形とアイコン）の2種類、線は仕事の流れ（濃い太い線）と情報の流れ（青い細い線）の2種類で、名前から推定したつながりはそれぞれ点線です。聞き取りで答えた名前で描き、同じ名前は1つの箱にまとめます。Gr・役割ごとの枠に業務を置き、点線は名前から推定したつながり（ある業務のできるものを別の業務が使っている、前後の業務）です。灰色の点線の箱は、月次アンケートで挙がったものの、まだ流れを登録していない業務です。保留中の業務は点線の枠に「（保留）」、廃止した業務は薄い色に「（廃止済み）」を付けます。" ~ ("\n業務の箱を押すと、画面を移らずに右のサイドバーへ業務の中身を出します。" if flow else "") ~ ("\n「レーン」を押すと、Gr・役割ごとの列（スイムレーン）と、いままでの図が切り替わります。レーンでは、左の列がシステム・ファイル、そのとなりが Gr・役割、右が渡す相手・受け取り元で、業務を上から下へ並べます（作るほうが上、使うほうが下）。Gr・役割で絞り込むと、列が減って大きく見えます。図は引っぱって動かせます（Ctrl を押しながらホイールで拡大・縮小）。列の見出しをつまんで左右に動かすと、列を並べ替えられます（並びはこのブラウザーに覚えます。見出しをダブルクリックすると、もとの並びに戻ります）。" if lane_graph else "")) }}
+          <h5 class="mb-1">{{ C.tab('bizmap' if public else 'admin_bizmap') }}{{ C.tip("取り出し元の情報 → 業務 → できるもの → 渡す相手の作業。箱は作業（四角・だれつき）と情報（媒体の形とアイコン）の2種類、線は仕事の流れ（濃い太い線）と情報の流れ（青い細い線）の2種類で、名前から推定したつながりはそれぞれ点線です。聞き取りで答えた名前で描き、同じ名前は1つの箱にまとめます。Gr・役割ごとの枠に業務を置き、点線は名前から推定したつながり（ある業務のできるものを別の業務が使っている、前後の業務）です。灰色の点線の箱は、月次アンケートで挙がったものの、まだ流れを登録していない業務です。保留中の業務は点線の枠に「（保留）」、廃止した業務は薄い色に「（廃止済み）」を付けます。" ~ ("\n業務の箱を押すと、画面を移らずに右のサイドバーへ業務の中身を出します。" if flow else "") ~ ("\n「レーン」を押すと、Gr・役割ごとの列（スイムレーン）と、いままでの図が切り替わります。レーンでは、左の列がシステム・ファイル、そのとなりが Gr・役割、右が渡す相手・受け取り元で、業務を上から下へ並べます（作るほうが上、使うほうが下）。Gr・役割で絞り込むと、列が減って大きく見えます。図は引っぱって動かせます（Ctrl を押しながらホイールで拡大・縮小）。" ~ ("列の見出しをつまんで左右に動かすと、列を並べ替えられます（並びは、全員の画面に同じに出ます。見出しをダブルクリックすると、もとの並びに戻ります）。" if not public else "") if lane_graph else "")) }}
             {% if saved_at %}<span class="badge text-bg-warning align-middle" title="編集画面で直した名前・だれ・媒体・色・線・追加・削除を反映しています（配置は編集画面だけで使います）">手修正あり（{{ saved_at }}）</span>{% endif %}
             {% if focus_label %}<span class="badge text-bg-warning align-middle"><i class="bi bi-exclamation-circle-fill"></i> {{ focus_label }}だけ</span>{% endif %}
           </h5>
@@ -12074,7 +12125,7 @@ document.addEventListener("click", function (e) {
         </div>
       </div>
       {% if flow %}
-      {% if lane_graph %}<div id="fe-app" class="bm-lanes" data-host="map">{{ fe_stage(intake=True) }}</div>{% endif %}
+      {% if lane_graph %}<div id="fe-app" class="bm-lanes" data-host="map" data-lane-order="{{ settings.get('lane_order') or '[]' }}"{% if not public %} data-lane-save="{{ url_for('bizmap.api_lane_order') }}"{% endif %}>{{ fe_stage(intake=True) }}</div>{% endif %}
       <div id="bm-net"{% if lane_graph %} class="d-none"{% endif %}>{{ flow_canvas('info', flow) }}</div>
       {% else %}
       <div class="alert alert-light border mt-3 mb-0">業務が登録されると図が描かれます。</div>
@@ -14285,12 +14336,12 @@ document.addEventListener("click", function (e) {
       <div id="rq-intake" class="rq-intake d-none">
         <div class="rq-flowpane" id="rq-flowpane">
           <div class="rq-flowhead">
-            <span class="rq-flowtitle"><span id="rq-flow-title">流れ図</span>{{ C.tip("流れ図は、人・部署ごとの列（レーン）に分けて、手順を上から下へ並べます。左の列がシステム・ファイル、そのとなりが自分の Gr・役割、右が相手です。太い線は仕事の流れ、青い線は情報の流れです（「レーン」を押すと、自由な並びと切り替わります。列が多いときは、会話との境目を右へ動かすと列が増えます）。列の見出しをつまんで左右に動かすと、列を並べ替えられます（見出しをダブルクリックすると、もとの並びに戻ります）。\n流れ図は、図の上で自由に直せます（直した内容は、手順と会話にも入ります）。\n箱をつまんで動かす（何もない所をつまむと図が動く。Ctrl を押しながらホイールで拡大・縮小）\n箱のふちの ● から引っぱると線を引く（相手の箱の上で離す。何もない所で離すと、そこに新しい箱ができる）\n線を押すと、向きを反転・渡し方を直す・消す。線の端の ● をつまむと、つなぎ替える\n番号つきの箱を押すと、図の上に入力欄が出る（だれが・受け取るもの・渡す相手まで直せる）\n情報の箱はダブルクリックで名前を直す。箱を選んで ✕（か Delete）で消す\n何もない所をダブルクリックすると、箱を足す。「＋ 手順」「＋ 情報」でも足せる\n「整える」で、箱を並べ直す。「元に戻す」で、ひとつ前の流れに戻す\n手順の左の ⋮⋮ をつまんで上下に動かしても、順番を入れ替えられます。\n流れ図と会話の境目を左右に動かすと、幅を変えられます。") }}</span>
+            <span class="rq-flowtitle"><span id="rq-flow-title">流れ図</span>{{ C.tip("流れ図は、人・部署ごとの列（レーン）に分けて、手順を上から下へ並べます。左の列がシステム・ファイル、そのとなりが自分の Gr・役割、右が相手です。太い線は仕事の流れ、青い線は情報の流れです（「レーン」を押すと、自由な並びと切り替わります。列が多いときは、会話との境目を右へ動かすと列が増えます）。" ~ ("列の見出しをつまんで左右に動かすと、列を並べ替えられます（並びは業務マップと同じで、全員の画面に同じに出ます。見出しをダブルクリックすると、もとの並びに戻ります）。" if current_user else "") ~ "\n流れ図は、図の上で自由に直せます（直した内容は、手順と会話にも入ります）。\n箱をつまんで動かす（何もない所をつまむと図が動く。Ctrl を押しながらホイールで拡大・縮小）\n箱のふちの ● から引っぱると線を引く（相手の箱の上で離す。何もない所で離すと、そこに新しい箱ができる）\n線を押すと、向きを反転・渡し方を直す・消す。線の端の ● をつまむと、つなぎ替える\n番号つきの箱を押すと、図の上に入力欄が出る（だれが・受け取るもの・渡す相手まで直せる）\n情報の箱はダブルクリックで名前を直す。箱を選んで ✕（か Delete）で消す\n何もない所をダブルクリックすると、箱を足す。「＋ 手順」「＋ 情報」でも足せる\n「整える」で、箱を並べ直す。「元に戻す」で、ひとつ前の流れに戻す\n手順の左の ⋮⋮ をつまんで上下に動かしても、順番を入れ替えられます。\n流れ図と会話の境目を左右に動かすと、幅を変えられます。") }}</span>
             <span class="rq-flowhead-right"><button type="button" class="btn btn-sm rq-step-add d-none" id="rq-step-add" title="手順を足す（図の上に入力欄が出ます）"><i class="bi bi-plus-lg"></i> 手順</button><button type="button" class="btn btn-sm rq-step-add rq-fe-tool d-none" id="fe-add-info" title="情報（ファイル・帳票・相手など）の箱を足す"><i class="bi bi-plus-lg"></i> 情報</button><button type="button" class="btn btn-link btn-sm rq-undo rq-lane rq-fe-tool d-none" id="fe-lane" aria-pressed="true" title="人・部署ごとの列（スイムレーン）に並べる。もう一度押すと、自由な並びに戻す"><i class="bi bi-layout-three-columns"></i> レーン</button><button type="button" class="btn btn-link btn-sm rq-undo rq-fe-tool d-none" id="fe-layout" title="箱を並べ直して、全体を出す"><i class="bi bi-grid-3x2-gap"></i> 整える</button><button type="button" class="btn btn-link btn-sm rq-undo d-none" id="rq-undo"><i class="bi bi-arrow-counterclockwise"></i> 元に戻す</button><button type="button" class="btn btn-link btn-sm rq-replay d-none" id="rq-replay"><i class="bi bi-play-fill"></i> 最初から見る</button><span class="rq-stepcount" id="rq-stepcount">手順 0</span></span>
           </div>
           <div class="rq-flowwrap">
             <div class="rq-flowbox" id="rq-flow"><div class="rq-flow-empty">ここに流れができていきます</div></div>
-            <div id="fe-app" class="rq-fe d-none" data-host="intake">{{ fe_stage(intake=True) }}</div>
+            <div id="fe-app" class="rq-fe d-none" data-host="intake" data-lane-order="{{ settings.get('lane_order') or '[]' }}"{% if current_user %} data-lane-save="{{ url_for('bizmap.api_lane_order') }}"{% endif %}>{{ fe_stage(intake=True) }}</div>
             <div class="rq-pop d-none" id="rq-pop" role="dialog" aria-label="手順を手で直す"></div>
           </div>
           <ol class="rq-steps" id="rq-steps"></ol>
@@ -15928,10 +15979,10 @@ document.addEventListener("DOMContentLoaded", function () {
       if (MAPVIEW && g.moved) { panSkip = true; setTimeout(function () { panSkip = false; }, 0); }
       return;
     }
-    if (g.kind === "lane") {  // 列の見出しを離した: 並びが変わるなら覚えて、並べ直す
+    if (g.kind === "lane") {  // 列の見出しを離した: 並びが変わるなら、サーバーに覚えてから並べ直す
       var drop = g.moved && laneGeo ? laneDrop(g, e.clientX) : null;
       endGesture();
-      if (drop && drop.keys) { laneRemember(drop.keys); laneRelayout(); }
+      if (drop && drop.keys) laneSave({ shown: drop.keys, moved: drop.moved }, "列の並びを保存しました（全員の画面に、同じ並びで出ます）");
       return;
     }
     var target = nodeAt(e.clientX, e.clientY), under = document.elementFromPoint(e.clientX, e.clientY);
@@ -16408,24 +16459,34 @@ document.addEventListener("DOMContentLoaded", function () {
   var LANE_DEFS = { things: { key: "things", title: "システム・ファイル", icon: "bi-hdd-stack", kind: "things" }, me: { key: "me", title: "自分", icon: "bi-person-circle", kind: "me" },
     others: { key: "others", title: "そのほか", icon: "bi-people-fill", kind: "others" } };
   var LANE_MIN_ZOOM = 0.8, laneAlias = {};  // laneAlias: 欄の幅に収まらず「そのほか」の列にまとめた列
-  // 列の並べ替え: 列の見出しをつまんで左右に動かす（並びは、このブラウザーに覚える。見出しをダブルクリックすると、もとの並びに戻す）
-  var LANE_ORDER_KEY = MAPVIEW ? "bizmap-lane-order" : "rq-flow-lane-order", laneOrder = [];
-  try { laneOrder = JSON.parse(localStorage.getItem(LANE_ORDER_KEY) || "[]"); } catch (err) { laneOrder = []; }
+  // 列の並べ替え: 並びは、管理者が決めたものを全員の画面に同じに出す（サーバーに1つだけ覚える。業務マップと聞き取りの流れ図で同じ並び）。
+  // ログイン中の人だけ、列の見出しをつまんで左右に動かせる（見出しをダブルクリックすると、もとの並びに戻す）
+  var LANE_SAVE = app.dataset.laneSave || "", laneOrder = [];
+  try { laneOrder = JSON.parse(app.dataset.laneOrder || "[]"); } catch (err) { laneOrder = []; }
   laneOrder = Array.isArray(laneOrder) ? laneOrder.filter(function (k, i) { return typeof k === "string" && laneOrder.indexOf(k) === i; }) : [];
-  // 覚えた並びに直す。覚えていない列（はじめて出てきた人・部署）は、もとの場所のまま
-  function laneOrdered(lanes) {
-    var known = lanes.filter(function (l) { return laneOrder.indexOf(l.key) >= 0; }), k = 0;
-    if (known.length < 2) return lanes;
-    known.sort(function (a, b) { return laneOrder.indexOf(a.key) - laneOrder.indexOf(b.key); });
-    return lanes.map(function (l) { return laneOrder.indexOf(l.key) >= 0 ? known[k++] : l; });
+  // 並びの中での列の名前（聞き取りの流れ図の本人の列と Gr・役割の名前の列は、業務マップのその Gr・役割の列と同じ名前）
+  function laneOrderKey(l) { return l.order || l.key; }
+  // 並びの中の場所。決めた並びにない Gr・役割・人・部署の列は、並びにある同じ種類の列のすぐ後ろ（-1: 決まっていないので、もとの場所のまま）
+  function laneRank(l) {
+    var key = laneOrderKey(l), at = laneOrder.indexOf(key), pre = key.slice(0, 2);
+    if (at < 0 && (pre === "g:" || pre === "w:")) laneOrder.forEach(function (k, i) { if (k.slice(0, 2) === pre) at = i + 0.5; });
+    return at;
   }
-  // いま出ている列の並び（shown）を覚える。いま出ていない列の場所は、そのまま残す
-  function laneRemember(shown) {
-    var kept = shown.filter(function (k) { return laneOrder.indexOf(k) >= 0; }), i = 0;
-    var next = laneOrder.map(function (k) { return shown.indexOf(k) >= 0 ? kept[i++] : k; });
-    shown.forEach(function (k, at) { if (next.indexOf(k) < 0) next.splice(at ? next.indexOf(shown[at - 1]) + 1 : 0, 0, k); });
-    laneOrder = next;
-    try { localStorage.setItem(LANE_ORDER_KEY, JSON.stringify(next)); } catch (err) { /* 覚えられなくても、並べ替えはできる */ }
+  // 決めた並びに直す。場所の決まっていない列は、もとの場所のまま
+  function laneOrdered(lanes) {
+    var rank = lanes.map(laneRank), known = [], k = 0;
+    lanes.forEach(function (l, i) { if (rank[i] >= 0) known.push(i); });
+    if (known.length < 2) return lanes;
+    known.sort(function (a, b) { return rank[a] - rank[b] || a - b; });
+    return lanes.map(function (l, i) { return rank[i] >= 0 ? lanes[known[k++]] : l; });
+  }
+  // 並びをサーバーに覚えてから、並べ直す（body.shown: いま出ている列の、動かしたあとの並び / body.moved: 動かした列 / body.reset: もとの並びに戻す）
+  function laneSave(body, done) {
+    postJson(LANE_SAVE, body).then(function (res) {
+      laneOrder = Array.isArray(res.order) ? res.order : [];
+      laneRelayout();
+      flash(done, 2600);
+    }).catch(function (err) { flash("列の並びを保存できませんでした: " + err.message, 4000); });
   }
   // 列を並べ直す（業務マップで手で拡大・縮小してあるときは、その大きさのまま）
   function laneRelayout() {
@@ -16434,7 +16495,7 @@ document.addEventListener("DOMContentLoaded", function () {
   }
   function laneGrab(head, key) {
     head.classList.add("fe-lane-grab");
-    head.appendChild(svgEl("title")).textContent = "つまんで左右に動かすと、列を並べ替えます";
+    head.appendChild(svgEl("title")).textContent = "つまんで左右に動かすと、列を並べ替えます（全員の画面に、同じ並びで出ます）";
     head.addEventListener("pointerdown", function (e) {
       if (e.button !== 0 || editingId || linkSource) return;
       e.preventDefault();
@@ -16444,22 +16505,20 @@ document.addEventListener("DOMContentLoaded", function () {
     });
     head.addEventListener("dblclick", function (e) {
       e.stopPropagation();
-      if (!laneOrder.length) return;
-      laneOrder = [];
-      try { localStorage.removeItem(LANE_ORDER_KEY); } catch (err) { /* 覚えていないだけ */ }
-      laneRelayout();
-      flash("列の並びを、もとに戻しました");
+      if (!laneOrder.length || !confirm("列の並びを、もとに戻しますか？（全員の画面で、もとの並びに戻ります）")) return;
+      laneSave({ reset: true }, "列の並びを、もとに戻しました");
     });
   }
-  // 離したときの並び。at: ほかの列のうち、何番目の前に入るか / keys: 並びが変わるときの列の key（変わらないなら null）
+  // 離したときの並び。at: ほかの列のうち、何番目の前に入るか / keys: 並びが変わるときの列の名前（並びの中での名前。変わらないなら null） / moved: 動かした列の名前
   function laneDrop(g, clientX) {
     var cols = laneGeo.cols, from = -1;
     cols.forEach(function (c, i) { if (c.key === g.key) from = i; });
-    var rest = cols.filter(function (c) { return c.key !== g.key; }), keys = rest.map(function (c) { return c.key; });
+    var rest = cols.filter(function (c) { return c.key !== g.key; }), keys = rest.map(function (c) { return laneOrderKey(c.lane); });
     var cx = from < 0 ? 0 : cols[from].x + cols[from].w / 2 + (clientX - g.startX) / view.zoom;  // 動かしている列のまん中
     var at = rest.filter(function (c) { return c.x + c.w / 2 < cx; }).length;
-    keys.splice(at, 0, g.key);
-    return { at: at, rest: rest, keys: from < 0 || at === from ? null : keys };
+    var moved = from < 0 ? g.key : laneOrderKey(cols[from].lane);
+    keys.splice(at, 0, moved);
+    return { at: at, rest: rest, keys: from < 0 || at === from ? null : keys, moved: moved };
   }
   // 見出しをつまんで動かしているあいだ: 列の写しをポインターに付け、入る場所に印を出す（離したときに並べ直す）
   function laneDrag(e, g) {
@@ -16682,7 +16741,7 @@ document.addEventListener("DOMContentLoaded", function () {
       var col = layer.appendChild(svgEl("g", { "class": "fe-lane-col", "data-key": c.key }));  // 列の帯・見出し・名前（つまんで動かすときに、まとめて写す）
       col.appendChild(svgEl("rect", { x: x, y: laneGeo.top, width: w, height: bottom - laneGeo.top, rx: 12, "class": "fe-lane fe-lane-" + kind + tone }));
       var head = col.appendChild(svgEl("rect", { x: x, y: laneGeo.top, width: w, height: LG.head, rx: 12, "class": "fe-lane-head fe-lane-" + kind + tone }));
-      if (laneGeo.cols.length > 1) laneGrab(head, c.key);
+      if (LANE_SAVE && laneGeo.cols.length > 1) laneGrab(head, c.key);  // 動かせるのは、ログイン中の人だけ
       var mark = c.lane.icon ? iconGlyph(c.lane.icon) : "", sub = c.lane.sub || "";
       var title = svgEl("text", { x: x + w / 2, y: laneGeo.top + (sub ? 18 : 26), "class": "fe-lane-title", "text-anchor": "middle" });
       if (mark) tspan(title, { "class": "fe-frame-icon" }, mark);
