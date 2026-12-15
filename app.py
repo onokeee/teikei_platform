@@ -2275,11 +2275,16 @@ def node_color(color, ntype):
     return color if isinstance(color, str) and CLS_TYPE.get(color) == ntype else None
 
 
-def person_source_actor(n):
+def person_source_who(n):
+    """情報の箱が、人・部署（受け取り元）の名前なら、その「だれ」。そうでなければ None"""
     if n.get("type") != "info" or (n.get("medium") or "unknown") != "unknown":
-        return ""
+        return None
     w = (doer_who if _SHOW_NAMES.get() else who_of)(n.get("text"))
-    return w["actor"] if w["state"] == "ok" and w["actor"] in PERSON_ACTORS else ""
+    return w if w["state"] == "ok" and w["actor"] in PERSON_ACTORS else None
+
+def person_source_actor(n):
+    w = person_source_who(n)
+    return w["actor"] if w else ""
 
 def node_label(n):
     icon, mark = node_icon(n)
@@ -4497,12 +4502,16 @@ LANE_PEOPLE_MAX = 8  # スイムレーンの人・部署の列の数の上限（
 
 
 def graph_lanes(g, d, own_wp="", me=""):
-    """流れ図をスイムレーン（縦の列）で出すための列分け。箱に lane（列の key）を付け、列の一覧（左から: システム・ファイル → 自分 → 人・部署を出てきた順）を返す。
-    本人の手順は「自分」、ほかの人の手順・渡す相手・受け取り元の人や部署はその人の列、システム・ファイル・帳票・置き場所は「システム・ファイル」の列"""
+    """流れ図をスイムレーン（縦の列）で出すための列分け。箱に lane（列の key）を付け、列の一覧（左から: システム・ファイル → 本人 → 人・部署を出てきた順）を返す。
+    本人の手順は本人の列（見出しは、本人が選んだ Gr・役割の名前。「自分」とは書かない）、ほかの人の手順・渡す相手・受け取り元の人や部署はその人の列、
+    システム・ファイル・帳票・置き場所は「システム・ファイル」の列"""
     people, links = OrderedDict(), Counter()
+    own = str(own_wp or "").strip()
 
     def person(label, actor=""):
         label = label or "相手が分からない"
+        if own and normalize_text(label) == normalize_text(own):
+            return "me"  # 本人の Gr・役割の名前そのものは、本人の列（同じ見出しの列を2つ作らない）
         key = "w:" + normalize_text(label)
         row = people.setdefault(key, {"key": key, "title": label, "icon": "", "kind": "people"})
         row["icon"] = row["icon"] or (vocab_row("actors", actor) or {}).get("icon") or ""
@@ -4534,7 +4543,9 @@ def graph_lanes(g, d, own_wp="", me=""):
         row["links"] = links[key]  # その列の箱につながる線の数（欄が狭いとき、画面は線の少ない列から「そのほか」にまとめる）
     used = {n["lane"] for n in g["nodes"]}
     lanes = [{"key": "things", "title": "システム・ファイル", "icon": "bi-hdd-stack", "kind": "things"}] if "things" in used else []
-    lanes.append({"key": "me", "title": "自分", "sub": me, "icon": "bi-person-circle", "kind": "me"})
+    # 本人の列の見出しは、選んだ Gr・役割（その下に、勤務形態・班）。Gr・役割が分からないときだけ「自分」
+    sub = me[len(own):].lstrip("・") if own and str(me or "").startswith(own) else (me or "")
+    lanes.append({"key": "me", "title": own or "自分", "sub": sub, "icon": "bi-person-circle", "kind": "me"})
     return lanes + list(people.values())
 
 
@@ -4558,6 +4569,110 @@ def steps_graph(d, at=None, own_wp="", me=""):
     used = {n["group"] for n in g["nodes"] if n.get("group")}
     g["frames"] = {key: {"title": d.subgraphs.get(key) or "", "icon": icon or ""} for key, icon in d.places.items() if key in used}
     g["lanes"] = graph_lanes(g, d, own_wp, me)
+    return g
+
+
+MAP_LANE_PEOPLE_MAX = 6  # 業務マップのスイムレーンで、Gr・役割の列のほかに出す人・部署の列の上限（多いときは、線の少ないものを「そのほか」にまとめる）
+MAP_ROW_CLASSES = TASK_CLASSES + ("pending",)  # 業務マップのスイムレーンで、1つが1段になる箱（登録した業務と、未登録の業務）
+
+
+def flow_order(ids, pairs):
+    """流れの順に並べる（pairs の (前, 後) の「前」を上に。つながっているものは続けて並べ、つながりのないものは、もとの順）。輪になっているときは、もとの順で切る"""
+    idx = {i: k for k, i in enumerate(ids)}
+    succ, need = defaultdict(list), Counter()
+    for a, b in dict.fromkeys(pairs):
+        if a in idx and b in idx and a != b:
+            succ[a].append(b)
+            need[b] += 1
+    left, out = set(ids), []
+    while left:
+        pick = None
+        for prev in reversed(out):  # いちばん新しく置いたものの「後」から先に置く（流れが続いて見えるように）
+            ready = [s for s in succ[prev] if s in left and not need[s]]
+            if ready:
+                pick = min(ready, key=idx.get)
+                break
+        if pick is None:
+            pick = next((i for i in ids if i in left and not need[i]), None) or next(i for i in ids if i in left)
+        left.discard(pick)
+        out.append(pick)
+        for s in succ[pick]:
+            if s in left and need[s]:
+                need[s] -= 1
+    return out
+
+
+def map_lane_graph(d):
+    """業務マップを、聞き取りの流れ図と同じスイムレーン（縦の列）で出す形にする（見るだけ。配置は画面が決める）。
+    列は左から: システム・ファイル → Gr・役割（業務のある Gr・役割ごと）→ そのほかの人・部署（渡す相手・受け取り元）。
+    業務1つが1段（band）で、作るほうを上・使うほうを下に並べる。Gr・役割の名前は列の見出しに書くので、箱の「だれ」からは省く"""
+    g = d.to_graph()
+    groups, people, links = OrderedDict(), OrderedDict(), Counter()
+    wp_of = {normalize_text(title): key for key, title in d.subgraphs.items()}  # Gr・役割の名前 → 枠の key
+
+    def group(key):
+        groups.setdefault(key, {"key": "g:" + key, "title": d.subgraphs.get(key) or "Gr・役割未設定", "icon": "bi-people", "kind": "group"})
+        return "g:" + key
+
+    def person(label, actor=""):
+        label = str(label or "").split("\n")[0].strip() or "相手が分からない"
+        if normalize_text(label) in wp_of:
+            return group(wp_of[normalize_text(label)])  # Gr・役割の名前そのものは、その Gr・役割の列（同じ見出しの列を2つ作らない）
+        key = "w:" + normalize_text(label)
+        row = people.setdefault(key, {"key": key, "title": label, "icon": "", "kind": "people"})
+        row["icon"] = row["icon"] or (vocab_row("actors", actor) or {}).get("icon") or ""
+        return key
+
+    for n in g["nodes"]:
+        src = d.nodes[n["id"]]
+        n["color"], n["same"] = src.get("color"), bool(src.get("same"))
+        n["task"] = _task_id_of(n["id"]) if n.get("url") else None  # 押すとサイドバーに中身を出す業務の番号
+        n.pop("url", None)
+        if n["type"] == "work":
+            n["lane"] = group(n["group"]) if n.get("group") in d.subgraphs else person(n.get("who"), n.get("actor"))
+        else:
+            w = person_source_who(n)
+            n["lane"] = person(w["label"] or n["text"], w["actor"]) if w else "things"
+            n["person"] = w["actor"] if w else ""  # 受け取り元の人・部署（いままでの図と同じ、角の丸い箱と「だれ」のアイコンで出す）
+    for n in g["nodes"]:
+        title = (groups.get(n["lane"][2:]) or {}).get("title") if n["lane"].startswith("g:") else ""
+        if title and n["type"] == "work":
+            n["who"] = re.sub(rf"^{re.escape(title)}(?:[・ 　]+|(?=\n)|$)", "", n.get("who") or "").strip()
+        n["group"] = n["group_title"] = None  # Gr・役割は列で表す（枠・箱の下の名前は出さない）
+    lane = {n["id"]: n["lane"] for n in g["nodes"]}
+    for e in g["edges"]:
+        for i in (e["from"], e["to"]):
+            links[lane.get(i)] += 1
+    if len(people) > MAP_LANE_PEOPLE_MAX:
+        order = list(people)
+        keep = set(sorted(order, key=lambda k: (-links[k], order.index(k)))[:MAP_LANE_PEOPLE_MAX - 1])
+        for n in g["nodes"]:
+            if n["lane"] in people and n["lane"] not in keep:
+                n["lane"] = "others"
+        people = OrderedDict((k, v) for k, v in people.items() if k in keep)
+        people["others"] = {"key": "others", "title": "そのほか", "icon": "bi-people-fill", "kind": "others"}
+    for key, row in people.items():
+        row["icon"] = row["icon"] or "bi-person-fill"
+        row["links"] = links[key]
+    # 段の順: 業務 → 業務（仕事の流れ）と、業務 → できるもの → 業務（情報の流れ）の「前」を上にする
+    by_id = {n["id"]: n for n in g["nodes"]}
+    rows = [n["id"] for n in g["nodes"] if n["cls"] in MAP_ROW_CLASSES]
+    is_row = set(rows)
+    made, used, pairs = defaultdict(list), defaultdict(list), []
+    for e in g["edges"]:
+        a, b = e["from"], e["to"]
+        if a in is_row and b in is_row:
+            pairs.append((a, b))
+        elif a in is_row and by_id.get(b, {}).get("type") == "info":
+            made[b].append(a)
+        elif b in is_row and by_id.get(a, {}).get("type") == "info":
+            used[a].append(b)
+    pairs += [(a, b) for i, makers in made.items() for a in makers for b in used.get(i, ())]
+    for k, i in enumerate(flow_order(rows, pairs), 1):
+        by_id[i]["band"] = k
+    g["frames"] = {}
+    things = [{"key": "things", "title": "システム・ファイル", "icon": "bi-hdd-stack", "kind": "things"}] if "things" in lane.values() else []
+    g["lanes"] = things + list(groups.values()) + list(people.values())
     return g
 
 
@@ -9379,8 +9494,10 @@ def _merged_graph(kind, workplace_id, scoped=None):
     return merged
 
 def _graph_view(merged):
+    """閲覧の図: Mermaid の定義・凡例と、スイムレーンで出す形"""
     with show_names():
-        return flow_view(graph_to_diagram(merged) if merged["nodes"] else None)
+        d = graph_to_diagram(merged) if merged["nodes"] else None
+        return flow_view(d) + (map_lane_graph(d) if d is not None and not d.empty else None,)
 
 def _mask_lines(text):
     return "\n".join(mask_person_names(line) for line in str(text or "").split("\n"))
@@ -9412,12 +9529,17 @@ def index():
     all_tasks = _filtered_tasks(workplace_id)
     tasks, truncated = scoped = _drawn_tasks(all_tasks)
     merged = _merged_graph("info", workplace_id, scoped)
+    kinds = editor_config()  # スイムレーンの図（flowedit.js）が箱の形・アイコンを決めるのに使う
+    if public:  # 利用者の図には、編集・管理の案内（！の説明・編集画面の案内）を入れない
+        kinds = dict(kinds, tips=dict.fromkeys(kinds["tips"], ""), classify_url="")
     page = dict(public=public, pending_count=len([n for n in merged["nodes"] if n.get("cls") == "pending"]), task_count=len(tasks),
-                truncated=truncated, max_tasks=MAX_TASKS, workplaces=_workplaces(), args=request.args)
+                truncated=truncated, max_tasks=MAX_TASKS, workplaces=_workplaces(), args=request.args, kinds_json=_script_json(kinds))
     if public:  # 図だけ（表と「同じものかもしれない箱」の欄は出さない）。箱は推進メンバーの図と同じなので、未登録の業務の数も同じ
         shown = public_graph(merged, tasks, workplace_id)
-        flow, legend = flow_view(graph_to_diagram(shown) if shown["nodes"] else None)
-        return render_template("bizmap/index.html", **page, flow=flow, legend=legend, saved_at=None, focus_label="", task_flows=shown.get("flows") or {})
+        d = graph_to_diagram(shown) if shown["nodes"] else None
+        flow, legend = flow_view(d)
+        return render_template("bizmap/index.html", **page, flow=flow, legend=legend, lane_graph=map_lane_graph(d) if flow else None, saved_at=None, focus_label="",
+                               task_flows=shown.get("flows") or {})
     shown, focus_label = merged, ""
     if request.args.get("focus") == "same" and merged["same"]:
         pair = (request.args.get("pair") or "").strip()
@@ -9425,12 +9547,13 @@ def index():
         if picked:
             shown = focus_graph(merged, same_focus_ids(picked))
             focus_label = f"「{picked[0]['a']}」と「{picked[0]['b']}」につながる流れ" if pair else "同じかもしれない箱につながる流れ"
-    flow, legend = _graph_view(shown)
+    flow, legend, lane_graph = _graph_view(shown)
     return render_template(
         "bizmap/index.html",
         **page,
         flow=flow,
         legend=legend,
+        lane_graph=lane_graph,
         saved_at=merged["meta"]["saved_at"] if merged["meta"]["edited"] else None,
         source_rows=source_rows(all_tasks),  # 表は図と違って全件で数える
         handoff_rows=handoff_rows(all_tasks),
@@ -11873,6 +11996,7 @@ document.addEventListener("click", function (e) {
 ''',
     'bizmap/index.html': r'''{% extends "base.html" %}
 {% from "flow/_macros.html" import zoom_toolbar, flow_canvas %}
+{% from "flow/_macros.html" import fe_stage with context %}
 {% block title %}{{ C.tab('bizmap' if public else 'admin_bizmap') }}{% endblock %}
 {% macro same_form(action, kind, a='', b='', task_id='', label='', cls='btn-outline-primary') -%}
 <form method="post" action="{{ url_for('bizmap.same') }}" class="d-inline">
@@ -11920,7 +12044,7 @@ document.addEventListener("click", function (e) {
     <div class="card" id="map-info"><div class="card-body">
       <div class="d-flex justify-content-between align-items-start flex-wrap gap-2">
         <div>
-          <h5 class="mb-1">{{ C.tab('bizmap' if public else 'admin_bizmap') }}{{ C.tip("取り出し元の情報 → 業務 → できるもの → 渡す相手の作業。箱は作業（四角・だれつき）と情報（媒体の形とアイコン）の2種類、線は仕事の流れ（濃い太い線）と情報の流れ（青い細い線）の2種類で、名前から推定したつながりはそれぞれ点線です。聞き取りで答えた名前で描き、同じ名前は1つの箱にまとめます。Gr・役割ごとの枠に業務を置き、点線は名前から推定したつながり（ある業務のできるものを別の業務が使っている、前後の業務）です。灰色の点線の箱は、月次アンケートで挙がったものの、まだ流れを登録していない業務です。保留中の業務は点線の枠に「（保留）」、廃止した業務は薄い色に「（廃止済み）」を付けます。" ~ ("\n業務の箱を押すと、画面を移らずに右のサイドバーへ業務の中身を出します。" if flow else "")) }}
+          <h5 class="mb-1">{{ C.tab('bizmap' if public else 'admin_bizmap') }}{{ C.tip("取り出し元の情報 → 業務 → できるもの → 渡す相手の作業。箱は作業（四角・だれつき）と情報（媒体の形とアイコン）の2種類、線は仕事の流れ（濃い太い線）と情報の流れ（青い細い線）の2種類で、名前から推定したつながりはそれぞれ点線です。聞き取りで答えた名前で描き、同じ名前は1つの箱にまとめます。Gr・役割ごとの枠に業務を置き、点線は名前から推定したつながり（ある業務のできるものを別の業務が使っている、前後の業務）です。灰色の点線の箱は、月次アンケートで挙がったものの、まだ流れを登録していない業務です。保留中の業務は点線の枠に「（保留）」、廃止した業務は薄い色に「（廃止済み）」を付けます。" ~ ("\n業務の箱を押すと、画面を移らずに右のサイドバーへ業務の中身を出します。" if flow else "") ~ ("\n「レーン」を押すと、Gr・役割ごとの列（スイムレーン）と、いままでの図が切り替わります。レーンでは、左の列がシステム・ファイル、そのとなりが Gr・役割、右が渡す相手・受け取り元で、業務を上から下へ並べます（作るほうが上、使うほうが下）。Gr・役割で絞り込むと、列が減って大きく見えます。図は引っぱって動かせます（Ctrl を押しながらホイールで拡大・縮小）。列の見出しをつまんで左右に動かすと、列を並べ替えられます（並びはこのブラウザーに覚えます。見出しをダブルクリックすると、もとの並びに戻ります）。" if lane_graph else "")) }}
             {% if saved_at %}<span class="badge text-bg-warning align-middle" title="編集画面で直した名前・だれ・媒体・色・線・追加・削除を反映しています（配置は編集画面だけで使います）">手修正あり（{{ saved_at }}）</span>{% endif %}
             {% if focus_label %}<span class="badge text-bg-warning align-middle"><i class="bi bi-exclamation-circle-fill"></i> {{ focus_label }}だけ</span>{% endif %}
           </h5>
@@ -11937,12 +12061,21 @@ document.addEventListener("click", function (e) {
             {% endif %}
           </div>
           {% if flow %}
-          {{ zoom_toolbar('info') }}
+          <div class="d-flex flex-wrap justify-content-end align-items-center gap-1">
+            {% if lane_graph %}<button type="button" class="btn btn-sm btn-outline-secondary bm-lane-btn active" id="bm-lane" aria-pressed="true" title="Gr・役割ごとの列（スイムレーン）に並べる。もう一度押すと、いままでの図に戻す"><i class="bi bi-layout-three-columns"></i> レーン</button>
+            <div class="btn-group btn-group-sm bm-lane-tools" role="group" aria-label="表示操作">
+              <button type="button" class="btn btn-outline-secondary" id="fe-zoom-out" title="縮小">－</button>
+              <button type="button" class="btn btn-outline-secondary" id="fe-zoom-label" title="画面の幅に合わせる">100%</button>
+              <button type="button" class="btn btn-outline-secondary" id="fe-zoom-in" title="拡大">＋</button>
+            </div>{% endif %}
+            <span class="bm-net-tools{{ ' d-none' if lane_graph else '' }}">{{ zoom_toolbar('info') }}</span>
+          </div>
           {% endif %}
         </div>
       </div>
       {% if flow %}
-      {{ flow_canvas('info', flow) }}
+      {% if lane_graph %}<div id="fe-app" class="bm-lanes" data-host="map">{{ fe_stage(intake=True) }}</div>{% endif %}
+      <div id="bm-net"{% if lane_graph %} class="d-none"{% endif %}>{{ flow_canvas('info', flow) }}</div>
       {% else %}
       <div class="alert alert-light border mt-3 mb-0">業務が登録されると図が描かれます。</div>
       {% endif %}
@@ -12117,6 +12250,9 @@ document.addEventListener("click", function (e) {
 {% block scripts %}
 <script src="{{ C.MERMAID_JS }}"></script>
 <script src="{{ url_for('static', filename='flows.js') }}"></script>
+{% if lane_graph %}<script type="application/json" id="fe-kinds">{{ kinds_json|safe }}</script>
+<script type="application/json" id="bm-lane-graph">{{ lane_graph|tojson }}</script>
+<script src="{{ url_for('static', filename='flowedit.js') }}"></script>{% endif %}
 <script src="{{ url_for('static', filename='bizmap.js') }}"></script>
 {% endblock %}
 ''',
@@ -14149,7 +14285,7 @@ document.addEventListener("click", function (e) {
       <div id="rq-intake" class="rq-intake d-none">
         <div class="rq-flowpane" id="rq-flowpane">
           <div class="rq-flowhead">
-            <span class="rq-flowtitle"><span id="rq-flow-title">流れ図</span>{{ C.tip("流れ図は、人・部署ごとの列（レーン）に分けて、手順を上から下へ並べます。左の列がシステム・ファイル、そのとなりが自分、右が相手です。太い線は仕事の流れ、青い線は情報の流れです（「レーン」を押すと、自由な並びと切り替わります。列が多いときは、会話との境目を右へ動かすと列が増えます）。\n流れ図は、図の上で自由に直せます（直した内容は、手順と会話にも入ります）。\n箱をつまんで動かす（何もない所をつまむと図が動く。Ctrl を押しながらホイールで拡大・縮小）\n箱のふちの ● から引っぱると線を引く（相手の箱の上で離す。何もない所で離すと、そこに新しい箱ができる）\n線を押すと、向きを反転・渡し方を直す・消す。線の端の ● をつまむと、つなぎ替える\n番号つきの箱を押すと、図の上に入力欄が出る（だれが・受け取るもの・渡す相手まで直せる）\n情報の箱はダブルクリックで名前を直す。箱を選んで ✕（か Delete）で消す\n何もない所をダブルクリックすると、箱を足す。「＋ 手順」「＋ 情報」でも足せる\n「整える」で、箱を並べ直す。「元に戻す」で、ひとつ前の流れに戻す\n手順の左の ⋮⋮ をつまんで上下に動かしても、順番を入れ替えられます。\n流れ図と会話の境目を左右に動かすと、幅を変えられます。") }}</span>
+            <span class="rq-flowtitle"><span id="rq-flow-title">流れ図</span>{{ C.tip("流れ図は、人・部署ごとの列（レーン）に分けて、手順を上から下へ並べます。左の列がシステム・ファイル、そのとなりが自分の Gr・役割、右が相手です。太い線は仕事の流れ、青い線は情報の流れです（「レーン」を押すと、自由な並びと切り替わります。列が多いときは、会話との境目を右へ動かすと列が増えます）。列の見出しをつまんで左右に動かすと、列を並べ替えられます（見出しをダブルクリックすると、もとの並びに戻ります）。\n流れ図は、図の上で自由に直せます（直した内容は、手順と会話にも入ります）。\n箱をつまんで動かす（何もない所をつまむと図が動く。Ctrl を押しながらホイールで拡大・縮小）\n箱のふちの ● から引っぱると線を引く（相手の箱の上で離す。何もない所で離すと、そこに新しい箱ができる）\n線を押すと、向きを反転・渡し方を直す・消す。線の端の ● をつまむと、つなぎ替える\n番号つきの箱を押すと、図の上に入力欄が出る（だれが・受け取るもの・渡す相手まで直せる）\n情報の箱はダブルクリックで名前を直す。箱を選んで ✕（か Delete）で消す\n何もない所をダブルクリックすると、箱を足す。「＋ 手順」「＋ 情報」でも足せる\n「整える」で、箱を並べ直す。「元に戻す」で、ひとつ前の流れに戻す\n手順の左の ⋮⋮ をつまんで上下に動かしても、順番を入れ替えられます。\n流れ図と会話の境目を左右に動かすと、幅を変えられます。") }}</span>
             <span class="rq-flowhead-right"><button type="button" class="btn btn-sm rq-step-add d-none" id="rq-step-add" title="手順を足す（図の上に入力欄が出ます）"><i class="bi bi-plus-lg"></i> 手順</button><button type="button" class="btn btn-sm rq-step-add rq-fe-tool d-none" id="fe-add-info" title="情報（ファイル・帳票・相手など）の箱を足す"><i class="bi bi-plus-lg"></i> 情報</button><button type="button" class="btn btn-link btn-sm rq-undo rq-lane rq-fe-tool d-none" id="fe-lane" aria-pressed="true" title="人・部署ごとの列（スイムレーン）に並べる。もう一度押すと、自由な並びに戻す"><i class="bi bi-layout-three-columns"></i> レーン</button><button type="button" class="btn btn-link btn-sm rq-undo rq-fe-tool d-none" id="fe-layout" title="箱を並べ直して、全体を出す"><i class="bi bi-grid-3x2-gap"></i> 整える</button><button type="button" class="btn btn-link btn-sm rq-undo d-none" id="rq-undo"><i class="bi bi-arrow-counterclockwise"></i> 元に戻す</button><button type="button" class="btn btn-link btn-sm rq-replay d-none" id="rq-replay"><i class="bi bi-play-fill"></i> 最初から見る</button><span class="rq-stepcount" id="rq-stepcount">手順 0</span></span>
           </div>
           <div class="rq-flowwrap">
@@ -14619,7 +14755,9 @@ document.addEventListener("DOMContentLoaded", function () {
   var app = document.getElementById("fe-app");
   if (!app) return;
   // 聞き取りの画面に載せたとき（HOSTED）: 図は画面（host）から受け取り、直した内容は host に知らせる（保存・履歴・凡例は持たない）
-  var HOSTED = app.dataset.host === "intake", host = null, revealUpto = Infinity;
+  // 業務マップの閲覧に載せたとき（MAPVIEW）: 聞き取りと同じスイムレーンで出すだけ（箱も線も直さない。業務の箱を押したら host に知らせる）
+  var MAPVIEW = app.dataset.host === "map";
+  var HOSTED = app.dataset.host === "intake" || MAPVIEW, host = null, revealUpto = Infinity;
 
   var cfg = {
     kind: app.dataset.kind,
@@ -14669,11 +14807,13 @@ document.addEventListener("DOMContentLoaded", function () {
   }
   function shapeOf(n) {
     if (typeOf(n) !== "info") return "rect";
+    if (n.person) return "stadium";  // 業務マップの閲覧: 受け取り元の人・部署
     var r = vrow("media", n.medium || "unknown");
     return r ? r.shape : "doc";
   }
   function iconOf(n) {
     if (typeOf(n) === "info") {
+      if (n.person) { var pa = vrow("actors", n.person); return [pa ? pa.icon : "bi-person-fill", "a-" + n.person]; }
       var m = n.medium || "unknown", r = vrow("media", m) || vrow("media", "unknown");
       return [r ? r.icon : "bi-question-square", "m-" + m];
     }
@@ -14779,8 +14919,8 @@ document.addEventListener("DOMContentLoaded", function () {
   var history = [], historyIndex = -1, MAX_HISTORY = 60;
   var savedSnapshot = null, dirty = false;
   var selected = [], selectedEdge = null;
-  // いま続いている操作（move: 箱を動かす / pan: 画面を動かす / select: 範囲で選ぶ / link: 線を引く / reattach: 線の端をつなぎ替える）
-  var gesture = null;
+  // いま続いている操作（move: 箱を動かす / pan: 画面を動かす / select: 範囲で選ぶ / link: 線を引く / reattach: 線の端をつなぎ替える / lane: スイムレーンの列を並べ替える）
+  var gesture = null, panSkip = false;  // panSkip: 図を引っぱったすぐあとの押し上げ（業務マップの閲覧で、箱の上で離しても中身を開かない）
   var linkSource = null, editingId = null, pendingNew = null;
   var popNodeId = null, popEdgeId = null;
 
@@ -14864,7 +15004,16 @@ document.addEventListener("DOMContentLoaded", function () {
 
     // 箱を選ぶと上に出るボタン（線は、ふちの ● から引く）
     var btns = uiEl("div", "fe-btns");
-    if (HOSTED) {
+    if (MAPVIEW) {
+      // 見るだけ。業務の箱は、押すと中身を横に出す（キーボードでも押せる）
+      if (n.task) {
+        div.dataset.task = n.task;
+        div.classList.add("fe-open");
+        div.tabIndex = 0;
+        div.setAttribute("role", "button");
+        div.addEventListener("keydown", function (e) { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); if (host) host.nodeClick(n.id); } });
+      }
+    } else if (HOSTED) {
       // 手順の箱は、押すと図の上に入力欄が出る（だれが・受け取るもの・渡す相手まで直せる）。ほかの箱は、その場で名前を直す
       if (n.step) btns.appendChild(btn("✎", "この手順を直す（箱を押しても開きます）", "fe-btn-edit", function () { if (host) host.nodeClick(n.id); }));
       else btns.appendChild(btn("✎", "名前を直す（箱をダブルクリックでも）", "fe-btn-edit", function () { startEdit(n.id); }));
@@ -14875,8 +15024,8 @@ document.addEventListener("DOMContentLoaded", function () {
       btns.appendChild(btn("⚙", "種類・だれ・媒体・色", "fe-btn-color", function (e) { openNodePopover(n.id, e); }));
       btns.appendChild(btn("✕", n.source === "manual" ? "削除（Delete）" : "非表示にする（Delete）", "fe-btn-del", function () { deleteNodes([n.id]); }));
     }
-    div.appendChild(btns);
-    ["t", "r", "b", "l"].forEach(function (side) {
+    if (!MAPVIEW) div.appendChild(btns);
+    (MAPVIEW ? [] : ["t", "r", "b", "l"]).forEach(function (side) {
       var port = uiEl("span", "fe-port");
       port.dataset.side = side;
       port.title = "ここから引っぱると線を引けます（相手の箱の上で離す）";
@@ -14897,19 +15046,20 @@ document.addEventListener("DOMContentLoaded", function () {
     }
     if (ic[0]) label.appendChild(uiEl("i", "bi " + ic[0] + " fe-icon fi " + ic[1]));
     label.appendChild(uiEl("div", "fe-text", n.text || ""));
-    if (STATUS_MARKS[n.cls]) label.appendChild(uiEl("span", "fe-state", STATUS_MARKS[n.cls]));
+    if (STATUS_MARKS[n.cls] && !MAPVIEW) label.appendChild(uiEl("span", "fe-state", STATUS_MARKS[n.cls]));
     div.appendChild(label);
+    if (STATUS_MARKS[n.cls] && MAPVIEW) div.appendChild(uiEl("div", "fe-state", STATUS_MARKS[n.cls]));  // 列の幅が決まっているので、名前の横でなく下に書く
     if (n.group_title && !frameOf(n)) div.appendChild(uiEl("div", "fe-sub", n.group_title));  // 置き場所の枠で囲む箱には、置き場所の名前を書かない
     if (n.text_edited) div.appendChild(uiEl("span", "fe-edited", "✎")).title = "名前を手で修正";
 
     div.addEventListener("dblclick", function (e) {
-      if (editingId === n.id || e.target.closest(".fe-btns, .fe-port")) return;
+      if (MAPVIEW || editingId === n.id || e.target.closest(".fe-btns, .fe-port")) return;
       e.stopPropagation();
       if (HOSTED && n.step) return;  // 手順の箱は、押して出る入力欄で直す
       startEdit(n.id);
     });
     div.addEventListener("pointerdown", function (e) {
-      if (editingId === n.id) return;
+      if (MAPVIEW || editingId === n.id) return;  // 業務マップの閲覧: 箱は動かさない（箱の上からでも、図を引っぱれる）
       if (e.button !== 0) return;
       if (linkSource) return;
       e.preventDefault();
@@ -14926,6 +15076,7 @@ document.addEventListener("DOMContentLoaded", function () {
     // ● をクリックしただけのとき（引っぱらなかったとき）は、相手の箱をクリックして線を引く
     div.addEventListener("click", function (e) {
       e.stopPropagation();
+      if (MAPVIEW) { if (!panSkip && n.task && host) host.nodeClick(n.id); return; }
       if (linkSource && linkSource !== n.id) { createLink(linkSource, n.id); }
       else if (linkSource === n.id) { cancelLink(); }
     });
@@ -15031,6 +15182,8 @@ document.addEventListener("DOMContentLoaded", function () {
   }
 
   var drawnEnds = {};  // 線の id → いま描いている線の両はし（選んだ線の ● を、描いた線のはしに出す）
+  var MAP_NOTE_SPAN = 150;  // 業務マップの閲覧で、線に受け取るものまで書く線の長さ（これより短い線は渡し方だけ）
+  var edgeMarks = {};  // 線の id → 付ける印（class）。業務マップの閲覧で、押した業務の流れを点滅させる（描き直しても残す）
   function drawEdges() {
     drawLanes();
     drawFrames();
@@ -15046,7 +15199,7 @@ document.addEventListener("DOMContentLoaded", function () {
       var c = (lanes && laneRoute(tail, headOf(e), rects, seq++)) || curve(p);
       drawnEnds[e.id] = c.ends;
       var type = e.type === "work" ? "work" : "info";
-      var g = svgEl("g", { "class": "fe-edge-group" + (e.id === selectedEdge ? " fe-edge-selected" : ""), "data-id": e.id });
+      var g = svgEl("g", { "class": "fe-edge-group" + (e.id === selectedEdge ? " fe-edge-selected" : "") + (edgeMarks[e.id] ? " " + edgeMarks[e.id] : ""), "data-id": e.id });
       var hit = svgEl("path", { d: c.d, "class": "fe-hit" });
       var path = svgEl("path", { d: c.d, "class": "fe-edge fe-type-" + type + (e.inferred ? " fe-inferred" : "") + (e.source === "manual" ? " fe-src-manual" : "") });
       path.setAttribute("marker-end", "url(#fe-arrow-" + type + ")");
@@ -15054,13 +15207,20 @@ document.addEventListener("DOMContentLoaded", function () {
       g.appendChild(path);
       var lab = lanes && type === "work" ? "" : edgeLabel(e);  // スイムレーンでは、仕事の線に「前が伝えに行く」などを書かない
       if (lab) {
-        var ly = c.my - 4;
-        if (lanes && c.at && Math.abs(c.ends[3] - c.ends[1]) > 150) ly = c.ends[3] + (c.ends[3] > c.ends[1] ? -20 : 28);  // 縦に長い線は、まん中ではなく矢印の先のそばに名前を出す
-        var t = svgEl("text", { x: c.mx, y: ly, "class": "fe-edge-label", "text-anchor": "middle" });
+        var lx = c.mx, ly = c.my - 4;
+        if (lanes && c.at && Math.abs(c.ends[3] - c.ends[1]) > 150) {
+          // 縦に長い線は、まん中ではなく矢印の先のそばに名前を出す（ななめに長い線は、線の上の、先に近い所）
+          if (Math.abs(c.ends[2] - c.ends[0]) < 80) ly = c.ends[3] + (c.ends[3] > c.ends[1] ? -20 : 28);
+          else { var near = c.at(0.8); lx = near[0]; ly = near[1] - 4; }
+        }
+        var t = svgEl("text", { x: lx, y: ly, "class": "fe-edge-label", "text-anchor": "middle" });
         var mr = edgeMethodRow(e), glyph = mr && mr.icon ? iconGlyph(mr.icon) : "", gc = e.method_guess ? "fe-edge-guess" : "";
         if (mr) {
           // スイムレーンは列のあいだが狭いので、渡し方だけを書く（何を渡すかは、手順の箱とできるものの箱で分かる）
           var before = lanes ? "" : lab.slice(0, lab.length - mr.label.length), name = lanes ? mr.label.replace(/（[^）]*）$/, "") : mr.label;
+          // 業務マップの閲覧: 受け取るもの（線のメモ）は、ほかの箱からは分からないので、短くして書く（渡し方はアイコンだけ。全部の文は、札にポインターを置くと出る）。
+          // となりの列を結ぶ短い線は、札が箱にかぶるので、渡し方だけにする
+          if (MAPVIEW && e.note && Math.hypot(c.ends[2] - c.ends[0], c.ends[3] - c.ends[1]) >= MAP_NOTE_SPAN) { before = (e.note.length > 10 ? e.note.slice(0, 9) + "…" : e.note) + " "; name = glyph ? "" : name; }
           if (before) tspan(t, {}, before);
           if (glyph) tspan(t, { "class": ("fe-edge-icon " + gc).trim() }, glyph);
           tspan(t, glyph ? { dx: 2, "class": gc } : { "class": gc }, name);
@@ -15072,6 +15232,7 @@ document.addEventListener("DOMContentLoaded", function () {
           var pill = svgEl("g", { "class": "fe-edge-pill" });
           topLayer.appendChild(pill);
           pill.appendChild(t);
+          if (MAPVIEW) pill.appendChild(svgEl("title")).textContent = lab;
           try {
             var bb = t.getBBox();
             pill.insertBefore(svgEl("rect", { x: bb.x - 4, y: bb.y - 1, width: bb.width + 8, height: bb.height + 2, rx: 7 }), t);
@@ -15080,7 +15241,7 @@ document.addEventListener("DOMContentLoaded", function () {
           g.appendChild(t);
         }
       }
-      g.addEventListener("click", function (ev) { ev.stopPropagation(); selectEdge(e.id); openEdgePopover(e.id, ev); });
+      if (!MAPVIEW) g.addEventListener("click", function (ev) { ev.stopPropagation(); selectEdge(e.id); openEdgePopover(e.id, ev); });
       els.edges.appendChild(g);
     });
     drawGrips();
@@ -15346,8 +15507,9 @@ document.addEventListener("DOMContentLoaded", function () {
   function endGesture() {
     var g = gesture;
     gesture = null;
-    els.container.classList.remove("fe-panning", "fe-moving");
+    els.container.classList.remove("fe-panning", "fe-moving", "fe-lane-moving");
     els.selection.style.display = "none";
+    if (g && g.kind === "lane" && g.moved) drawLanes();  // 列を動かしていた: 列の写しと、入る場所の印を消す
     if (g && g.kind === "reattach") {
       els.canvas.classList.remove("fe-linking");
       els.temp.innerHTML = "";
@@ -15671,6 +15833,10 @@ document.addEventListener("DOMContentLoaded", function () {
   function isEmpty(target) { return target === els.container || target === els.canvas || target === els.nodes || target === els.grips || target.id === "fe-svg"; }
   els.container.addEventListener("pointerdown", function (e) {
     if (e.button !== 0) return;
+    if (MAPVIEW) {  // 業務マップの閲覧: 箱の上からでも図を引っぱれる（横は図、縦はページが動く）。指での操作は、もとのスクロールに任せる
+      if (e.pointerType !== "touch" && G.nodes.length) gesture = { kind: "pan", startX: e.clientX, startY: e.clientY, vx: view.x, top: window.scrollY, ext: extent(), moved: false };
+      return;
+    }
     if (!isEmpty(e.target)) return;
     closePopovers();
     if (linkSource) { cancelLink(); return; }
@@ -15689,7 +15855,7 @@ document.addEventListener("DOMContentLoaded", function () {
   });
   // 何もない所をダブルクリックすると、そこに箱を足す
   els.container.addEventListener("dblclick", function (e) {
-    if (HOSTED && !G.nodes.length) return;
+    if (MAPVIEW || (HOSTED && !G.nodes.length)) return;
     if (!isEmpty(e.target) || linkSource) return;
     openNewPopover(e, toCanvas(e.clientX, e.clientY), null);
   });
@@ -15718,6 +15884,16 @@ document.addEventListener("DOMContentLoaded", function () {
       updateNodePositions(Object.keys(g.origin));
       drawEdges();
     } else if (g && g.kind === "pan") {
+      if (MAPVIEW) {
+        var mx = e.clientX - g.startX, my = e.clientY - g.startY;
+        if (!g.moved && Math.abs(mx) + Math.abs(my) < 5) return;
+        if (!g.moved) { g.moved = true; els.container.classList.add("fe-panning"); }
+        view.x = g.vx + mx;
+        if (g.ext) mapClampX(g.ext);
+        applyView();
+        window.scrollTo({ top: g.top - my, behavior: "instant" });
+        return;
+      }
       view.x = g.vx + (e.clientX - g.startX);
       view.y = g.vy + (e.clientY - g.startY);
       applyView();
@@ -15728,6 +15904,8 @@ document.addEventListener("DOMContentLoaded", function () {
       els.selection.style.left = rect.left + "px"; els.selection.style.top = rect.top + "px";
       els.selection.style.width = (rect.right - rect.left) + "px"; els.selection.style.height = (rect.bottom - rect.top) + "px";
       selectInRect(rect);
+    } else if (g && g.kind === "lane") {
+      laneDrag(e, g);
     } else if (g && g.kind === "reattach") {
       trackLine(e, g.end === "head" ? g.fixed : null, g.end === "tail" ? g.fixed : null, g.edge);
     } else if (linkSource && !pendingNew) {
@@ -15745,7 +15923,17 @@ document.addEventListener("DOMContentLoaded", function () {
       else if (HOSTED && host && !e.shiftKey) host.nodeClick(g.id);  // 動かさずに離した = 箱を押した
       return;
     }
-    if (g.kind === "pan" || g.kind === "select") { endGesture(); return; }
+    if (g.kind === "pan" || g.kind === "select") {
+      endGesture();
+      if (MAPVIEW && g.moved) { panSkip = true; setTimeout(function () { panSkip = false; }, 0); }
+      return;
+    }
+    if (g.kind === "lane") {  // 列の見出しを離した: 並びが変わるなら覚えて、並べ直す
+      var drop = g.moved && laneGeo ? laneDrop(g, e.clientX) : null;
+      endGesture();
+      if (drop && drop.keys) { laneRemember(drop.keys); laneRelayout(); }
+      return;
+    }
     var target = nodeAt(e.clientX, e.clientY), under = document.elementFromPoint(e.clientX, e.clientY);
     if (g.kind === "reattach") {
       endGesture();  // 仮の線と案内を消してから、つなぎ替える（結べない理由の案内を残すため）
@@ -15780,13 +15968,15 @@ document.addEventListener("DOMContentLoaded", function () {
   els.container.addEventListener("wheel", function (e) {
     if (HOSTED && !e.ctrlKey) return;  // 聞き取りの画面では、ホイールはページのスクロール（Ctrl を押しながらで拡大・縮小）
     e.preventDefault();
-    zoomAt(e.deltaY < 0 ? 1.1 : 1 / 1.1, e.clientX, e.clientY);
+    if (MAPVIEW) mapZoom(e.deltaY < 0 ? 1.1 : 1 / 1.1);
+    else zoomAt(e.deltaY < 0 ? 1.1 : 1 / 1.1, e.clientX, e.clientY);
   }, { passive: false });
 
   document.addEventListener("keydown", function (e) {
     var typing = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName) || e.target.isContentEditable || !!(e.target.closest && e.target.closest(".fe-popover"));
     var ctrl = e.ctrlKey || e.metaKey ? e.key.toLowerCase() : "";
-    if (HOSTED && (app.classList.contains("fe-busy") || !G.nodes.length)) return;
+    if (e.key === "Escape" && gesture && gesture.kind === "lane") { endGesture(); return; }  // 列を動かしている途中 → 中止（業務マップの閲覧でも）
+    if (MAPVIEW || (HOSTED && (app.classList.contains("fe-busy") || !G.nodes.length))) return;
     if (ctrl === "s") { if (HOSTED) return; e.preventDefault(); save(); return; }
     if (typing) return;
     if (ctrl === "z" && !e.shiftKey) { e.preventDefault(); undo(); }
@@ -16026,9 +16216,12 @@ document.addEventListener("DOMContentLoaded", function () {
     if (G.nodes.length) { hostLayout(); if (host) host.arranged(); }
   });
   onClick("fe-fit", function () { if (HOSTED) hostFit(); else fitView(); });
-  onClick("fe-zoom-in", function () { zoomAt(1.25); });
-  onClick("fe-zoom-out", function () { zoomAt(1 / 1.25); });
-  if (els.zoomLabel) els.zoomLabel.addEventListener("click", function () { view.zoom = 1; applyView(); });
+  onClick("fe-zoom-in", function () { if (MAPVIEW) mapZoom(1.25); else zoomAt(1.25); });
+  onClick("fe-zoom-out", function () { if (MAPVIEW) mapZoom(1 / 1.25); else zoomAt(1 / 1.25); });
+  if (els.zoomLabel) els.zoomLabel.addEventListener("click", function () {
+    if (MAPVIEW) { if (G.nodes.length) hostLayout(); return; }  // 業務マップの閲覧: 画面の幅に合わせ直す
+    view.zoom = 1; applyView();
+  });
   onClick("fe-reload", regenerate);
   onClick("fe-restore", restoreHidden);
   onClick("fe-reset", resetAuto);
@@ -16062,8 +16255,31 @@ document.addEventListener("DOMContentLoaded", function () {
     view.zoom = z;
     view.x = (els.container.clientWidth - ext.w * z) / 2 - ext.x * z;
     view.y = (els.container.clientHeight - ext.h * z) / 2 - ext.y * z;
+    mapFitted = true;
     applyView();
     if (host) host.moved();
+  }
+  // ---------- 業務マップの閲覧: 拡大・縮小しても、欄の中にスクロールバーは出さない（欄の高さを図に合わせ、縦はページのスクロール。横にはみ出たぶんは、図を引っぱって見る） ----------
+  var mapFitted = true;  // 欄の幅に合わせたままか（手で拡大・縮小したら外す。そのあとは、画面の幅が変わっても合わせ直さない）
+  function mapClampX(ext) {
+    var cw = els.container.clientWidth, w = ext.w * view.zoom;
+    if (w <= cw) view.x = (cw - w) / 2 - ext.x * view.zoom;
+    else view.x = Math.min(16 - ext.x * view.zoom, Math.max(cw - 16 - (ext.x + ext.w) * view.zoom, view.x));
+  }
+  function mapZoom(factor) {
+    var ext = extent();
+    if (!ext) return;
+    var r = els.container.getBoundingClientRect(), z = Math.min(3, Math.max(0.2, view.zoom * factor));
+    var cx = r.width / 2, cy = Math.min(Math.max(window.innerHeight / 2 - r.top, 0), r.height);  // 見えているところのまん中（ここにある図の場所を動かさない）
+    var wx = (cx - view.x) / view.zoom, wy = (cy - view.y) / view.zoom;
+    view.zoom = z;
+    els.container.style.height = Math.round(Math.max(HOST_MIN_H, ext.h * z + 64)) + "px";
+    view.x = cx - wx * z;
+    view.y = (els.container.clientHeight - ext.h * z) / 2 - ext.y * z;
+    mapClampX(ext);
+    applyView();
+    window.scrollBy({ top: wy * z + view.y - cy, behavior: "instant" });
+    mapFitted = false;
   }
   // 横並びと縦並びの両方で並べてみて、大きく出せるほうにする（いまの向きと大差なければ、向きを変えない）
   function hostLayout() {
@@ -16188,11 +16404,86 @@ document.addEventListener("DOMContentLoaded", function () {
   try { laneOn = localStorage.getItem(LANE_KEY) !== "0"; } catch (err) { laneOn = true; }
   // gut: 列と列のあいだ / gap: 手順の段と段のあいだ / sub: 同じ段の箱のあいだ / head: 列の見出しの高さ / side: 箱の左右にはみ出す列の帯 / edge: 図のふち
   var LG = { gut: 50, gap: 30, sub: 12, head: 42, side: 16, edge: 8, pad: 16 };
-  var LANE_W = { things: [116, 150], me: [156, 204], people: [104, 142], others: [112, 150] };  // 列の箱の幅（いちばん細いとき・ふつう）
+  var LANE_W = { things: [116, 150], me: [156, 204], group: [140, 200], people: [104, 142], others: [112, 150] };  // 列の箱の幅（いちばん細いとき・ふつう）。group は業務マップの Gr・役割の列
   var LANE_DEFS = { things: { key: "things", title: "システム・ファイル", icon: "bi-hdd-stack", kind: "things" }, me: { key: "me", title: "自分", icon: "bi-person-circle", kind: "me" },
     others: { key: "others", title: "そのほか", icon: "bi-people-fill", kind: "others" } };
   var LANE_MIN_ZOOM = 0.8, laneAlias = {};  // laneAlias: 欄の幅に収まらず「そのほか」の列にまとめた列
-  function laneMode() { return HOSTED && laneOn && !!(G.lanes && G.lanes.length); }
+  // 列の並べ替え: 列の見出しをつまんで左右に動かす（並びは、このブラウザーに覚える。見出しをダブルクリックすると、もとの並びに戻す）
+  var LANE_ORDER_KEY = MAPVIEW ? "bizmap-lane-order" : "rq-flow-lane-order", laneOrder = [];
+  try { laneOrder = JSON.parse(localStorage.getItem(LANE_ORDER_KEY) || "[]"); } catch (err) { laneOrder = []; }
+  laneOrder = Array.isArray(laneOrder) ? laneOrder.filter(function (k, i) { return typeof k === "string" && laneOrder.indexOf(k) === i; }) : [];
+  // 覚えた並びに直す。覚えていない列（はじめて出てきた人・部署）は、もとの場所のまま
+  function laneOrdered(lanes) {
+    var known = lanes.filter(function (l) { return laneOrder.indexOf(l.key) >= 0; }), k = 0;
+    if (known.length < 2) return lanes;
+    known.sort(function (a, b) { return laneOrder.indexOf(a.key) - laneOrder.indexOf(b.key); });
+    return lanes.map(function (l) { return laneOrder.indexOf(l.key) >= 0 ? known[k++] : l; });
+  }
+  // いま出ている列の並び（shown）を覚える。いま出ていない列の場所は、そのまま残す
+  function laneRemember(shown) {
+    var kept = shown.filter(function (k) { return laneOrder.indexOf(k) >= 0; }), i = 0;
+    var next = laneOrder.map(function (k) { return shown.indexOf(k) >= 0 ? kept[i++] : k; });
+    shown.forEach(function (k, at) { if (next.indexOf(k) < 0) next.splice(at ? next.indexOf(shown[at - 1]) + 1 : 0, 0, k); });
+    laneOrder = next;
+    try { localStorage.setItem(LANE_ORDER_KEY, JSON.stringify(next)); } catch (err) { /* 覚えられなくても、並べ替えはできる */ }
+  }
+  // 列を並べ直す（業務マップで手で拡大・縮小してあるときは、その大きさのまま）
+  function laneRelayout() {
+    if (MAPVIEW && !mapFitted) { laneLayout(); mapZoom(1); } else hostLayout();
+    if (host) host.arranged();
+  }
+  function laneGrab(head, key) {
+    head.classList.add("fe-lane-grab");
+    head.appendChild(svgEl("title")).textContent = "つまんで左右に動かすと、列を並べ替えます";
+    head.addEventListener("pointerdown", function (e) {
+      if (e.button !== 0 || editingId || linkSource) return;
+      e.preventDefault();
+      e.stopPropagation();  // 図を動かす操作にしない
+      closePopovers();
+      gesture = { kind: "lane", key: key, startX: e.clientX, moved: false };
+    });
+    head.addEventListener("dblclick", function (e) {
+      e.stopPropagation();
+      if (!laneOrder.length) return;
+      laneOrder = [];
+      try { localStorage.removeItem(LANE_ORDER_KEY); } catch (err) { /* 覚えていないだけ */ }
+      laneRelayout();
+      flash("列の並びを、もとに戻しました");
+    });
+  }
+  // 離したときの並び。at: ほかの列のうち、何番目の前に入るか / keys: 並びが変わるときの列の key（変わらないなら null）
+  function laneDrop(g, clientX) {
+    var cols = laneGeo.cols, from = -1;
+    cols.forEach(function (c, i) { if (c.key === g.key) from = i; });
+    var rest = cols.filter(function (c) { return c.key !== g.key; }), keys = rest.map(function (c) { return c.key; });
+    var cx = from < 0 ? 0 : cols[from].x + cols[from].w / 2 + (clientX - g.startX) / view.zoom;  // 動かしている列のまん中
+    var at = rest.filter(function (c) { return c.x + c.w / 2 < cx; }).length;
+    keys.splice(at, 0, g.key);
+    return { at: at, rest: rest, keys: from < 0 || at === from ? null : keys };
+  }
+  // 見出しをつまんで動かしているあいだ: 列の写しをポインターに付け、入る場所に印を出す（離したときに並べ直す）
+  function laneDrag(e, g) {
+    if (!laneGeo || (!g.moved && Math.abs(e.clientX - g.startX) < 5)) return;
+    var layer = document.getElementById("fe-lanes");
+    if (!g.ghost || !g.ghost.isConnected) {
+      var src = null;
+      layer.querySelectorAll(".fe-lane-col").forEach(function (el) { if (el.getAttribute("data-key") === g.key) src = el; });
+      if (!src) return;
+      g.moved = true;
+      els.container.classList.add("fe-lane-moving");
+      src.classList.add("fe-lane-src");
+      g.ghost = layer.appendChild(src.cloneNode(true));
+      g.ghost.setAttribute("class", "fe-lane-col fe-lane-ghost");
+      g.mark = layer.appendChild(svgEl("rect", { "class": "fe-lane-drop", width: 6, rx: 3, y: laneGeo.top, height: src.firstChild.getAttribute("height") }));
+    }
+    var d = laneDrop(g, e.clientX), rest = d.rest, last = rest[rest.length - 1], mx = null;
+    g.ghost.setAttribute("transform", "translate(" + (e.clientX - g.startX) / view.zoom + " 0)");
+    if (d.keys) mx = d.at === 0 ? rest[0].x - LG.side - 7 : d.at === rest.length ? last.x + last.w + LG.side + 1 : (rest[d.at - 1].x + rest[d.at - 1].w + rest[d.at].x) / 2 - 3;
+    g.mark.style.display = mx === null ? "none" : "";
+    if (mx !== null) g.mark.setAttribute("x", mx);
+  }
+  function laneMode() { return HOSTED && (MAPVIEW || laneOn) && !!(G.lanes && G.lanes.length); }
+  function rowNo(n) { return n.step || n.band || 0; }  // 1段になる箱の順番（聞き取りは手順の番号、業務マップは業務を流れの順に並べた番号）
   function laneKey(n) { var k = n.lane || (typeOf(n) === "info" ? "things" : "me"); return laneAlias[k] || k; }  // 手で足した箱: 情報は「システム・ファイル」、作業は「自分」
   function laneButton() {
     var b = document.getElementById("fe-lane");
@@ -16206,7 +16497,7 @@ document.addEventListener("DOMContentLoaded", function () {
     G.nodes.forEach(function (n) { used[laneKey(n)] = true; });
     (G.lanes || []).forEach(function (l) { have[l.key] = l; });
     if (used.things) out.push(have.things || LANE_DEFS.things);
-    out.push(have.me || LANE_DEFS.me);
+    if (!MAPVIEW || have.me) out.push(have.me || LANE_DEFS.me);
     (G.lanes || []).forEach(function (l) { if (l.key !== "things" && l.key !== "me" && used[l.key]) out.push(l); });
     return out;
   }
@@ -16221,7 +16512,8 @@ document.addEventListener("DOMContentLoaded", function () {
   function laneSet(n, col) {
     var el = nodeEl(n.id);
     n.w = col.w;
-    n.who_off = col.lane.kind !== "others";  // 列の見出しに名前があるので、箱の「だれが」は出さない（「そのほか」の列だけ出す）
+    // 列の見出しに名前があるので、箱の「だれが」は出さない（「そのほか」の列だけ出す）。業務マップでは、見出しと同じ名前のときだけ出さない（Gr・役割の列の箱には、勤務形態・役職を出す）
+    n.who_off = MAPVIEW ? normText(n.who) === normText(col.lane.title) : col.lane.kind !== "others";
     if (el) { el.style.width = col.w + "px"; el.style.maxWidth = "none"; el.classList.toggle("fe-who-off", n.who_off); }
   }
   function laneLayout() {
@@ -16237,6 +16529,7 @@ document.addEventListener("DOMContentLoaded", function () {
       lanes = lanes.filter(function (l) { return l !== drop; });
       if (!lanes.some(function (l) { return l.key === "others"; })) lanes.push(LANE_DEFS.others);
     }
+    lanes = laneOrdered(lanes);
     // 欄の幅に合わせて箱の幅を決める（列が多ければ細く、少なければ少し太く。字は箱の中で折り返す）
     var t = total(1) === total(0) ? 1 : Math.max(0, Math.min(1.45, (room.w - total(0)) / (total(1) - total(0))));
     var x = LG.side + LG.edge;
@@ -16246,7 +16539,8 @@ document.addEventListener("DOMContentLoaded", function () {
       x += c.w + LG.gut;
       return c;
     });
-    function colOf(n) { return at[laneKey(n)] || at.me; }
+    var home = at.me || cols[0];
+    function colOf(n) { return at[laneKey(n)] || home; }
     var ghost = laneMerged().ghost;
     G.nodes.forEach(function (n) {
       var el = nodeEl(n.id);
@@ -16256,14 +16550,14 @@ document.addEventListener("DOMContentLoaded", function () {
     });
     function size(n) { return bounds(n.id) || { w: colOf(n).w, h: 40 }; }
     // 段: 手順1つが1段。ほかの箱は、つながっている手順のうち一番はじめの段に置く（手順につながっていない箱は、となりの箱と同じ段）
-    var steps = G.nodes.filter(function (n) { return n.step; }).sort(function (a, b) { return a.step - b.step; }), bandOf = {};
+    var steps = G.nodes.filter(function (n) { return rowNo(n); }).sort(function (a, b) { return rowNo(a) - rowNo(b); }), bandOf = {};
     steps.forEach(function (s, i) { bandOf[s.id] = i; });
     function spread(stepsOnly) {
       var got = {};
       G.edges.forEach(function (e) {
         [[e.from, e.to], [e.to, e.from]].forEach(function (pair) {
           var n = nodeById(pair[0]), m = nodeById(pair[1]);
-          if (!n || !m || bandOf[n.id] !== undefined || bandOf[m.id] === undefined || (stepsOnly && !m.step)) return;
+          if (!n || !m || bandOf[n.id] !== undefined || bandOf[m.id] === undefined || (stepsOnly && !rowNo(m))) return;
           got[n.id] = Math.min(got[n.id] === undefined ? Infinity : got[n.id], bandOf[m.id]);
         });
       });
@@ -16273,21 +16567,25 @@ document.addEventListener("DOMContentLoaded", function () {
     G.nodes.forEach(function (n) { if (bandOf[n.id] === undefined) bandOf[n.id] = steps.length; });
     var top = LG.edge, y = top + LG.head + LG.gap, bands = [], order = {};
     G.nodes.forEach(function (n, i) { order[n.id] = i; });
+    // 業務マップ: システム・ファイルの列の箱は、はじめに使う業務の段に並べ、段の高さをその箱のぶんまで取る（業務が多くても、箱が業務の段からずれていかないように）
+    var inBand = {};
+    if (MAPVIEW && at.things) G.nodes.forEach(function (n) { if (colOf(n) === at.things && !n.ghost_on) (inBand[bandOf[n.id]] = inBand[bandOf[n.id]] || []).push(n); });
     for (var b = 0; b <= steps.length; b++) {
-      var step = steps[b] || null, stepCol = step ? colOf(step) : at.me;
+      var step = steps[b] || null, stepCol = step ? colOf(step) : home, shelf = inBand[b] || [];
       var rest = G.nodes.filter(function (n) { return bandOf[n.id] === b && n !== step && colOf(n) !== at.things && !n.ghost_on; });
-      if (!step && !rest.length) continue;
+      if (!step && !rest.length && !shelf.length) continue;
       // 手順の列から遠い列の箱ほど上に置く（遠い列への線が、近い列の箱の上を通らないように、段の中で階段に並べる）
       rest.sort(function (p, q) { return Math.abs(colOf(q).i - stepCol.i) - Math.abs(colOf(p).i - stepCol.i) || order[p.id] - order[q.id]; });
       var bandTop = y, cur = y, own = y, h = 0;
-      if (step) { step.x = stepCol.x; step.y = y; h = size(step).h; own = y + h + LG.sub; }
+      if (step) { step.x = stepCol.x; step.y = y; h = size(step).h; own = y + h + (MAPVIEW ? 26 : LG.sub); }  // 業務マップ: すぐ下の同じ列の箱とのあいだに、線の名前の札が入るすきまを空ける
       rest.forEach(function (n) {
         var c = colOf(n), s = size(n);
         n.x = c.x;
-        n.y = c === stepCol ? Math.max(cur, own) : cur;
-        cur = n.y + s.h + LG.sub;
+        if (MAPVIEW && c === stepCol) { n.y = own; own = n.y + s.h + LG.sub; }  // 業務マップ: 業務と同じ列の箱（同じ Gr・役割の上司・人）は、業務のすぐ下に並べる
+        else { n.y = c === stepCol ? Math.max(cur, own) : cur; cur = n.y + s.h + LG.sub; }
         h = Math.max(h, n.y + s.h - bandTop);
       });
+      if (shelf.length) h = Math.max(h, shelf.reduce(function (sum, n) { return sum + size(n).h + LG.sub; }, -LG.sub));
       bands.push({ y: bandTop, h: h });
       y = bandTop + h + LG.gap;
     }
@@ -16302,7 +16600,9 @@ document.addEventListener("DOMContentLoaded", function () {
         g.nodes.push(n);
         g.band = Math.min(g.band, bandOf[n.id]);
       });
-      groups.sort(function (p, q) { return p.band - q.band; });
+      // 業務マップ: 同じ段では、取り出し元を上に、できるものを下に
+      function outRank(g) { return MAPVIEW && /^(output|dupout)$/.test(g.nodes[0].cls) ? 1 : 0; }
+      groups.sort(function (p, q) { return p.band - q.band || outRank(p) - outRank(q); });
       var cur2 = top + LG.head + LG.gap;
       groups.forEach(function (g) {
         var band = bands[Math.min(g.band, bands.length - 1)], ty = Math.max(cur2, band ? band.y : cur2) + (g.frame ? FRAME_TOP : 0);
@@ -16317,7 +16617,7 @@ document.addEventListener("DOMContentLoaded", function () {
       if (!n.ghost_on) return;
       var made = null;
       G.edges.forEach(function (e) { if (!made && e.to === n.id && nodeById(e.from) && nodeById(e.from).step) made = nodeById(e.from); });
-      n.x = made ? made.x : at.me.x;
+      n.x = made ? made.x : home.x;
       n.y = made ? made.y : top + LG.head + LG.gap;
     });
     var last = cols[cols.length - 1];
@@ -16378,15 +16678,17 @@ document.addEventListener("DOMContentLoaded", function () {
     function clip(text, n) { text = String(text || ""); return text.length > n ? text.slice(0, Math.max(1, n - 1)) + "…" : text; }
     var people = 0;
     laneGeo.cols.forEach(function (c) {
-      var x = c.x - LG.side, w = c.w + LG.side * 2, kind = c.lane.kind, tone = kind === "people" || kind === "others" ? (people++ % 2 ? " fe-lane-b" : " fe-lane-a") : "";
-      layer.appendChild(svgEl("rect", { x: x, y: laneGeo.top, width: w, height: bottom - laneGeo.top, rx: 12, "class": "fe-lane fe-lane-" + kind + tone }));
-      layer.appendChild(svgEl("rect", { x: x, y: laneGeo.top, width: w, height: LG.head, rx: 12, "class": "fe-lane-head fe-lane-" + kind + tone }));
+      var x = c.x - LG.side, w = c.w + LG.side * 2, kind = c.lane.kind, tone = kind === "people" || kind === "others" ? (people++ % 2 ? " fe-lane-b" : " fe-lane-a") : "";  // kind: things / me / group（業務マップの Gr・役割） / people / others
+      var col = layer.appendChild(svgEl("g", { "class": "fe-lane-col", "data-key": c.key }));  // 列の帯・見出し・名前（つまんで動かすときに、まとめて写す）
+      col.appendChild(svgEl("rect", { x: x, y: laneGeo.top, width: w, height: bottom - laneGeo.top, rx: 12, "class": "fe-lane fe-lane-" + kind + tone }));
+      var head = col.appendChild(svgEl("rect", { x: x, y: laneGeo.top, width: w, height: LG.head, rx: 12, "class": "fe-lane-head fe-lane-" + kind + tone }));
+      if (laneGeo.cols.length > 1) laneGrab(head, c.key);
       var mark = c.lane.icon ? iconGlyph(c.lane.icon) : "", sub = c.lane.sub || "";
       var title = svgEl("text", { x: x + w / 2, y: laneGeo.top + (sub ? 18 : 26), "class": "fe-lane-title", "text-anchor": "middle" });
       if (mark) tspan(title, { "class": "fe-frame-icon" }, mark);
       tspan(title, mark ? { dx: 5 } : {}, clip(c.lane.title, Math.floor((w - (mark ? 24 : 8)) / 12.6)));
-      layer.appendChild(title);
-      if (sub) layer.appendChild(svgEl("text", { x: x + w / 2, y: laneGeo.top + 33, "class": "fe-lane-sub", "text-anchor": "middle" })).textContent = clip(sub, Math.floor((w - 10) / 10.5));
+      col.appendChild(title);
+      if (sub) col.appendChild(svgEl("text", { x: x + w / 2, y: laneGeo.top + 33, "class": "fe-lane-sub", "text-anchor": "middle" })).textContent = clip(sub, Math.floor((w - 10) / 10.5));
     });
   }
   // 「手順 → できるもの → 相手」の渡す線は、手順から相手へじかに引く（できるものは左の列にあるので、手順をまたぐ遠回りの線にしない）。
@@ -16397,18 +16699,22 @@ document.addEventListener("DOMContentLoaded", function () {
     G.edges.forEach(function (e) {
       var a = nodeById(e.from), b = nodeById(e.to);
       if (e.reversed || !a || !b) return;
-      if (a.step && typeOf(b) === "info" && e.type !== "work") (maker[b.id] = maker[b.id] || []).push(a.id);
-      if (b.step && typeOf(a) === "info" && e.type !== "work") (user[a.id] = user[a.id] || []).push(b.id);
-      if (a.step && typeOf(b) === "work" && !b.step && e.type === "work") { work[a.id + ">" + b.id] = e; (giver[b.id] = giver[b.id] || []).push(a.id); }
+      if (rowNo(a) && typeOf(b) === "info" && e.type !== "work") (maker[b.id] = maker[b.id] || []).push(a.id);
+      if (rowNo(b) && typeOf(a) === "info" && e.type !== "work") (user[a.id] = user[a.id] || []).push(b.id);
+      if (rowNo(a) && typeOf(b) === "work" && !rowNo(b) && e.type === "work") { work[a.id + ">" + b.id] = e; (giver[b.id] = giver[b.id] || []).push(a.id); }
     });
     // 渡す手順: そのものを作った手順 → そのものを使う手順 → 相手に渡している手順が1つだけならその手順
     G.edges.forEach(function (e) {
       var a = nodeById(e.from), b = nodeById(e.to);
-      if (e.reversed || e.type === "work" || !a || !b || typeOf(a) !== "info" || typeOf(b) !== "work" || b.step) return;
+      if (e.reversed || e.type === "work" || !a || !b || typeOf(a) !== "info" || typeOf(b) !== "work" || rowNo(b)) return;
       var cand = (giver[b.id] || []).filter(function (s) { return !taken[s + ">" + b.id]; });
       function among(list) { return (list || []).filter(function (s) { return cand.indexOf(s) >= 0; })[0]; }
       var s = among(maker[a.id]) || among(user[a.id]) || (cand.length === 1 ? cand[0] : null);
-      if (!s) return;
+      if (!s) {
+        // 業務マップ: できるものを作った業務が1つだけなら、その業務から相手へじかに引く（仕事の線はないので、隠す線もない）
+        if (MAPVIEW && (maker[a.id] || []).length === 1) tail[e.id] = maker[a.id][0];
+        return;
+      }
       taken[s + ">" + b.id] = true;
       tail[e.id] = s;
       hide[work[s + ">" + b.id].id] = true;
@@ -16449,13 +16755,18 @@ document.addEventListener("DOMContentLoaded", function () {
     var A = bounds(aId), B = bounds(bId);
     if (!A || !B) return null;
     var ca = laneColAt(A), cb = laneColAt(B), cols = laneGeo.cols, bands = laneGeo.bands;
-    if (ca < 0 || cb < 0 || Math.abs(ca - cb) < 2 || !bands.length) return null;
+    var same = MAPVIEW && ca >= 0 && ca === cb;  // 業務マップ: 同じ列の、あいだに箱をはさんだ線
+    if (ca < 0 || cb < 0 || (Math.abs(ca - cb) < 2 && !same) || !bands.length) return null;
     var plain = curve(link(A, B)), hit = false;
     for (var k = 1; k < 24 && !hit; k++) {
       var pt = plain.at(k / 24);
       hit = rects.some(function (r) { return r.id !== aId && r.id !== bId && pt[0] > r.l && pt[0] < r.r && pt[1] > r.t && pt[1] < r.b; });
     }
     if (!hit) return null;
+    if (same) {  // 列の左のふちを回す（あいだの箱のうしろを通さない）
+      var sx = Math.min(A.cx - A.rx, B.cx - B.rx) - 9 - (seq % 3) * 3, lx = A.cx - A.rx, tx = B.cx - B.rx - TIP_GAP;
+      return { d: roundPath([[lx, A.cy], [sx, A.cy], [sx, B.cy], [tx, B.cy]], 7), mx: sx, my: (A.cy + B.cy) / 2, ends: [lx, A.cy, tx, B.cy] };
+    }
     var dir = cb > ca ? 1 : -1, off = ((seq % 5) - 2) * 4;
     function gutter(i) { return (cols[i].x + cols[i].w + cols[i + 1].x) / 2 + off; }  // i 番目と i+1 番目の列のあいだ
     var bi = 0;
@@ -16484,6 +16795,13 @@ document.addEventListener("DOMContentLoaded", function () {
       nodeEl: nodeEl,
       busy: function (on) { app.classList.toggle("fe-busy", !!on); },
       flash: flash,
+      // 線に印（class）を付ける（業務マップの閲覧で、押した業務の流れを点滅させる）。描き直しても残る
+      markEdges: function (ids, cls) {
+        edgeMarks = {};
+        (ids || []).forEach(function (id) { edgeMarks[id] = cls; });
+        els.edges.querySelectorAll(".fe-edge-group").forEach(function (g) { g.setAttribute("class", "fe-edge-group" + (edgeMarks[g.getAttribute("data-id")] ? " " + edgeMarks[g.getAttribute("data-id")] : "")); });
+      },
+      fitted: function () { return mapFitted; },
       close: function () { endGesture(); cancelLink(); closePopovers(); selectOnly(null); }
     };
     return;
@@ -16491,13 +16809,18 @@ document.addEventListener("DOMContentLoaded", function () {
   load();
 })();
 ''',
-    'bizmap.js': r'''// 業務マップ: 箱を押すと、画面を移らずにサイドバーへ業務の中身を出す（図を見ながら見比べる）。ユーザーIDを入れると、その人の業務の箱を点滅させる
+    'bizmap.js': r'''// 業務マップ: 箱を押すと、画面を移らずにサイドバーへ業務の中身を出す（図を見ながら見比べる）。ユーザーIDを入れると、その人の業務の箱を点滅させる。
+// 図は、スイムレーン（聞き取りの流れ図と同じ部品 flowedit.js。Gr・役割ごとの列）と、いままでの図（Mermaid）を「レーン」で切り替える
 (function () {
   var panelEl = document.getElementById("bm-panel");
   if (!panelEl) return;
   var body = document.getElementById("bm-panel-body");
   var pub = panelEl.dataset.public === "1";
-  var picked = null, seq = 0;
+  var picked = null, pickedTask = null, mineIds = null, seq = 0;  // picked: 押した箱 / pickedTask: その業務の番号 / mineIds: 点滅させる自分の業務の番号
+  var laneApp = document.getElementById("fe-app"), netBox = document.getElementById("bm-net"), laneBtn = document.getElementById("bm-lane");
+  var LANE_KEY = "bizmap-lanes", laneGraph = null, laneOn = false, laneDrawn = false;
+  try { laneGraph = JSON.parse((document.getElementById("bm-lane-graph") || {}).textContent || "null"); } catch (e) { laneGraph = null; }
+  var canLane = !!(laneApp && window.FlowEdit && laneGraph && laneGraph.nodes && laneGraph.nodes.length);
   var panel = window.bootstrap ? bootstrap.Offcanvas.getOrCreateInstance(panelEl) : null;
   var wide = window.matchMedia("(min-width: 992px)");
 
@@ -16532,8 +16855,10 @@ document.addEventListener("DOMContentLoaded", function () {
   }
   document.addEventListener("fullscreenchange", placePanel);
 
-  // 箱（Mermaid の g.node）の業務の番号。箱の id（…-t12-3）か、押すと開くリンク（/cases/12・/board/12）から読む
+  // 箱の業務の番号。スイムレーンの箱は data-task、Mermaid の箱（g.node）は箱の id（…-t12-3）か、押すと開くリンク（/cases/12・/board/12）から読む
+  function isLaneNode(node) { return node.classList.contains("fe-node"); }
   function taskIdOf(node) {
+    if (isLaneNode(node)) return node.dataset.task || null;
     var m = (node.id || "").match(/(?:^|-)t(\d+)-\d+$/);
     if (m) return m[1];
     var a = node.closest("a");
@@ -16541,11 +16866,12 @@ document.addEventListener("DOMContentLoaded", function () {
     m = h.match(/\/(?:cases|board)\/(\d+)/);
     return m ? m[1] : null;
   }
-  function nodes() { return Array.prototype.slice.call(document.querySelectorAll("#map-info .flow-inner g.node")); }
-  // 箱の色は Mermaid が箱の形に直接 !important で書くので、CSS では変えられない。印を付けた箱だけ、形の色を書き換え、外したら元に戻す
+  function nodes() { return Array.prototype.slice.call(document.querySelectorAll(laneOn ? "#fe-app .fe-node" : "#map-info .flow-inner g.node")); }
+  // 箱の色は Mermaid が箱の形に直接 !important で書くので、CSS では変えられない。印を付けた箱だけ、形の色を書き換え、外したら元に戻す（スイムレーンの箱は、CSS で色を変える）
   var PAINT = { "bm-picked": ["#c3d2fb", "#3a5bc0"], "bm-mine": ["#ffd9a8", "#f08c00"], "bm-flow": ["#e3eafc", "#4a6fdc"] };
   function mark(node, cls, on) {
     node.classList.toggle(cls, on);
+    if (isLaneNode(node)) return;
     var key = ["bm-picked", "bm-mine", "bm-flow"].filter(function (c) { return node.classList.contains(c); })[0] || null;
     node.querySelectorAll(":scope > rect, :scope > path, :scope > polygon, :scope > circle, :scope > g > rect, :scope > g > path, :scope > g > polygon, :scope > g > circle").forEach(function (s) {
       if (s.dataset.bmStyle == null) s.dataset.bmStyle = s.getAttribute("style") || "";
@@ -16560,6 +16886,7 @@ document.addEventListener("DOMContentLoaded", function () {
   try { FLOWS = JSON.parse((document.getElementById("bm-flows") || {}).textContent || "{}"); } catch (e) { FLOWS = {}; }
   var flowEdges = [];
   function nodeOf(nid) {
+    if (laneOn) return window.FlowEdit.nodeEl(nid);
     var hit = null;
     nodes().some(function (n) { var m = (n.id || "").match(/^(?:.*-)?flowchart-(.+)-\d+$/); if (m && m[1] === nid) { hit = n; return true; } return false; });
     return hit;
@@ -16572,6 +16899,7 @@ document.addEventListener("DOMContentLoaded", function () {
   }
   function clearFlow() {
     nodes().forEach(function (n) { if (n.classList.contains("bm-flow")) mark(n, "bm-flow", false); });
+    if (laneOn) window.FlowEdit.markEdges([], "");
     flowEdges.forEach(function (pth) {
       pth.classList.remove("bm-flow-edge");
       if (pth.dataset.bmStyle != null) { pth.setAttribute("style", pth.dataset.bmStyle); delete pth.dataset.bmStyle; }
@@ -16583,6 +16911,7 @@ document.addEventListener("DOMContentLoaded", function () {
     var f = FLOWS[id];
     if (!f) return;
     (f.nodes || []).forEach(function (nid) { var n = nodeOf(nid); if (n) mark(n, "bm-flow", true); });
+    if (laneOn) { window.FlowEdit.markEdges((f.edges || []).map(function (ab) { return ab[0] + "->" + ab[1]; }), "bm-flow-edge"); return; }
     (f.edges || []).forEach(function (ab) {
       edgesOf(ab[0], ab[1]).forEach(function (pth) {
         if (pth.dataset.bmStyle == null) pth.dataset.bmStyle = pth.getAttribute("style") || "";
@@ -16601,8 +16930,12 @@ document.addEventListener("DOMContentLoaded", function () {
     if (!id) return;
     e.preventDefault();
     e.stopPropagation();
+    openTask(node, id);
+  }, true);
+  function openTask(node, id) {
     if (picked) mark(picked, "bm-picked", false);
     picked = node;
+    pickedTask = String(id);
     showFlow(id);
     mark(node, "bm-picked", true);
     var mine = ++seq;
@@ -16614,27 +16947,92 @@ document.addEventListener("DOMContentLoaded", function () {
       .then(function (r) { if (!r.ok) throw new Error(r.status); return r.text(); })
       .then(function (html) { if (mine === seq) { body.innerHTML = html; body.scrollTop = 0; } })
       .catch(function () { if (mine === seq) body.innerHTML = '<div class="text-danger small py-3">業務の中身を読み込めませんでした。</div>'; });
-  }, true);
+  }
   panelEl.addEventListener("hidden.bs.offcanvas", function () {
     if (panelEl.classList.contains("show") || panelEl.classList.contains("showing")) return;  // 閉じる途中で別の箱を押して開き直した
     clearFlow();
     if (picked) mark(picked, "bm-picked", false);
     picked = null;
+    pickedTask = null;
     makeRoom(false);
   });
+
+  // ---------- スイムレーンと、いままでの図の切り替え（選んだほうを、このブラウザーに覚える） ----------
+  function whenDrawn(cb) {
+    if (laneOn) { cb(); return; }
+    var inner = document.querySelector("#map-info .flow-inner");
+    if (!inner) return;
+    if (inner.querySelector("svg")) { cb(); return; }
+    var ob = new MutationObserver(function () { if (inner.querySelector("svg")) { ob.disconnect(); cb(); } });
+    ob.observe(inner, { childList: true });
+  }
+  // 自分の業務の点滅と、押した業務の印を、いま出している図に付ける（点滅させた箱の数と、はじめの箱を返す）
+  function applyMarks() {
+    var found = 0, first = null;
+    nodes().forEach(function (n) {
+      var id = taskIdOf(n);
+      if (mineIds && id && mineIds[id]) { mark(n, "bm-mine", true); found += 1; first = first || n; }
+      if (pickedTask && id === pickedTask && !picked) picked = n;
+    });
+    if (picked) { showFlow(pickedTask); mark(picked, "bm-picked", true); }
+    return { found: found, first: first };
+  }
+  function clearMarks() {
+    clearFlow();
+    nodes().forEach(function (n) { ["bm-picked", "bm-mine"].forEach(function (c) { if (n.classList.contains(c)) mark(n, c, false); }); });
+    picked = null;
+  }
+  var switchSeq = 0;
+  function setLanes(on) {
+    on = !!on && canLane;
+    clearMarks();
+    laneOn = on;
+    if (laneApp) laneApp.classList.toggle("d-none", !on);
+    if (netBox) netBox.classList.toggle("d-none", on);
+    document.querySelectorAll("#map-info .bm-lane-tools").forEach(function (el) { el.classList.toggle("d-none", !on); });
+    document.querySelectorAll("#map-info .bm-net-tools").forEach(function (el) { el.classList.toggle("d-none", on); });
+    if (laneBtn) { laneBtn.classList.toggle("active", on); laneBtn.setAttribute("aria-pressed", on ? "true" : "false"); }
+    if (on) {
+      if (laneDrawn) window.FlowEdit.layout();
+      else { laneDrawn = true; window.FlowEdit.set(laneGraph); }
+    } else if (window.FlowView) {
+      window.FlowView.show("info");
+    }
+    var mine = ++switchSeq;
+    whenDrawn(function () { if (mine === switchSeq) applyMarks(); });
+  }
+  if (canLane) {
+    window.FlowEdit.host({
+      nodeClick: function (nid) { var el = window.FlowEdit.nodeEl(nid); if (el && el.dataset.task) openTask(el, el.dataset.task); },
+      moved: function () {}, changed: function () {}, dragged: function () {}, arranged: function () {}
+    });
+    // 画面の幅が変わったら（サイドバーを出したときも）、幅に合わせたままの図を並べ直す
+    var relay = 0;
+    window.addEventListener("resize", function () {
+      if (!laneOn || relay) return;
+      relay = requestAnimationFrame(function () { relay = 0; if (laneOn && window.FlowEdit.fitted()) window.FlowEdit.layout(); });
+    });
+    if (document.fonts && document.fonts.status !== "loaded" && document.fonts.ready) document.fonts.ready.then(function () { if (laneOn && window.FlowEdit.fitted()) window.FlowEdit.layout(); });
+  }
+  if (laneBtn) laneBtn.addEventListener("click", function () {
+    setLanes(!laneOn);
+    try { localStorage.setItem(LANE_KEY, laneOn ? "1" : "0"); } catch (e) { /* 覚えられなくても切り替えられる */ }
+  });
+  var wantLanes = true;
+  try { wantLanes = localStorage.getItem(LANE_KEY) !== "0"; } catch (e) { wantLanes = true; }
+  setLanes(wantLanes);
 
   // ---------- ユーザーIDで、自分の業務を点滅させる ----------
   var input = document.getElementById("map-me"), go = document.getElementById("map-me-go"), clear = document.getElementById("map-me-clear"), msg = document.getElementById("map-me-msg");
   if (!input) return;
   var KEY = "bizmap-me";
   function say(text, bad) { msg.textContent = text; msg.className = "small mt-1 " + (bad ? "text-danger" : "text-muted"); }
-  function unmark() { nodes().forEach(function (n) { if (n.classList.contains("bm-mine")) mark(n, "bm-mine", false); }); }
-  function whenDrawn(cb) {
-    var inner = document.querySelector("#map-info .flow-inner");
-    if (!inner) return;
-    if (inner.querySelector("svg")) { cb(); return; }
-    var ob = new MutationObserver(function () { if (inner.querySelector("svg")) { ob.disconnect(); cb(); } });
-    ob.observe(inner, { childList: true });
+  function unmark() { mineIds = null; nodes().forEach(function (n) { if (n.classList.contains("bm-mine")) mark(n, "bm-mine", false); }); }
+  // 点滅させた箱を、画面のまん中の高さに出す（スイムレーンの欄は中でスクロールさせないので、ページだけ動かす）
+  function reveal(node) {
+    if (!isLaneNode(node)) { node.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" }); return; }
+    var r = node.getBoundingClientRect();
+    window.scrollTo({ top: window.scrollY + r.top - (window.innerHeight - r.height) / 2, behavior: "smooth" });
   }
   var lightSeq = 0;  // 続けて確認したとき、前の応答で上書きしない
   function light(empId) {
@@ -16648,19 +17046,17 @@ document.addEventListener("DOMContentLoaded", function () {
         whenDrawn(function () {
           if (mine !== lightSeq) return;
           unmark();
-          var ids = {}, first = null, found = 0;
+          var ids = {};
           (data.ids || []).forEach(function (i) { ids[String(i)] = true; });
-          nodes().forEach(function (n) {
-            var id = taskIdOf(n);
-            if (id && ids[id]) { mark(n, "bm-mine", true); found += 1; if (!first) first = n; }
-          });
+          mineIds = ids;
+          var hit = applyMarks(), first = hit.first, found = hit.found;
           var total = (data.ids || []).length;
           try { sessionStorage.setItem(KEY, empId); } catch (e) { /* 保存できなくても点滅させる */ }
           clear.classList.remove("d-none");
           if (!total) { say("このユーザーIDで登録された業務はありません。", true); return; }
           if (!found) { say("登録した業務 " + total + " 件は、いまの図にはありません（Gr・役割の絞り込みを「製造部全体」にすると出ることがあります）。", true); return; }
           say("登録した業務 " + found + " 件が点滅しています。" + (found < total ? "（ほかの " + (total - found) + " 件は、いまの図にはありません）" : ""));
-          first.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
+          reveal(first);
         });
       })
       .catch(function () { if (mine === lightSeq) say("業務を探せませんでした。もう一度お試しください。", true); });
@@ -16775,7 +17171,19 @@ document.addEventListener("DOMContentLoaded", function () {
     }
   }
 
-  document.querySelectorAll(".flow-inner").forEach(function (el) { render(el); });
+  // 隠してある図（業務マップで、スイムレーンを出しているあいだの、いままでの図）は、出したときに描く（隠れたままでは、欄の幅に合わせられない）
+  var waiting = {};
+  document.querySelectorAll(".flow-inner").forEach(function (el) {
+    if (el.closest(".d-none")) waiting[keyOf(el)] = el;
+    else render(el);
+  });
+  window.FlowView = {
+    show: function (key) {
+      var el = waiting[key];
+      if (el) { delete waiting[key]; render(el); }
+      else refit(key);
+    }
+  };
 
   // 図が欄に収まる大きさ。ふつうの表示は幅だけ合わせ（小さい図を 100% より大きくはしない）、全画面は幅と高さの両方を合わせる
   function fitScale(el) {
@@ -17296,6 +17704,12 @@ body.flow-max-open { overflow: hidden; }
   --lane-a-head: #ecdfcc;
   --lane-b: #faeee8;
   --lane-b-head: #f2d9cc;
+  --bm-picked-fill: #c3d2fb; /* 業務マップ: 押した業務の箱 */
+  --bm-picked-line: #3a5bc0;
+  --bm-mine-fill: #ffd9a8;   /* ユーザーIDで探した自分の業務の箱 */
+  --bm-mine-line: #f08c00;
+  --bm-flow-fill: #e3eafc;   /* 押した業務の流れ（箱と線） */
+  --bm-flow-line: #4a6fdc;
   --ui-accent: #4a6fdc;
   --ui-accent-hover: #3e5fc8;
   --ui-accent-soft: #ecf0fd;
@@ -18042,12 +18456,37 @@ body.rq-resizing { cursor: col-resize; user-select: none; }
 .fe-lane-title { font-size: 12.5px; font-weight: 700; fill: var(--ui-text); }
 .fe-lane-title .fe-frame-icon { font-family: "bootstrap-icons"; font-weight: 400; }
 .fe-lane-sub { font-size: 10px; fill: var(--ui-text-2); }
+.fe-lane-head.fe-lane-grab { pointer-events: auto; cursor: grab; touch-action: none; }
+.fe-container.fe-lane-moving, .fe-container.fe-lane-moving .fe-node, .fe-container.fe-lane-moving .fe-lane-head.fe-lane-grab { cursor: grabbing; }
+.fe-lane-col.fe-lane-src { opacity: 0.4; }
+.fe-lane-col.fe-lane-ghost { opacity: 0.85; }
+.fe-lane-col.fe-lane-ghost .fe-lane { fill-opacity: 0.5; stroke: var(--ui-accent); stroke-width: 1.5px; stroke-dasharray: 7 5; }
+.fe-lane-col.fe-lane-ghost .fe-lane-head { stroke: var(--ui-accent); stroke-width: 2px; }
+.fe-lane-col.fe-lane-ghost .fe-lane-head.fe-lane-grab { pointer-events: none; }
+.fe-lane-drop { fill: var(--ui-accent); }
 .fe-lane-on .fe-frame { fill: rgba(255, 255, 255, 0.55); }
 .fe-node.fe-who-off .fe-who { display: none; }
 .fe-node.fe-ghost { visibility: hidden; pointer-events: none; }
 .fe-edge-pill rect { fill: #fff; stroke: var(--ui-line); stroke-width: 1px; }
 .fe-edge-pill .fe-edge-label { stroke: none; }
 .rq-lane.active { color: var(--ui-accent-text); font-weight: 700; }
+/* 業務マップのスイムレーン（聞き取りの流れ図と同じ部品で、見るだけ）。欄の高さは図に合わせ、中にスクロールバーは出さない */
+.bm-lanes { margin-top: 0.75rem; }
+.bm-lanes .fe-container { flex: none; height: 300px; border: 0; border-radius: var(--ui-radius-sm); background: var(--ui-surface); touch-action: auto; user-select: none; }
+.bm-lanes .fe-node { max-width: 200px; cursor: grab; }
+.bm-lanes .fe-node.fe-open { cursor: pointer; }
+.bm-lanes .fe-node > .fe-state { text-align: center; }
+.bm-lanes .fe-node.fe-open:focus-visible { outline: 3px solid var(--ui-accent); outline-offset: 2px; }
+.bm-lanes .fe-container.fe-panning, .bm-lanes .fe-container.fe-panning .fe-node { cursor: grabbing; }
+.bm-lanes .fe-container.fe-lane-moving, .bm-lanes .fe-container.fe-lane-moving .fe-node.fe-open { cursor: grabbing; }
+.bm-lanes .fe-svg .fe-edge-group { pointer-events: none; }
+.bm-lanes .fe-edge-pill { pointer-events: auto; }
+.fe-lane.fe-lane-group { fill: var(--lane-me); }
+.fe-lane-head.fe-lane-group { fill: var(--lane-me-head); }
+.bm-lanes .fe-node.bm-flow { --fe-fill: var(--bm-flow-fill); --fe-stroke: var(--bm-flow-line); animation: bm-blink 0.9s ease-in-out infinite; }
+.bm-lanes .fe-node.bm-mine { --fe-fill: var(--bm-mine-fill); --fe-stroke: var(--bm-mine-line); box-shadow: 0 0 0 2px var(--bm-mine-line); animation: bm-blink 0.9s ease-in-out infinite; z-index: 5; }
+.bm-lanes .fe-node.bm-picked { --fe-fill: var(--bm-picked-fill); --fe-stroke: var(--bm-picked-line); box-shadow: 0 0 0 3px var(--bm-picked-line); animation: none; z-index: 6; }
+.bm-lanes .fe-edge-group.bm-flow-edge .fe-edge { stroke: var(--bm-flow-line); stroke-width: 3.5px; animation: bm-blink 0.9s ease-in-out infinite; }
 .fe-frame-title { font-size: 11.5px; font-weight: 700; fill: #6f6a64; }
 .fe-frame-title .fe-frame-icon { font-family: "bootstrap-icons"; font-weight: 400; }
 .rq-flow-empty { color: var(--ui-text-3); font-size: 0.9rem; }
