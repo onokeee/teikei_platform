@@ -112,6 +112,7 @@ STATUSES = list(STATUS_BADGE)
 PRIORITY_BADGE = {"高": "danger", "中": "warning", "低": "light text-muted"}
 MERMAID_JS = "https://cdn.jsdelivr.net/npm/mermaid@11.4.1/dist/mermaid.min.js"
 CHART_JS = "https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"
+DAGRE_JS = "https://cdn.jsdelivr.net/npm/dagre@0.8.5/dist/dagre.min.js"
 DECISIONS = ["未定", "廃止", "統合", "簡素化", "自動化", "高度化", "現状維持"]
 ASSIGNMENTS = ["未定", "改善チーム主導", "自主改善"]
 REQUIRED_FIELDS = [("purpose", "目的"), ("output", "アウトプット"), ("output_users", "利用者"), ("inputs", "入力元"), ("frequency", "頻度"), ("duration", "時間")]
@@ -250,6 +251,11 @@ def _script_json(value):
 def _list_field(column):
     """複数選択を1つの文字列で持つ列を、リストで読むプロパティ"""
     return property(lambda self: C.split_list(getattr(self, column)))
+
+def _json_field(column, empty, typed=True):
+    """JSON の文字列で持つ列を読むプロパティ（読めなければ empty()。typed なら、型が違うときも empty()）"""
+    read = _json_typed if typed else _json_column
+    return property(lambda self: read(getattr(self, column), empty()))
 
 
 class Workplace(db.Model):
@@ -510,17 +516,9 @@ class Task(db.Model):
             return max((self.monthly_minutes or 0) - self.after_minutes, 0)
         return 0.0
 
-    @property
-    def ai_related_list(self):
-        return _json_column(self.ai_related, [])
-
-    @property
-    def ai_ecrs_dict(self):
-        return _json_column(self.ai_ecrs, {})
-
-    @property
-    def ai_flags_list(self):
-        return _json_column(self.ai_flags, [])
+    ai_related_list = _json_field("ai_related", list, typed=False)
+    ai_ecrs_dict = _json_field("ai_ecrs", dict, typed=False)
+    ai_flags_list = _json_field("ai_flags", list, typed=False)
 
     @property
     def steps(self):
@@ -531,9 +529,7 @@ class Task(db.Model):
                 return raw
         return masked
 
-    @property
-    def names_dict(self):
-        return _json_typed(self.names_json, {})
+    names_dict = _json_field("names_json", dict)
 
     def set_names(self, steps=None, fields=None):
         data = self.names_dict
@@ -560,10 +556,7 @@ class Task(db.Model):
         return [m for m in _json_typed(self.intake_json, []) if isinstance(m, dict)]
 
     ai_fields_list = _list_field("ai_fields")
-
-    @property
-    def ai_extra_dict(self):
-        return _json_typed(self.ai_extra, {})
+    ai_extra_dict = _json_field("ai_extra", dict)
 
     @property
     def ai_plan_note(self):
@@ -654,9 +647,7 @@ class MonthlySurvey(db.Model):
 
     responses = db.relationship("MonthlyResponse", back_populates="survey")
 
-    @property
-    def questions(self):
-        return _json_typed(self.questions_json, [])
+    questions = _json_field("questions_json", list)
 
     def set_questions(self, questions):
         self.questions_json = json.dumps(questions, ensure_ascii=False)
@@ -686,9 +677,7 @@ class MonthlyResponse(db.Model):
     workplace = db.relationship("Workplace")
     survey = db.relationship("MonthlySurvey", back_populates="responses")
 
-    @property
-    def answers(self):
-        return _json_typed(self.answers_json, {})
+    answers = _json_field("answers_json", dict)
 
     def answer(self, key):
         return self.answers.get(key) or ""
@@ -880,18 +869,6 @@ def previous_choice(emp_id):
 
 # ===== 集計・KPI・次アクション提案 =====
 # ----- KPI・ダッシュボードのグラフ -----
-def time_totals(tasks):
-    """月間時間の合計・削減時間・年間削減工数（時間）と削減率。ダッシュボードと案件進捗の成果で同じ数え方にする"""
-    total = sum(t.monthly_minutes or 0 for t in tasks)
-    saved = sum(t.saved_minutes for t in tasks)
-    return {
-        "total_hours": total / 60.0,
-        "saved_hours": saved / 60.0,
-        "saved_annual_hours": saved * 12 / 60.0,
-        "reduction_rate": (saved / total * 100.0) if total else 0.0,
-    }
-
-
 def kpis():
     tasks = Task.query.all()
     people = dx_people()
@@ -899,14 +876,12 @@ def kpis():
     m_periods = [p for p in member_periods() if p in answered_periods][-2:]  # 回答のある月度（ダッシュボードのほかの値と同じ基準）
     m_stats = member_stats(member_rows(), m_periods)
     latest = m_stats[m_periods[-1]] if m_periods else None
-
-    completed = [t for t in tasks if t.status == "完了"]
     status_counts = Counter(t.status for t in tasks)
-    sufficient = [t for t in tasks if t.is_sufficient]
-    filled = [t for t in tasks if t.required_filled]
-    verified = [t for t in tasks if t.verified]
-    self_improvers = [p for p in people if p["positive"]]
-    candidates = [t for t in tasks if t.is_candidate]
+    total = sum(t.monthly_minutes or 0 for t in tasks)  # 棚卸しの月間時間の合計と、完了した案件の月間の削減時間（分）
+    saved = sum(t.saved_minutes for t in tasks)
+
+    def share(ok):
+        return len([t for t in tasks if ok(t)]) / len(tasks) * 100.0 if tasks else 0.0
 
     return {
         "task_count": len(tasks),
@@ -916,14 +891,16 @@ def kpis():
         "response_period": period_label(m_periods[-1]) if m_periods else "",
         "response_answered": latest["answered"] if latest else 0,
         "response_members": latest["members"] if latest else 0,
-        **time_totals(tasks),
+        "total_hours": total / 60.0,
+        "saved_annual_hours": saved * 12 / 60.0,
+        "reduction_rate": (saved / total * 100.0) if total else 0.0,
         "status_counts": status_counts,
-        "completed_count": len(completed),
-        "candidate_count": len(candidates),
-        "self_improver_count": len(self_improvers),
-        "filled_rate": (len(filled) / len(tasks) * 100.0) if tasks else 0.0,
-        "verified_rate": (len(verified) / len(tasks) * 100.0) if tasks else 0.0,
-        "sufficient_rate": (len(sufficient) / len(tasks) * 100.0) if tasks else 0.0,
+        "completed_count": status_counts["完了"],
+        "candidate_count": len([t for t in tasks if t.is_candidate]),
+        "self_improver_count": len([p for p in people if p["positive"]]),
+        "filled_rate": share(lambda t: t.required_filled),
+        "verified_rate": share(lambda t: t.verified),
+        "sufficient_rate": share(lambda t: t.is_sufficient),
     }
 
 
@@ -1495,8 +1472,7 @@ def survey_mentioned_tasks(rs):
     for r in rs:
         person = emp_key(r.emp_id)
         for field in ("task_names", "wants_tasks"):
-            for raw in task_names(r.answer(field)):
-                name = mask_person_names(raw, vocab).strip()
+            for name in monthly_task_names(r.answer(field), vocab):
                 k = name_key(name)
                 if len(k) < 2:
                     continue
@@ -1624,7 +1600,7 @@ DETAIL_HIGH = 0.75
 
 def starts_per_month():
     """1か月に着手できる件数（管理画面で変えられる。予定時期の目安の計算に使う）"""
-    return max(1, min(99, _int_or(str(Setting.get(START_CAPACITY_KEY, START_CAPACITY_DEFAULT) or "").strip(), START_CAPACITY_DEFAULT)))
+    return max(1, min(99, _int_or(Setting.get(START_CAPACITY_KEY), START_CAPACITY_DEFAULT)))
 
 
 def start_queue(tasks=None):
@@ -1633,17 +1609,17 @@ def start_queue(tasks=None):
     return sorted(tasks, key=lambda t: (PRIORITY_RANK.get(t.ai_priority or "", 3), -(t.monthly_minutes or 0), t.created_at or datetime.max, t.id or 0))
 
 
-def start_month(rank, today=None):
-    """順番 rank（1 始まり）の案件に着手する月の目安。来月から、1か月に着手できる件数ずつ進む"""
+def start_month(rank, today=None, per_month=None):
+    """順番 rank（1 始まり）の案件に着手する月の目安。来月から、1か月に着手できる件数（per_month。なければ設定から読む）ずつ進む"""
     today = today or datetime.now()
-    months = today.year * 12 + today.month - 1 + (rank - 1) // starts_per_month() + 1
+    months = today.year * 12 + today.month - 1 + (rank - 1) // (per_month or starts_per_month()) + 1
     return f"{months // 12}年{months % 12 + 1}月ごろ"
 
 
 def start_plan():
     """順番待ちの案件ごとの着手順番と予定時期: {task.id: {"rank", "total", "month", "priority"}}。順番は Gr・役割で絞らず、全体で数える"""
-    queue = start_queue()
-    return {t.id: {"rank": i, "total": len(queue), "month": start_month(i), "priority": t.ai_priority or ""} for i, t in enumerate(queue, 1)}
+    queue, per_month = start_queue(), starts_per_month()
+    return {t.id: {"rank": i, "total": len(queue), "month": start_month(i, per_month=per_month), "priority": t.ai_priority or ""} for i, t in enumerate(queue, 1)}
 
 
 def start_plan_tip():
@@ -2324,7 +2300,7 @@ def fill_method(na, nb):
     else:
         return "", False
     found = method_of(info.get("text") or "")
-    if found and (not made or vocab_row("methods", found)["kind"] == "place"):
+    if found and (not made or place_kind(found)):
         return found, False
     guess = (vocab_row("media", info.get("medium") or "unknown") or {}).get("method") or ""
     row = vocab_row("methods", guess) if guess else None
@@ -2360,13 +2336,10 @@ def place_icon(method):
     return (row or {}).get("icon") or ""
 
 
-def place_name(text, method=""):
-    """文（名前・受け取り方・渡し方）に書かれた置き場所の名前。「部のSharePointに保存」→ 部のSharePoint、「共有フォルダで提出」→ 共有フォルダ。
-    「システム」「フォルダ」とだけ書かれていれば語彙の名前（システム（登録・参照）・共有フォルダ）。置き場所でなければ空"""
-    key = method if place_kind(method) else field_role(text)[1]
-    row = vocab_row("methods", key) if key else None
-    if not row or row["kind"] != "place":
-        return ""
+def place_name(text, method):
+    """文（名前・受け取り方・渡し方）に書かれた置き場所の名前（method は置き場所の方法）。「部のSharePointに保存」→ 部のSharePoint、「共有フォルダで提出」→ 共有フォルダ。
+    「システム」「フォルダ」とだけ書かれていれば語彙の名前（システム（登録・参照）・共有フォルダ）"""
+    row = vocab_row("methods", method)
     t = _masked(text, row)
     hit = row["_rx"].search(t) if row["_rx"] else None
     if hit is None:
@@ -2628,7 +2601,7 @@ class Diagram:
             )
         return {"nodes": nodes, "edges": edges}
 
-    def task_flows(self, shown=None):
+    def task_flows(self, shown):
         """業務ごとの流れ（その業務の登録から描いた箱と線。線の両はしの箱も含める）。shown（表示する図）にある箱・線だけ"""
         flows = defaultdict(lambda: {"nodes": set(), "edges": set()})
         for key, owners in self.owned.items():
@@ -2638,9 +2611,9 @@ class Diagram:
                     flows[tid]["nodes"].update(key)
                 else:
                     flows[tid]["nodes"].add(key)
-        ids = {n["id"] for n in shown["nodes"]} if shown else set(self.nodes)
+        ids = {n["id"] for n in shown["nodes"]}
         # 線は図に描く向きで渡す（向きを反転した線は to → from。Mermaid の線の id もこの向き）
-        drawn = {(e["from"], e["to"]): shown_pair(e) for e in shown["edges"]} if shown else {k: k for k in self.edges}
+        drawn = {(e["from"], e["to"]): shown_pair(e) for e in shown["edges"]}
         return {str(tid): {"nodes": sorted(f["nodes"] & ids), "edges": [list(drawn[e]) for e in sorted(f["edges"]) if e in drawn]} for tid, f in flows.items()}
 
 def _node_type(n):
@@ -3200,14 +3173,14 @@ def _same_ai_payload(graph, targets, rule, distinct):
                             "Gr・役割": sorted({f["Gr・役割"] for f in flows if f["Gr・役割"]}), "流れ": flows[:8]})
             elif group == "task":
                 t = x["task"]
-                row.update({"Gr・役割": t.workplace.name if t.workplace else "", "班": (t.respondent.shift_team if t.respondent else "") or "",
+                row.update({"Gr・役割": _own_wp(t), "班": (t.respondent.shift_team if t.respondent else "") or "",
                             "できるもの": mk(t.output), "情報のもと": mk(t.inputs_note or "・".join(t.inputs_list)),
                             "手順": [mk(st.get("action")) for st in t.steps[:5]], "頻度": t.frequency or ""})
             elif group == "pending":
                 row["Gr・役割"] = gr(x["node"])
             else:
                 t = x["owner"]
-                row.update({"書いた業務": mk(t.name), "Gr・役割": t.workplace.name if t.workplace else "", "前後": "前の業務" if x["field"] == "prev_task" else "後の業務"})
+                row.update({"書いた業務": mk(t.name), "Gr・役割": _own_wp(t), "前後": "前の業務" if x["field"] == "prev_task" else "後の業務"})
             rows.append(row)
         payload[label] = rows
     sid_of, by_key = {}, {}
@@ -3741,8 +3714,9 @@ def _step_sources(x, internal):
     受け取り方は、取り出し元の名前に方法が書かれていないときに使う、その手順の「どう受け取るか」。"""
     system, inp, action, to = [(x.get(k) or "").strip() for k in ("system", "input", "action", "to")]
     recv = method_of(x.get("how_from") or "")
-    recs = [r for r in step_receives(x) if not is_step_ref(r["from"])]  # 「手順1」（前の手順でできたもの・受け取ったもの）は、業務の外からの取り出し元ではない
-    if not recs and len(step_receives(x)) > 0:
+    received = step_receives(x)
+    recs = [r for r in received if not is_step_ref(r["from"])]  # 「手順1」（前の手順でできたもの・受け取ったもの）は、業務の外からの取り出し元ではない
+    if received and not recs:
         inp = ""  # 受け取るものが前の手順のものだけ: 手順の「入力」（受け取るものの名前）も、外からの取り出し元ではない
     for r in recs:
         r_role, r_m = field_role(r["from"])
@@ -3825,7 +3799,7 @@ def _raw_task_sources(t):
         if c in derived:
             continue
         if c in C.SYSTEM_SOURCES:
-            if steps and "inputs" in (getattr(t, "ai_fields_list", None) or []) and "system" in kinds():
+            if steps and "inputs" in t.ai_fields_list and "system" in kinds():
                 # 手順に名前のあるシステム（基幹の購買管理）があり、区分は AI が選んだもの: 区分の「生産管理システム」は大まかな分類なので、本人の言っていないシステムの箱にしない
                 continue
             add(c, method="system", exact=True)
@@ -4423,7 +4397,6 @@ def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
                         near = None  # 依頼・連絡・問い合わせの手順は、直前の手順でできたものを渡すとは限らない（「営業に回収をメールで頼む」は、受付番号を渡す手順ではない）
                     if deliver is None and near is None:
                         d.src = None  # 「（渡すもの未確認）」の箱への線は、消す項目がない
-                    if deliver is None and near is None:
                         deliver = _output_box(d, f"o{x['no']}", sid, tell_thing(action))
                         d.nodes[deliver]["ghost"] = True
                     deliver = deliver or near
@@ -4437,6 +4410,14 @@ def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
 
 
 CUT_FIELDS = ("receive", "system", "input", "output", "to")
+
+
+def _set_receive(x, rows, before):
+    """手順の受け取るものを rows にする。「元になる情報」が、前の受け取るもの（before）の「何を」をつないだまま（受け取るものから作ったもの）なら、作り直す"""
+    what = lambda rs: "、".join(r["what"] for r in rs if r["what"])
+    if (x.get("input") or "") == what(before):
+        x["input"] = what(rows)
+    x["receive"] = rows
 
 
 def cut_steps(steps, cuts):
@@ -4453,23 +4434,18 @@ def cut_steps(steps, cuts):
                 continue
             if field == "receive":
                 recs = step_receives(x)
-                derived = "、".join(r["what"] for r in recs if r["what"])
                 left = [r for i, r in enumerate(recs) if i not in idx]
-                x["receive"] = left
-                if (x.get("input") or "") == derived:  # 受け取るものから作った「元になる情報」は、作り直す
-                    x["input"] = "、".join(r["what"] for r in left if r["what"])
+                _set_receive(x, left, recs)
                 hows = list(dict.fromkeys(r["how"] for r in left if r["how"]))
                 x["how_from"] = hows[0] if len(hows) == 1 else ""
-            elif field == "system":
-                x["system"] = "、".join(n for i, n in enumerate(_names(x.get("system"))) if i not in idx)
             elif field == "input":
                 x["input"], x["how_from"] = "", ""
             elif field == "output":
                 x["output"] = ""
-            else:
-                left = [n for i, n in enumerate(_names(x.get("to"))) if i not in idx]
-                x["to"] = "、".join(left)
-                if not left:
+            else:  # system・to: 消した名前だけ外す（渡す相手がいなくなったら、渡し方・使いみちも）
+                left = [n for i, n in enumerate(_names(x.get(field))) if i not in idx]
+                x[field] = "、".join(left)
+                if field == "to" and not left:
                     x["how"], x["use"] = "", ""
         cut_here = {field for no, field in drop if no == x.get("no")}
         gone = ([] if not cut_here & {"receive", "input"} or step_receives(x) else ["receive"]) + (
@@ -4501,12 +4477,32 @@ def _giver_name(text):
 LANE_PEOPLE_MAX = 8  # スイムレーンの人・部署の列の数の上限（これより多いときは、線の少ない人・部署を「そのほか」の列にまとめる。欄の幅に収まらないぶんは、画面の側でさらにまとめる）
 
 
+def _lane_columns(g, people, limit):
+    """スイムレーンの「システム・ファイル」の列と人・部署の列（聞き取りの流れ図・業務マップで同じ）。人・部署の列には、その列の箱につながる線の数（links）を付け、
+    limit より多いときは、線の少ない人・部署を「そのほか」の列にまとめる（箱の lane も付け替える）"""
+    lane = {n["id"]: n["lane"] for n in g["nodes"]}
+    links = Counter(lane.get(i) for e in g["edges"] for i in (e["from"], e["to"]))
+    if len(people) > limit:
+        order = list(people)
+        keep = set(sorted(order, key=lambda k: (-links[k], order.index(k)))[:limit - 1])
+        for n in g["nodes"]:
+            if n["lane"] in people and n["lane"] not in keep:
+                n["lane"] = "others"
+        people = OrderedDict((k, v) for k, v in people.items() if k in keep)
+        people["others"] = {"key": "others", "title": "そのほか", "icon": "bi-people-fill", "kind": "others"}
+    for key, row in people.items():
+        row["icon"] = row["icon"] or "bi-person-fill"
+        row["links"] = links[key]  # その列の箱につながる線の数（欄が狭いとき、画面は線の少ない列から「そのほか」にまとめる）
+    things = [{"key": "things", "title": "システム・ファイル", "icon": "bi-hdd-stack", "kind": "things"}] if "things" in lane.values() else []
+    return things, list(people.values())
+
+
 def graph_lanes(g, d, own_wp="", me="", wp_keys=None):
     """流れ図をスイムレーン（縦の列）で出すための列分け。箱に lane（列の key）を付け、列の一覧（左から: システム・ファイル → 本人 → 人・部署を出てきた順）を返す。
     wp_keys（Gr・役割の名前 → 業務マップのその列の key）を渡すと、本人の列と Gr・役割の名前の列に order を付ける（列の並びを、業務マップと同じにするため）。
     本人の手順は本人の列（見出しは、本人が選んだ Gr・役割の名前。「自分」とは書かない）、ほかの人の手順・渡す相手・受け取り元の人や部署はその人の列、
     システム・ファイル・帳票・置き場所は「システム・ファイル」の列"""
-    people, links = OrderedDict(), Counter()
+    people = OrderedDict()
     own = str(own_wp or "").strip()
 
     def person(label, actor=""):
@@ -4527,27 +4523,10 @@ def graph_lanes(g, d, own_wp="", me="", wp_keys=None):
         else:
             w = who_of(n["text"], own_wp)
             n["lane"] = person(w["label"] or n["text"], w["actor"])
-    lane = {n["id"]: n["lane"] for n in g["nodes"]}
-    for e in g["edges"]:
-        for i in (e["from"], e["to"]):
-            links[lane.get(i)] += 1
-    if len(people) > LANE_PEOPLE_MAX:
-        order = list(people)
-        keep = set(sorted(order, key=lambda k: (-links[k], order.index(k)))[:LANE_PEOPLE_MAX - 1])
-        for n in g["nodes"]:
-            if n["lane"] in people and n["lane"] not in keep:
-                n["lane"] = "others"
-        people = OrderedDict((k, v) for k, v in people.items() if k in keep)
-        people["others"] = {"key": "others", "title": "そのほか", "icon": "bi-people-fill", "kind": "others"}
-    for key, row in people.items():
-        row["icon"] = row["icon"] or "bi-person-fill"
-        row["links"] = links[key]  # その列の箱につながる線の数（欄が狭いとき、画面は線の少ない列から「そのほか」にまとめる）
-    used = {n["lane"] for n in g["nodes"]}
-    lanes = [{"key": "things", "title": "システム・ファイル", "icon": "bi-hdd-stack", "kind": "things"}] if "things" in used else []
+    things, named = _lane_columns(g, people, LANE_PEOPLE_MAX)
     # 本人の列の見出しは、選んだ Gr・役割（その下に、勤務形態・班）。Gr・役割が分からないときだけ「自分」
     sub = me[len(own):].lstrip("・") if own and str(me or "").startswith(own) else (me or "")
-    lanes.append({"key": "me", "title": own or "自分", "sub": sub, "icon": "bi-person-circle", "kind": "me"})
-    lanes += list(people.values())
+    lanes = things + [{"key": "me", "title": own or "自分", "sub": sub, "icon": "bi-person-circle", "kind": "me"}] + named
     for row in lanes:  # order: 列の並び（管理者が決める。全員同じ）の中での名前
         name = normalize_text(own) if row["key"] == "me" else row["key"][2:] if row["key"].startswith("w:") else ""
         if name and name in (wp_keys or {}):
@@ -4640,7 +4619,7 @@ def map_lane_graph(d):
     列は左から: システム・ファイル → Gr・役割（業務のある Gr・役割ごと）→ そのほかの人・部署（渡す相手・受け取り元）。
     業務1つが1段（band）で、作るほうを上・使うほうを下に並べる。Gr・役割の名前は列の見出しに書くので、箱の「だれ」からは省く"""
     g = d.to_graph()
-    groups, people, links = OrderedDict(), OrderedDict(), Counter()
+    groups, people = OrderedDict(), OrderedDict()
     wp_of = {normalize_text(title): key for key, title in d.subgraphs.items()}  # Gr・役割の名前 → 枠の key
 
     def group(key):
@@ -4670,30 +4649,15 @@ def map_lane_graph(d):
         n.pop("url", None)
         if n["type"] == "work":
             n["lane"] = group(n["group"]) if n.get("group") in d.subgraphs else person(n.get("who"), n.get("actor"))
+            if n["lane"].startswith("g:"):  # Gr・役割の名前は列の見出しに書くので、箱の「だれ」からは省く
+                title = groups[n["lane"][2:]]["title"]
+                n["who"] = re.sub(rf"^{re.escape(title)}(?:[・ 　]+|(?=\n)|$)", "", n.get("who") or "").strip()
         else:
             w = person_source_who(n)
             n["lane"] = person(w["label"] or n["text"], w["actor"]) if w else "things"
             n["person"] = w["actor"] if w else ""  # 受け取り元の人・部署（いままでの図と同じ、角の丸い箱と「だれ」のアイコンで出す）
-    for n in g["nodes"]:
-        title = (groups.get(n["lane"][2:]) or {}).get("title") if n["lane"].startswith("g:") else ""
-        if title and n["type"] == "work":
-            n["who"] = re.sub(rf"^{re.escape(title)}(?:[・ 　]+|(?=\n)|$)", "", n.get("who") or "").strip()
         n["group"] = n["group_title"] = None  # Gr・役割は列で表す（枠・箱の下の名前は出さない）
-    lane = {n["id"]: n["lane"] for n in g["nodes"]}
-    for e in g["edges"]:
-        for i in (e["from"], e["to"]):
-            links[lane.get(i)] += 1
-    if len(people) > MAP_LANE_PEOPLE_MAX:
-        order = list(people)
-        keep = set(sorted(order, key=lambda k: (-links[k], order.index(k)))[:MAP_LANE_PEOPLE_MAX - 1])
-        for n in g["nodes"]:
-            if n["lane"] in people and n["lane"] not in keep:
-                n["lane"] = "others"
-        people = OrderedDict((k, v) for k, v in people.items() if k in keep)
-        people["others"] = {"key": "others", "title": "そのほか", "icon": "bi-people-fill", "kind": "others"}
-    for key, row in people.items():
-        row["icon"] = row["icon"] or "bi-person-fill"
-        row["links"] = links[key]
+    things, named = _lane_columns(g, people, MAP_LANE_PEOPLE_MAX)
     # 段の順: 業務 → 業務（仕事の流れ）と、業務 → できるもの → 業務（情報の流れ）の「前」を上にする
     by_id = {n["id"]: n for n in g["nodes"]}
     rows = [n["id"] for n in g["nodes"] if n["cls"] in MAP_ROW_CLASSES]
@@ -4711,8 +4675,7 @@ def map_lane_graph(d):
     for k, i in enumerate(flow_order(rows, pairs), 1):
         by_id[i]["band"] = k
     g["frames"] = {}
-    things = [{"key": "things", "title": "システム・ファイル", "icon": "bi-hdd-stack", "kind": "things"}] if "things" in lane.values() else []
-    g["lanes"] = things + list(groups.values()) + list(people.values())
+    g["lanes"] = things + list(groups.values()) + named
     return g
 
 
@@ -4729,10 +4692,6 @@ def flow_edit(steps, vsteps, ops, d, limit=20):
 
     def name(x):
         return (_circled(x["no"]) if x.get("no") else "") + f"「{_short(x.get('action'))}」"
-
-    def say(text):
-        if text not in notes:
-            notes.append(text)
 
     def clear_na(x, key):
         x["na"] = [k for k in x.get("na") or [] if k != key]
@@ -4771,10 +4730,7 @@ def flow_edit(steps, vsteps, ops, d, limit=20):
             refuse("その受け取りは、もう手順にあります")
         if len(rows) >= FLOW_RECEIVE_LIMIT:
             refuse(f"受け取るものは、1つの手順に {FLOW_RECEIVE_LIMIT} つまでです")
-        derived = "、".join(r["what"] for r in rows if r["what"])
-        x["receive"] = rows + [row]
-        if (x.get("input") or "") == derived:
-            x["input"] = "、".join(r["what"] for r in x["receive"] if r["what"])
+        _set_receive(x, rows + [row], rows)
         x["how_from"] = ""
         clear_na(x, "receive")
         notes.append(text)
@@ -4881,13 +4837,13 @@ def flow_edit(steps, vsteps, ops, d, limit=20):
                 refuse("手順をつなぐ太い線は、手順の順番です。消せないので、順番を変えるときは線を押して「向きを反転」するか、手順の箱から別の手順の箱へ線を引いてください")
             refuse("この線は消せません")
         cuts.extend(list(i) for i in items)
-        say("線を消しました")
+        notes.append("線を消しました")
 
     def cut_node(i):
         x = step_at(i)
         if x is not None:
             drops.append(x)
-            say(f"手順{name(x)}を消しました")
+            notes.append(f"手順{name(x)}を消しました")
             return
         n = d.nodes.get(i)
         if n is None:
@@ -4898,7 +4854,7 @@ def flow_edit(steps, vsteps, ops, d, limit=20):
         if not items:
             refuse("この箱は消せません")
         cuts.extend(items)
-        say("渡す相手を消しました" if people else "箱を消しました")
+        notes.append("渡す相手を消しました" if people else "箱を消しました")
 
     def rename(i, text):
         text = _STEP_NO_RX.sub("", str(text or "").strip()).strip()[:200]
@@ -4932,11 +4888,8 @@ def flow_edit(steps, vsteps, ops, d, limit=20):
                     part = "what" if same(vrows[idx]["what"]) else "from" if same(vrows[idx]["from"]) else "" if vrows[idx]["what"] else "what"
                     if not part:
                         continue
-                    derived = "、".join(r["what"] for r in rows if r["what"])
                     rows[idx][part] = text
-                    x["receive"] = rows
-                    if (x.get("input") or "") == derived:
-                        x["input"] = "、".join(r["what"] for r in rows if r["what"])
+                    _set_receive(x, rows, step_receives(x))  # rows は写しなので、step_receives(x) はまだ直す前の受け取るもの
                     done = True
                 elif field in ("input", "output"):
                     if same(v.get(field)) or (field == "input" and i.startswith("s_")):
@@ -4948,7 +4901,7 @@ def flow_edit(steps, vsteps, ops, d, limit=20):
                         x[field], done = "、".join(names), True
         if not done:
             refuse("この箱の名前は、ここでは直せません")
-        say(f"「{_short(old)}」を「{_short(text)}」に直しました")
+        notes.append(f"「{_short(old)}」を「{_short(text)}」に直しました")
 
     def set_method(a, b, method):
         how = (vocab_label("methods", method) if method and method != "-" else "") or ""
@@ -4968,7 +4921,7 @@ def flow_edit(steps, vsteps, ops, d, limit=20):
                 x["how"], hit = how, True
         if not hit:
             refuse("この線には、渡し方を書けません")
-        say(f"渡し方を「{how}」にしました" if how else "渡し方を消しました")
+        notes.append(f"渡し方を「{how}」にしました" if how else "渡し方を消しました")
 
     ops = [op for op in (ops if isinstance(ops, list) else [])[:60] if isinstance(op, dict)]
     text_of = lambda op, key: str(op.get(key) or "")[:200]
@@ -5426,13 +5379,6 @@ def _responses_request(attempt):
     return req
 
 
-def _finish_of(resp, n_tools):
-    reason = getattr(getattr(resp, "incomplete_details", None), "reason", None)
-    if reason == "max_output_tokens":
-        return "length"
-    return "tool_calls" if n_tools else "stop"
-
-
 def _completion_from_response(resp):
     """Responses API の応答を chat/completions の応答の形にする"""
     content, refusal, calls = "", None, []
@@ -5449,7 +5395,8 @@ def _completion_from_response(resp):
             calls.append(_NS(id=getattr(item, "call_id", None) or getattr(item, "id", "") or "", type="function",
                              function=_NS(name=getattr(item, "name", "") or "", arguments=getattr(item, "arguments", "") or "")))
     message = _NS(content=content, tool_calls=calls or None, refusal=refusal)
-    return _NS(choices=[_NS(message=message, finish_reason=_finish_of(resp, len(calls)))], usage=getattr(resp, "usage", None))
+    finish = "length" if getattr(getattr(resp, "incomplete_details", None), "reason", None) == "max_output_tokens" else "tool_calls" if calls else "stop"
+    return _NS(choices=[_NS(message=message, finish_reason=finish)], usage=getattr(resp, "usage", None))
 
 
 _AI_TIME_LIMIT = contextvars.ContextVar("ai_time_limit", default=None)  # この呼び出しを打ち切る秒数（聞き取りの1ターンだけ。ほかの呼び出しは、ライブラリの既定のまま）
@@ -6224,7 +6171,7 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
         new_state["steps"] = _keep_steps(state["steps"], new_state["steps"], answer)  # 手順が減っていたら、消えた手順を戻す
         _keep_filled(state["steps"], new_state["steps"], answer)  # 本人に言われずに消した要素（受け取り方・渡す相手など）も戻す
     # 最初の質問への答えなのに、手順が1つも入っていない（AI が「大まかな説明」とみて、何も入れずに聞き直した）ときも、入れ直してもらう
-    first_try = topic == "start" and not state["steps"] and bool(recent) and recent[-1].get("role") != "ai" and len(answer.strip()) >= 8
+    first_try = topic == "start" and not state["steps"] and len(answer.strip()) >= 8
     if (((topic == "next" and state["steps"]) or first_try) and not state["asking"] and not plain and not image and len(answer.strip()) >= 3 and not none and not closing and not reopened
             and len(new_state["steps"]) <= len(state["steps"]) and not _truthy(data.get("unsure")) and not _truthy(data.get("similar"))
             and not _FIX_RX.search(answer) and not _RESTART_RX.search(answer) and not _RENAME_RX.search(answer)):
@@ -6313,7 +6260,7 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
         elif not closed:
             reply = lead + _NEXT_QUESTION
             chips, new_topic = [cfg["chip_done"]], "next"
-            if len(steps) >= max(1, cfg["min_steps"]) and "押してください" not in reply and not any(m.get("role") == "ai" and "押してください" in str(m.get("text") or "") for m in recent):
+            if len(steps) >= max(1, cfg["min_steps"]) and not any(m.get("role") == "ai" and "押してください" in str(m.get("text") or "") for m in recent):
                 reply += f"全部なら『{_done_word(cfg['chip_done'])}』を押してください。"
         else:
             pending = _pending_items(new_state, items_asked, cfg, work_pattern)
@@ -6473,7 +6420,7 @@ def _fold_twin_steps(steps, keep):
     """AI が、相手ごとに同じ文の手順を2つに分けたもの（「製造課と生産技術課に調査を依頼する」が2つ）を、1つの手順（渡す相手が2人）にまとめる。
     keep 番目までの手順（前からあった手順）は、そのまま"""
     k = keep + 1
-    while 0 < k < len(steps):
+    while k < len(steps):
         a, b = steps[k - 1], steps[k]
         if not (a.get("to") and b.get("to") and normalize_text(a.get("action")) == normalize_text(b.get("action")) and (a.get("who") or "") == (b.get("who") or "")):
             k += 1
@@ -6648,7 +6595,7 @@ def _similar_ids(value):
 
 def _others_same_wp_first(rows, r):
     """道具（search_similar_tasks）の結果から、同じものを作っている別の人の業務の id を、同じ Gr・役割を先にして並べる"""
-    own_wp = r.workplace.name if r.workplace else ""
+    own_wp = _own_wp(r)
     return [row["id"] for row in sorted((row for row in rows if not row["本人の業務"] and row.get("同じ成果物", True)), key=lambda row: row["Gr・役割"] != own_wp)]
 
 
@@ -6700,7 +6647,7 @@ def _limit_chips(chips, cfg):
     short = _done_word(cfg["chip_done"])
     out, n = [], 0
     for c in chips:
-        if c in keep or c == cfg["chip_done"] or c.split("（")[0].strip() == short:
+        if c in keep or _done_word(c) == short:
             out.append(c)
         elif n < cfg["chips_max"]:
             out.append(c)
@@ -6731,7 +6678,6 @@ _ROUTE_RX = re.compile(r"(ワークフロー|わーくふろー|電子決裁|電
 _CARRY_RX = re.compile(r"持って(?:い|行)|持参|手で渡|手渡")
 _ALSO_RX = re.compile(r"にも(?:同じ|同様|共有|送|渡|知らせ|連絡|報告|展開|回|配|伝え|メール|出)")  # 前の相手と同じように、この相手にも
 _BINDER_RX = re.compile(r"綴じ|とじ[るて]|ファイリング|バインダ")
-_vague_name = vague_name
 
 
 def step_gaps(steps, cfg, closing=False):
@@ -6745,13 +6691,13 @@ def step_gaps(steps, cfg, closing=False):
     for i, x in enumerate(steps):
         no, na, recs = x["no"], set(x.get("na") or ()), step_receives(x)
         binder = bool(_BINDER_RX.search(x.get("action") or ""))  # 「ファイルに綴じて保管する」のファイルは、紙を綴じるファイル（名前を聞かない）
-        vague_name = lambda v, who=False, binder=binder: "" if binder and _vague_name(v) == "ファイル" else _vague_name(v, who=who)
+        is_vague = lambda v, who=False, binder=binder: "" if binder and vague_name(v) == "ファイル" else vague_name(v, who=who)
         doer = (x.get("who") or "").strip()
         if doer and doer not in _SELF_WHO:
             continue  # ほかの人・システムがやる手順: 受け取り方・渡し方・使いみちは、本人には分からないことが多いので聞かない
         if on.get("receive", True) and "receive" not in na:
             bad = next((r for r in recs if not r["from"]), None)  # 受け取り元が分かっていて「何を」だけ空のものは、手順の文に書いてあるので止めない
-            vague = next((r["from"] for r in recs if vague_name(r["from"], who=True)), "")
+            vague = next((r["from"] for r in recs if is_vague(r["from"], who=True)), "")
             if not recs:
                 if i == 0:  # 2番目からの手順は、受け取るものを言わなければ、前の手順の結果を使うものとする（聞かない）
                     gaps.append((no, "receive", "none", ""))
@@ -6766,7 +6712,7 @@ def step_gaps(steps, cfg, closing=False):
             elif x.get("to") and _how_unknown(x.get("how")):
                 gaps.append((no, "how", "to", x["to"]))
         if on.get("to_use", True) and "to_use" not in na:
-            vague = next((v for v in [x.get("system") or ""] + _names(x.get("to")) if vague_name(v, who=v != x.get("system"))), "")
+            vague = next((v for v in [x.get("system") or ""] + _names(x.get("to")) if is_vague(v, who=v != x.get("system"))), "")
             if vague:
                 gaps.append((no, "to_use", "name", vague))  # 「システムに入れる」「関係者に送る」: どれのことか分からない
             elif not x.get("to") and _APPLY_RX.search(_APPROVED_RX.sub("", x.get("action") or "")) and not (
@@ -6814,10 +6760,9 @@ def infer_hows(steps):
         if not x.get("to") and "to_use" not in (x.get("na") or []) and (x.get("who") or "").strip() in _SELF_WHO | {""} and _APPLY_RX.search(_APPROVED_RX.sub("", x.get("action") or "")):
             x["to"] = "、".join(_approvers_in(x.get("action")))  # 「課長、部長、工場長の承認をもらう」: 承認する人は、もう言ってある
     for x in steps:
-        if x.get("to") and _how_unknown(x.get("how")) and "how" not in (x.get("na") or []) and _FACE_RX.search(x.get("action") or ""):
-            x["how"] = vocab_label("methods", "verbal") or "口頭"  # 「班長に立ち会ってもらい復旧を確認する」: 顔を合わせているので、どう伝えるかは聞かない
-    for x in steps:
         act, tool = x.get("action") or "", (x.get("system") or "").strip()
+        if x.get("to") and _how_unknown(x.get("how")) and "how" not in (x.get("na") or []) and _FACE_RX.search(act):
+            x["how"] = vocab_label("methods", "verbal") or "口頭"  # 「班長に立ち会ってもらい復旧を確認する」: 顔を合わせているので、どう伝えるかは聞かない
         if x.get("to") and _how_unknown(x.get("how")) and "how" not in (x.get("na") or []):
             # 「ワークフローで申請する」「材料リストをワークフローで購買課に渡す」: 回す仕組みが手順に書いてあれば、それが回し方（「どうやって渡しますか？」と聞かない）
             route = _ROUTE_RX.search(act)
@@ -6825,8 +6770,7 @@ def infer_hows(steps):
                 x["how"] = tool
             elif route:
                 x["how"] = route.group(1).translate(_HIRAGANA)
-    for x in steps:
-        if x.get("to") and _how_unknown(x.get("how")) and "how" not in (x.get("na") or []) and _CARRY_RX.search(x.get("action") or ""):
+        if x.get("to") and _how_unknown(x.get("how")) and "how" not in (x.get("na") or []) and _CARRY_RX.search(act):
             x["how"] = vocab_label("methods", "hand") or "手渡し"  # 「検査依頼票を付けて品質保証課に持っていく」: 自分で持っていくので、手渡し
     for k, x in enumerate(steps[1:], 1):
         prev = steps[k - 1]
@@ -7064,7 +7008,7 @@ def _lead_sentence(reply):
 def _drop_done_chip(reply, chips, chip_done):
     """「ここまで（手順はこれで全部）」をまだ出さないとき（手順が1つもない・必須要素を確かめ終えていない）に、選択肢と「全部なら『ここまで』を押して」の添え書きを外す"""
     short = _done_word(chip_done)
-    chips = [c for c in chips if c != chip_done and c.split("（")[0].strip() != short]
+    chips = [c for c in chips if _done_word(c) != short]
     reply = re.sub(r"[^。？?！!\n]*[「『]" + re.escape(short) + r"[」』][^。？?！!\n]*押[^。？?！!\n]*[。！!]?", "", reply).strip()
     return reply, chips
 
@@ -7115,7 +7059,7 @@ FINALIZE_TOOLS = [
 
 def _task_brief(t, steps=True):
     row = {
-        "id": t.id, "業務名": t.name, "Gr・役割": t.workplace.name if t.workplace else "",
+        "id": t.id, "業務名": t.name, "Gr・役割": _own_wp(t),
         "できるもの": t.output or "", "情報のもと": t.inputs_note or "・".join(t.inputs_list), "頻度": t.frequency or "",
         "月間時間": round_half_up((t.monthly_minutes or 0) / 60, 1), "希望": t.wish or "",
     }
@@ -7167,7 +7111,7 @@ def intake_handlers(r, used=None, found=None, about=""):
         if latest is not None:
             monthly = {"月度": latest.period, "行っている業務": latest.answer("task_names"), "なくしたい業務": latest.answer("wants_tasks"),
                        "先月比": latest.answer("trend"), "減った理由": latest.answer("decreased_reason"), "増えた業務": latest.answer("new_tasks")}
-        return {"Gr・役割": r.workplace.name if r.workplace else "", "勤務形態": r.work_pattern or "",
+        return {"Gr・役割": _own_wp(r), "勤務形態": r.work_pattern or "",
                 "登録済みの業務": [_task_brief(t, steps=False) for t in r.tasks][:C.AI_TOOL_ROWS], "月次アンケート": monthly}
 
     def list_known_systems(args):
@@ -7233,20 +7177,10 @@ def _duplicate_check_key(name):
 
 
 def intake_tools_for(state):
-    checked = set(state.get("checked") or [])
-    title_key = _duplicate_check_key(state.get("title"))
-    enabled = _intake_config()["tools"]
-    out = []
-    for t in INTAKE_TOOLS:
-        name = t["function"]["name"]
-        if not enabled.get(name, True):
-            continue
-        if name == "person_history" and name in checked:
-            continue
-        if name == "check_duplicate" and title_key in checked:
-            continue
-        out.append(t)
-    return out
+    """聞き取りで AI に渡す道具（管理で外した道具・もう呼んだ person_history・同じ業務名で呼んだ check_duplicate は渡さない）"""
+    checked, enabled = set(state.get("checked") or []), _intake_config()["tools"]
+    called = {"person_history": "person_history" in checked, "check_duplicate": _duplicate_check_key(state.get("title")) in checked}
+    return [t for t in INTAKE_TOOLS if enabled.get(t["function"]["name"], True) and not called.get(t["function"]["name"])]
 
 
 def finalize_handlers(task):
@@ -7387,19 +7321,8 @@ def suggest_actions_ai(context):
     items = _extract_json(text, "[]")
     if items is None:
         return None
-    result = []
-    for item in items:
-        if not isinstance(item, dict) or not item.get("title"):
-            continue
-        result.append(
-            {
-                "kind": str(item.get("kind") or "提案"),
-                "title": str(item.get("title")),
-                "detail": str(item.get("detail") or ""),
-                "generated_at": _ai_stamp(),
-            }
-        )
-    return result[:6]
+    return [{"kind": str(item.get("kind") or "提案"), "title": str(item.get("title")), "detail": str(item.get("detail") or ""), "generated_at": _ai_stamp()}
+            for item in items if isinstance(item, dict) and item.get("title")][:6]
 
 # ===== 初期データ・デモデータ =====
 DEFAULT_WORKPLACES = ["製造1課", "製造2課", "組立課", "検査・品質保証課", "生産管理課", "設備保全課"]
@@ -7841,27 +7764,23 @@ def recent_periods(n=4):
     return [shift_period(cur, -k) for k in range(n - 1, -1, -1)]
 
 def _seed_employees_and_monthly(resp_by_name, wp_by_name, created):
+    def add_employee(emp_id, name, workplace, pattern, team, **extra):
+        emp = Employee(emp_id=emp_id, name=name, work_pattern=pattern, shift_team=team,
+                       workplace_id=workplace.id if workplace else None, active=True, source="csv", is_demo=True, **extra)
+        db.session.add(emp)
+        return emp
+
     rows = [(r.emp_id, name, r.workplace, r.work_pattern or "", r.shift_team or "") for name, r in resp_by_name.items()]
     rows += [(emp_id, name, wp_by_name.get(wp), *_demo_shift(j)) for j, (emp_id, name, wp) in enumerate(DEMO_EXTRA_EMPLOYEES)]
     employees = []
-    for emp_id, name, workplace, pattern, team in rows:
-        emp = find_employee(emp_id)
-        if emp is None:
-            emp = Employee(
-                emp_id=emp_id, name=name, work_pattern=pattern, shift_team=team,
-                workplace_id=workplace.id if workplace else None, active=True, source="csv", is_demo=True,
-            )
-            db.session.add(emp)
-        employees.append(emp)
+    for row in rows:
+        emp = find_employee(row[0])
+        employees.append(emp if emp is not None else add_employee(*row))
     periods = recent_periods(4)
     since = datetime(*(int(x) for x in periods[0].split("-")), 1, 9, 0)
     for j, (emp_id, name, wp) in enumerate(DEMO_SILENT_EMPLOYEES):
-        if find_employee(emp_id) is None:
-            workplace, (pattern, team) = wp_by_name.get(wp), _demo_shift(j)
-            db.session.add(Employee(
-                emp_id=emp_id, name=name, work_pattern=pattern, shift_team=team,
-                workplace_id=workplace.id if workplace else None, active=True, source="csv", is_demo=True, created_at=since,
-            ))
+        if find_employee(emp_id) is None:  # 人財一覧にはいるが一度も答えていない人（デモの最初の月から対象者）
+            add_employee(emp_id, name, wp_by_name.get(wp), *_demo_shift(j), created_at=since)
     db.session.flush()
 
     resp_by_emp = {r.emp_id: r for r in resp_by_name.values()}
@@ -8374,7 +8293,6 @@ def public_dashboard():
     """利用者向けのダッシュボード（ログインなしで見られる）"""
     return _dashboard(public_dashboard_items())
 
-# ----- 活動目的（文は 管理 → 活動目的 で変えられる。設定 purpose_page） -----
 # ----- ヘッダーのタブと「自動化したい業務を登録」の入口の文言（管理 →「画面の文言とタブ」で変える） -----
 NAV_TABS = [  # (キー, 既定の名前, 管理者用か)。既定の並びもこの順
     ("purpose", "活動目的", False), ("board", "案件進捗", False), ("dashboard", "ダッシュボード", False),
@@ -8401,9 +8319,7 @@ def screen_texts():
     store = request.environ if has_request_context() else {}  # 1回のリクエストの中だけ覚える（g はアプリのコンテキストごとなので、テストで持ち越す）
     if "app.screen_texts" in store:
         return store["app.screen_texts"]
-    raw = Setting.get(SCREEN_TEXTS_KEY)
-    data = _json_typed(raw, {}) if raw else {}
-    data = data if isinstance(data, dict) else {}
+    data = _json_typed(Setting.get(SCREEN_TEXTS_KEY), {})
     store["app.screen_texts"] = data
     return data
 
@@ -8456,6 +8372,7 @@ def nav_tabs(admin):
     return [{"key": k, "label": tab(k), "href": links[k][0], "active": links[k][1]} for k in tab_order(admin) if k not in hide]
 
 
+# ----- 活動目的（文は 管理 → 活動目的 で変えられる。設定 purpose_page） -----
 PURPOSE_KEY = "purpose_page"
 PURPOSE_CHAPTERS, PURPOSE_LINKS_PER = 3, 3  # 章の数・章ごとのリンクの数（空の章・リンクは出さない）
 PURPOSE_TARGETS = [("survey", "自動化したい業務を登録", "survey.index"), ("board", "案件進捗", "board.index"),
@@ -8882,7 +8799,7 @@ def rule_categories(task, state):
         inputs = ["その他"]
     names = list(state["recipients"]) + [n for x in steps for n in _names(x.get("to"))]
     unknown = any(re.search(r"渡す|使う|使い|相手|利用", u) for u in state.get("unknowns") or [])
-    users = users_from_names(names, task.workplace.name if task.workplace else "") or (["分からない"] if unknown else [])
+    users = users_from_names(names, _own_wp(task)) or (["分からない"] if unknown else [])
     texts = [x.get(k) or "" for x in steps for k in ("system", "action", "how", "how_from")] + list(state["sources"])
     tools = [v for word, v in _TOOL_WORDS if any(word.lower() in t.lower() for t in texts)]
     nature = [cat for x in steps for cat in _step_natures(x)]
@@ -9311,10 +9228,8 @@ def index():
 def detail(task_id):
     task = _get_or_404(Task, task_id)
     related = related_tasks_for(task, limit=6)
-    related_by_ai = []
     names = set(task.ai_related_list)
-    if names:
-        related_by_ai = Task.query.filter(Task.name.in_(list(names)), Task.id != task.id).all()
+    related_by_ai = Task.query.filter(Task.name.in_(list(names)), Task.id != task.id).all() if names else []
     with show_names():
         task_flow, task_legend = flow_view(build_task_flow(task))
     return render_template(
@@ -9330,10 +9245,8 @@ def _update_task_info(task, f):
     changed = False
     minutes = False
     if "headcount" in f:
-        try:
-            head = min(999, max(1, int(f.get("headcount") or 1)))
-        except ValueError:
-            head = task.headcount or 1
+        head = _int_or(f.get("headcount") or 1, None)
+        head = (task.headcount or 1) if head is None else min(999, max(1, head))
         if head != (task.headcount or 1):
             task.headcount = head
             minutes = True
@@ -9485,7 +9398,6 @@ bp_bizmap = Blueprint("bizmap", __name__, url_prefix="/bizmap")
 
 MAX_TASKS = 80
 KINDS = ("info",)
-KIND_LABELS = {"info": "業務マップ"}
 
 
 def _filtered_tasks(workplace_id):
@@ -9534,10 +9446,9 @@ def _merged_graph(kind, workplace_id, scoped=None):
     return merged
 
 def _graph_view(merged):
-    """閲覧の図: Mermaid の定義・凡例と、スイムレーンで出す形"""
-    with show_names():
-        d = graph_to_diagram(merged) if merged["nodes"] else None
-        return flow_view(d) + (map_lane_graph(d) if d is not None and not d.empty else None,)
+    """閲覧の図: Mermaid の定義・凡例と、スイムレーンで出す形（推進メンバーの図は show_names() の中で呼ぶ）"""
+    d = graph_to_diagram(merged) if merged["nodes"] else None
+    return flow_view(d) + (map_lane_graph(d) if d is not None and not d.empty else None,)
 
 def _mask_lines(text):
     return "\n".join(mask_person_names(line) for line in str(text or "").split("\n"))
@@ -9575,11 +9486,9 @@ def index():
     page = dict(public=public, pending_count=len([n for n in merged["nodes"] if n.get("cls") == "pending"]), task_count=len(tasks),
                 truncated=truncated, max_tasks=MAX_TASKS, workplaces=_workplaces(), args=request.args, kinds_json=_script_json(kinds))
     if public:  # 図だけ（表と「同じものかもしれない箱」の欄は出さない）。箱は推進メンバーの図と同じなので、未登録の業務の数も同じ
-        shown = public_graph(merged, tasks, workplace_id)
-        d = graph_to_diagram(shown) if shown["nodes"] else None
-        flow, legend = flow_view(d)
-        return render_template("bizmap/index.html", **page, flow=flow, legend=legend, lane_graph=map_lane_graph(d) if flow else None, saved_at=None, focus_label="",
-                               task_flows=shown.get("flows") or {})
+        flow, legend, lane_graph = _graph_view(public_graph(merged, tasks, workplace_id))
+        return render_template("bizmap/index.html", **page, flow=flow, legend=legend, lane_graph=lane_graph, saved_at=None, focus_label="",
+                               task_flows=merged.get("flows") or {})
     shown, focus_label = merged, ""
     if request.args.get("focus") == "same" and merged["same"]:
         pair = (request.args.get("pair") or "").strip()
@@ -9587,7 +9496,8 @@ def index():
         if picked:
             shown = focus_graph(merged, same_focus_ids(picked))
             focus_label = f"「{picked[0]['a']}」と「{picked[0]['b']}」につながる流れ" if pair else "同じかもしれない箱につながる流れ"
-    flow, legend, lane_graph = _graph_view(shown)
+    with show_names():
+        flow, legend, lane_graph = _graph_view(shown)
     return render_template(
         "bizmap/index.html",
         **page,
@@ -9687,7 +9597,6 @@ def edit():
     return render_template(
         "bizmap/edit.html",
         kind=kind,
-        kind_label=KIND_LABELS[kind],
         workplace_id=workplace_id,
         scope_label=_scope_label(workplace_id),
         kinds_json=_script_json(editor_config()),
@@ -9822,10 +9731,7 @@ def _save_ai_form():
 @bp_admin.post("/ai")
 def save_ai_settings():
     _save_ai_form()
-    if ai_enabled():
-        flash("AI連携の設定を保存しました。", "success")
-    else:
-        flash("AI連携の設定を保存しました。URL・API キー・モデル名がそろうまではルールベースで動きます。", "success")
+    flash("AI連携の設定を保存しました。" + ("" if ai_enabled() else "URL・API キー・モデル名がそろうまではルールベースで動きます。"), "success")
     return redirect(url_for("admin.index"))
 
 
@@ -10121,15 +10027,6 @@ def intake_preview():
     cfg = _clean_intake_config(data.get("config")) if isinstance(data.get("config"), dict) else _intake_config()
     return jsonify({"prompt": _intake_prompt(str(data.get("work_pattern") or "") or None, cfg)})
 
-# ----- 活動目的 -----
-def _purpose_form(content):
-    """編集の欄: 章とリンクを決まった数まで空きで埋める"""
-    blank = {"label": "", "to": ""}
-    chapters = [dict(ch, links=ch["links"] + [blank] * (PURPOSE_LINKS_PER - len(ch["links"]))) for ch in content["chapters"]]
-    chapters += [{"title": "", "text": "", "links": [blank] * PURPOSE_LINKS_PER}] * (PURPOSE_CHAPTERS - len(chapters))
-    return render_template("admin/purpose.html", p=dict(content, chapters=chapters), targets=PURPOSE_TARGETS, limits=PURPOSE_MAX)
-
-
 # ----- 画面の文言とタブ（ヘッダーのタブの名前・並び、「自動化したい業務を登録」の入口の文言） -----
 @bp_admin.route("/screen")
 def screen_page():
@@ -10177,6 +10074,15 @@ def save_public_dashboard():
         flash("利用者向けダッシュボードに出す項目を保存しました。" if chosen else "利用者向けダッシュボードに出す項目がないので、利用者のナビに「ダッシュボード」は出しません。", "success")
     db.session.commit()
     return redirect(url_for("admin.public_dashboard_page"))
+
+
+# ----- 活動目的 -----
+def _purpose_form(content):
+    """編集の欄: 章とリンクを決まった数まで空きで埋める"""
+    blank = {"label": "", "to": ""}
+    chapters = [dict(ch, links=ch["links"] + [blank] * (PURPOSE_LINKS_PER - len(ch["links"]))) for ch in content["chapters"]]
+    chapters += [{"title": "", "text": "", "links": [blank] * PURPOSE_LINKS_PER}] * (PURPOSE_CHAPTERS - len(chapters))
+    return render_template("admin/purpose.html", p=dict(content, chapters=chapters), targets=PURPOSE_TARGETS, limits=PURPOSE_MAX)
 
 
 @bp_admin.route("/purpose")
@@ -10246,10 +10152,7 @@ def parse_period(value):
 def answerable_periods():
     cur = current_period()
     prev = shift_period(cur, -1)
-    periods = [cur]
-    if MonthlySurvey.query.filter_by(period=prev).first() is not None:
-        periods.append(prev)
-    return periods
+    return [cur] + ([prev] if MonthlySurvey.query.filter_by(period=prev).first() is not None else [])
 
 def public_period(value):
     period = parse_period(value)
@@ -10507,11 +10410,8 @@ def survey_admin():
     surveys = MonthlySurvey.query.order_by(MonthlySurvey.period.desc()).all()
     counts = dict(db.session.query(MonthlyResponse.period, db.func.count(MonthlyResponse.id)).group_by(MonthlyResponse.period).all())
     answerable = answerable_periods()
-    if survey is not None:
-        questions = survey.questions
-    else:
-        questions = questions_for_new(period) if period >= cur else []
-    nxt = shift_period(cur, 1)
+    questions = survey.questions if survey is not None else (questions_for_new(period) if period >= cur else [])
+    prev, nxt = shift_period(period, -1), shift_period(cur, 1)
     return render_template(
         "monthly/admin.html",
         period=period,
@@ -10524,8 +10424,8 @@ def survey_admin():
         surveys=surveys,
         counts=counts,
         response_count=counts.get(period, 0),
-        prev_period=shift_period(period, -1),
-        prev_label=period_label(shift_period(period, -1)),
+        prev_period=prev,
+        prev_label=period_label(prev),
         current_period=cur,
         locked=survey_locked(period),
         can_toggle=period > cur or period in answerable,
@@ -10665,7 +10565,7 @@ def export_tasks():
     for t in Task.query.order_by(Task.id).all():
         extra = t.ai_extra_dict
         rows.append([
-            t.id, t.name, t.respondent.name if t.respondent else "", t.workplace.name if t.workplace else "",
+            t.id, t.name, t.respondent.name if t.respondent else "", _own_wp(t),
             t.purpose, t.output, "・".join(t.output_users_list), t.output_users_note,
             "・".join(t.inputs_list), t.inputs_note, t.prev_task, t.next_task,
             t.actors, t.info_from,
@@ -11165,13 +11065,11 @@ TEMPLATES = {
 {% endblock %}
 ''',
     'admin/intake.html': r'''{% extends "base.html" %}
+{% from "ui/_macros.html" import crumbs %}
 {% block title %}AI の聞き取りの設定{% endblock %}
 {% macro rule_input(key, label, col='col-6 col-md-3 col-xl-2', type='number', max=none) %}<div class="{{ col }}"><label class="form-label small mb-0" for="iq-{{ key }}">{{ label }}</label><input type="{{ type }}" class="form-control form-control-sm" id="iq-{{ key }}"{% if max %} maxlength="{{ max }}"{% endif %}></div>{% endmacro %}
 {% block content %}
-<nav aria-label="breadcrumb"><ol class="breadcrumb small mb-2">
-  <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">{{ C.tab('admin') }}</a></li>
-  <li class="breadcrumb-item active">AI の聞き取りの設定</li>
-</ol></nav>
+{{ crumbs(url_for('admin.index'), C.tab('admin'), 'AI の聞き取りの設定') }}
 <h2 class="mb-3">AI の聞き取りの設定{{ C.tip("「自動化したい業務を登録」で AI が本人に聞くときの、項目・順番・聞き方・ルール・道具を決めます。保存するとすぐ効きます（再起動は不要）。ここで変えられないのは、1回に1問だけ聞くこと、答えの形（JSON と state）、推測で手順を作らないこと、返事に氏名を書かないこと、「分からない」を unknowns に入れて先へ進むことです。") }}</h2>
 <div id="iq-app">
   <div class="card mb-3"><div class="card-body">
@@ -11353,12 +11251,10 @@ TEMPLATES = {
 {% endblock %}
 ''',
     'admin/purpose.html': r'''{% extends "base.html" %}
+{% from "ui/_macros.html" import crumbs %}
 {% block title %}{{ C.tab('purpose') }}の編集{% endblock %}
 {% block content %}
-<nav aria-label="breadcrumb"><ol class="breadcrumb small mb-2">
-  <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">{{ C.tab('admin') }}</a></li>
-  <li class="breadcrumb-item active">{{ C.tab('purpose') }}</li>
-</ol></nav>
+{{ crumbs(url_for('admin.index'), C.tab('admin'), C.tab('purpose')) }}
 <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
   <h2 class="mb-0 me-auto">{{ C.tab('purpose') }}{{ C.tip("ログインなしで見られる「活動目的」のページの文を変えます。保存するとすぐ変わります。空にした章・リンク・メッセージは出しません。") }}</h2>
   <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('main.purpose') }}" target="_blank" rel="noopener"><i class="bi bi-box-arrow-up-right"></i> ページを開く</a>
@@ -11442,6 +11338,7 @@ TEMPLATES = {
 {% if not public %}<a class="btn btn-sm btn-outline-primary" href="{{ url_for('cases.detail', task_id=task.id) }}" target="_blank" rel="noopener"><i class="bi bi-box-arrow-up-right"></i> 案件詳細を開く</a>{% endif %}
 ''',
     'admin/screen.html': r'''{% extends "base.html" %}
+{% from "ui/_macros.html" import crumbs %}
 {% block title %}画面の文言とタブ{% endblock %}
 {% macro tab_rows(rows, group) %}
 <ol class="list-group list-group-numbered sc-tabs" data-group="{{ group }}">
@@ -11461,10 +11358,7 @@ TEMPLATES = {
 </ol>
 {% endmacro %}
 {% block content %}
-<nav aria-label="breadcrumb"><ol class="breadcrumb">
-  <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">{{ C.tab('admin') }}</a></li>
-  <li class="breadcrumb-item active">画面の文言とタブ</li>
-</ol></nav>
+{{ crumbs(url_for('admin.index'), C.tab('admin'), '画面の文言とタブ', 'breadcrumb') }}
 <h2 class="mb-3">画面の文言とタブ{{ C.tip("ヘッダーのタブの名前と並び、「自動化したい業務を登録」の入口の文言を変えます。空の欄は最初の名前（薄い字）のままです。保存するとすぐ全員の画面に出ます。") }}</h2>
 <form method="post">
   <div class="row g-3 mb-3">
@@ -11509,12 +11403,10 @@ document.addEventListener("click", function (e) {
 {% endblock %}
 ''',
     'admin/dashboard.html': r'''{% extends "base.html" %}
+{% from "ui/_macros.html" import crumbs %}
 {% block title %}利用者向けダッシュボード{% endblock %}
 {% block content %}
-<nav aria-label="breadcrumb"><ol class="breadcrumb">
-  <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">{{ C.tab('admin') }}</a></li>
-  <li class="breadcrumb-item active">利用者向けダッシュボード</li>
-</ol></nav>
+{{ crumbs(url_for('admin.index'), C.tab('admin'), '利用者向けダッシュボード', 'breadcrumb') }}
 <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
   <h2 class="mb-0">利用者向けダッシュボード{{ C.tip("ログインしていない人のナビに出る「ダッシュボード」に、どの項目を出すかを選びます。管理者のダッシュボードには、いつも全部の項目と「次のアクション」が出ます。1つも選ばないと、利用者のナビに「ダッシュボード」は出ません。") }}</h2>
   <a class="btn btn-sm btn-outline-secondary" href="{{ url_for('main.public_dashboard') }}" target="_blank" rel="noopener"><i class="bi bi-box-arrow-up-right"></i> 利用者向けを開く</a>
@@ -11537,12 +11429,10 @@ document.addEventListener("click", function (e) {
 {% endblock %}
 ''',
     'admin/mail.html': r'''{% extends "base.html" %}
+{% from "ui/_macros.html" import crumbs %}
 {% block title %}メール設定{% endblock %}
 {% block content %}
-<nav aria-label="breadcrumb"><ol class="breadcrumb small mb-2">
-  <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">{{ C.tab('admin') }}</a></li>
-  <li class="breadcrumb-item active">メール設定</li>
-</ol></nav>
+{{ crumbs(url_for('admin.index'), C.tab('admin'), 'メール設定') }}
 <h2 class="mb-3">メール設定{{ C.tip("「手順書を送り登録」で送られた手順書を、推進メンバーへメールで届けます。config.py の SMTP_〜・MAIL_〜 が初期値で、ここで保存した値が優先されます。保存するとすぐ効きます（再起動は不要）。") }}</h2>
 <p class="mb-3{% if problems %} text-danger{% endif %}" id="mail-status">{{ status }}</p>
 <form method="post" action="{{ url_for('admin.save_mail') }}" autocomplete="off">
@@ -11609,6 +11499,7 @@ document.addEventListener("click", function (e) {
 {% endblock %}
 ''',
     'admin/map_vocab.html': r'''{% extends "base.html" %}
+{% from "ui/_macros.html" import crumbs %}
 {% block title %}業務マップの区分{% endblock %}
 {% macro vocab_card(group, title, tip, columns, add_label) -%}
 <div class="card mb-3 mv-card"><div class="card-body">
@@ -11618,10 +11509,7 @@ document.addEventListener("click", function (e) {
   </div></div>
 {%- endmacro %}
 {% block content %}
-<nav aria-label="breadcrumb"><ol class="breadcrumb small mb-2">
-  <li class="breadcrumb-item"><a href="{{ url_for('admin.index') }}">{{ C.tab('admin') }}</a></li>
-  <li class="breadcrumb-item active">業務マップの区分</li>
-</ol></nav>
+{{ crumbs(url_for('admin.index'), C.tab('admin'), '業務マップの区分') }}
 <h2 class="mb-3">業務マップの区分{{ C.tip("業務マップは「作業」「情報」の箱と、「仕事の流れ」「情報の流れ」の線だけで描きます。ここでは、作業のだれ・情報の媒体・情報の流れの方法・仕事の流れの引き継ぎ方の区分と、名前から見分けるための語を決めます。業務マップ・案件の流れ図・聞き取り中の図・編集画面の判定がそろって変わります（編集画面で手で選んだものは残ります）。\n判定に使う語は「、」で区切ります。英字の語は単語として見分け、全角の英数字は半角とみなします。「～課」のように「～」で始めると語尾だけで見分けます（後ろが文末・かっこ・ひらがなのとき）。「除く語」の部分は判定に使いません（例: Word の除く語に「パスワード」）。上から順に見て、最初に当てはまった区分になります（▲▼で順番を変えられます）。「組み込み」の行は判定と書き戻しに使うため消せませんが、名前や語は変えられます。") }}</h2>
 <div id="mv-app">
   {{ vocab_card('actors', '作業のだれ（担い手）', "作業の箱に付く「だれがやるか」。渡す相手・前後の作業の担い手を名前から見分けます。氏名は出さず、Gr・役割・役職・部署で表します。先にGr・役割マスタの名前で判定し、当たらなければここの語で判定します。「利用者の区分」は、業務データへ反映するときの利用者（職場内・上司・他部署・顧客・社外）です。", ['利用者の区分'], '区分を追加') }}
@@ -11790,6 +11678,14 @@ document.addEventListener("click", function (e) {
 ''',
     'admin/index.html': r'''{% extends "base.html" %}
 {% block title %}{{ C.tab('admin') }}{% endblock %}
+{# 管理の一覧のカード1枚分（見出しと ⓘ、ボタン1つ。note を渡すと、見出しの下に1行添える） #}
+{% macro link_card(title, tip, href, icon, label, note=none) -%}
+<div class="card mb-3"><div class="card-body">
+      <h5 class="card-title">{{ title }}{{ C.tip(tip) }}</h5>
+      {% if note is not none %}<p class="small mb-2">{{ note }}</p>
+      {% endif %}<a class="btn btn-sm btn-outline-primary" href="{{ href }}"><i class="bi {{ icon }}"></i> {{ label }}</a>
+    </div></div>
+{%- endmacro %}
 {% block content %}
 <h2 class="mb-3">{{ C.tab('admin') }}</h2>
 
@@ -11807,20 +11703,11 @@ document.addEventListener("click", function (e) {
       <button class="btn btn-primary btn-sm">保存</button>
     </div></form>
 
-    <div class="card mb-3"><div class="card-body">
-      <h5 class="card-title">活動目的{{ C.tip("ナビの一番左「活動目的」のページの見出し・目指す姿・やること・リンク・一番下のメッセージを変えます。保存するとすぐ変わります。") }}</h5>
-      <a class="btn btn-sm btn-outline-primary" href="{{ url_for('admin.purpose_page') }}"><i class="bi bi-flag"></i> 活動目的を編集</a>
-    </div></div>
+    {{ link_card("活動目的", "ナビの一番左「活動目的」のページの見出し・目指す姿・やること・リンク・一番下のメッセージを変えます。保存するとすぐ変わります。", url_for('admin.purpose_page'), "bi-flag", "活動目的を編集") }}
 
-    <div class="card mb-3"><div class="card-body">
-      <h5 class="card-title">画面の文言とタブ{{ C.tip("ヘッダーのタブの名前と並び、「自動化したい業務を登録」の入口の2つのボタンの文言を変えます。") }}</h5>
-      <a class="btn btn-sm btn-outline-primary" href="{{ url_for('admin.screen_page') }}"><i class="bi bi-input-cursor-text"></i> タブと文言を編集</a>
-    </div></div>
+    {{ link_card("画面の文言とタブ", "ヘッダーのタブの名前と並び、「自動化したい業務を登録」の入口の2つのボタンの文言を変えます。", url_for('admin.screen_page'), "bi-input-cursor-text", "タブと文言を編集") }}
 
-    <div class="card mb-3"><div class="card-body">
-      <h5 class="card-title">利用者向けダッシュボード{{ C.tip("ログインしていない人に見せるダッシュボードに、どの項目を出すかを選びます。") }}</h5>
-      <a class="btn btn-sm btn-outline-primary" href="{{ url_for('admin.public_dashboard_page') }}"><i class="bi bi-speedometer2"></i> 表示する項目を選ぶ</a>
-    </div></div>
+    {{ link_card("利用者向けダッシュボード", "ログインしていない人に見せるダッシュボードに、どの項目を出すかを選びます。", url_for('admin.public_dashboard_page'), "bi-speedometer2", "表示する項目を選ぶ") }}
 
     <div class="card mb-3"><div class="card-body">
       <h5 class="card-title">ログインとユーザーIDの照会</h5>
@@ -11828,16 +11715,9 @@ document.addEventListener("click", function (e) {
       <p class="small mb-0">{{ ldap_status }}</p>
     </div></div>
 
-    <div class="card mb-3"><div class="card-body">
-      <h5 class="card-title">メール（手順書の送り先）{{ C.tip("「手順書を送り登録」で送られた手順書を、推進メンバーへメールで届けます。") }}</h5>
-      <p class="small mb-2">{{ mail_status }}</p>
-      <a class="btn btn-sm btn-outline-primary" href="{{ url_for('admin.mail_page') }}"><i class="bi bi-envelope"></i> メール設定</a>
-    </div></div>
+    {{ link_card("メール（手順書の送り先）", "「手順書を送り登録」で送られた手順書を、推進メンバーへメールで届けます。", url_for('admin.mail_page'), "bi-envelope", "メール設定", mail_status) }}
 
-    <div class="card mb-3"><div class="card-body">
-      <h5 class="card-title">業務マップの区分{{ C.tip("業務マップの「作業」「情報」「仕事の流れ」「情報の流れ」に付く区分（だれ・媒体・方法・引き継ぎ方）と、名前から見分けるための語を決めます。") }}</h5>
-      <a class="btn btn-sm btn-outline-primary" href="{{ url_for('admin.map_vocab_page') }}"><i class="bi bi-diagram-3"></i> 業務マップの区分を設定</a>
-    </div></div>
+    {{ link_card("業務マップの区分", "業務マップの「作業」「情報」「仕事の流れ」「情報の流れ」に付く区分（だれ・媒体・方法・引き継ぎ方）と、名前から見分けるための語を決めます。", url_for('admin.map_vocab_page'), "bi-diagram-3", "業務マップの区分を設定") }}
 
     <div class="card mb-3"><div class="card-body">
       <h5 class="card-title">月次アンケート{{ C.tip("毎月の設問を編集します。") }}</h5>
@@ -11846,10 +11726,7 @@ document.addEventListener("click", function (e) {
       </div>
     </div></div>
 
-    <div class="card mb-3"><div class="card-body">
-      <h5 class="card-title">AI の聞き取り（自動化したい業務を登録）{{ C.tip("AI が本人に聞く項目・順番・聞き方・ルール・使う道具を決めます。保存するとすぐ効きます。") }}</h5>
-      <a class="btn btn-sm btn-outline-primary" href="{{ url_for('admin.intake_page') }}"><i class="bi bi-chat-dots"></i> 聞き取りの設定</a>
-    </div></div>
+    {{ link_card("AI の聞き取り（自動化したい業務を登録）", "AI が本人に聞く項目・順番・聞き方・ルール・使う道具を決めます。保存するとすぐ効きます。", url_for('admin.intake_page'), "bi-chat-dots", "聞き取りの設定") }}
 
     <form method="post" action="{{ url_for('admin.save_ai_settings') }}" class="card mb-3" autocomplete="off"><div class="card-body">
       <h5 class="card-title">AI連携（ChatGPT API）{{ C.tip("空欄のままなら AI は使わず、ルールベースで同じ形式の分析をします（既定の URL やモデル名はありません）。保存すればすぐ反映され、再起動は不要です。temperature / top_p は送りません。") }}</h5>
@@ -11949,7 +11826,6 @@ document.addEventListener("click", function (e) {
       <span class="navbar-toggler-icon"></span>
     </button>
     <div class="collapse navbar-collapse" id="nav">
-      {% set bp = request.blueprint %}
       <ul class="navbar-nav me-auto">
         {# タブの名前と並びは 管理 →「画面の文言とタブ」で変える（C.nav_tabs） #}
         {% for t in C.nav_tabs(False) %}<li class="nav-item"><a class="nav-link {% if t.active %}active{% endif %}" href="{{ t.href }}">{{ t.label }}</a></li>
@@ -12048,13 +11924,12 @@ document.addEventListener("click", function (e) {
 {% endblock %}
 {% block scripts %}
 <script type="application/json" id="fe-kinds">{{ kinds_json|safe }}</script>
-<script src="https://cdn.jsdelivr.net/npm/dagre@0.8.5/dist/dagre.min.js"></script>
+<script src="{{ C.DAGRE_JS }}"></script>
 <script src="{{ url_for('static', filename='flowedit.js') }}"></script>
 {% endblock %}
 ''',
     'bizmap/index.html': r'''{% extends "base.html" %}
-{% from "flow/_macros.html" import zoom_toolbar, flow_canvas %}
-{% from "flow/_macros.html" import fe_stage with context %}
+{% from "flow/_macros.html" import zoom_toolbar, flow_canvas, fe_stage with context %}
 {% block title %}{{ C.tab('bizmap' if public else 'admin_bizmap') }}{% endblock %}
 {% macro same_form(action, kind, a='', b='', task_id='', label='', cls='btn-outline-primary') -%}
 <form method="post" action="{{ url_for('bizmap.same') }}" class="d-inline">
@@ -12349,14 +12224,12 @@ document.addEventListener("click", function (e) {
 {% endmacro %}
 ''',
     'board/detail.html': r'''{% extends "base.html" %}
+{% from "ui/_macros.html" import crumbs %}
 {% from "flow/_macros.html" import zoom_toolbar, flow_canvas %}
 {% from "board/_macros.html" import stepper with context %}
 {% block title %}{{ task.name }}{% endblock %}
 {% block content %}
-<nav aria-label="breadcrumb"><ol class="breadcrumb small mb-2">
-  <li class="breadcrumb-item"><a href="{{ url_for('board.index') }}">{{ C.tab('board') }}</a></li>
-  <li class="breadcrumb-item active">{{ task.name }}</li>
-</ol></nav>
+{{ crumbs(url_for('board.index'), C.tab('board'), task.name) }}
 
 <div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-3">
   <div>
@@ -12496,14 +12369,12 @@ document.addEventListener("click", function (e) {
 {% endblock %}
 ''',
     'cases/detail.html': r'''{% extends "base.html" %}
+{% from "ui/_macros.html" import crumbs %}
 {% from "flow/_macros.html" import zoom_toolbar, flow_canvas %}
 {% from "board/_macros.html" import stepper with context %}
 {% block title %}{{ task.name }}{% endblock %}
 {% block content %}
-<nav aria-label="breadcrumb"><ol class="breadcrumb small mb-2">
-  <li class="breadcrumb-item"><a href="{{ url_for('cases.index') }}">{{ C.tab('cases') }}</a></li>
-  <li class="breadcrumb-item active">{{ task.name }}</li>
-</ol></nav>
+{{ crumbs(url_for('cases.index'), C.tab('cases'), task.name) }}
 
 <div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-3">
   <div>
@@ -12689,9 +12560,14 @@ document.addEventListener("click", function (e) {
       {% macro checks(name, pre, options, selected) %}<input type="hidden" name="{{ name }}" value="">
           {% for v in options %}<div class="form-check form-check-inline small mb-0"><input class="form-check-input" type="checkbox" name="{{ name }}" value="{{ v }}" id="f-{{ pre }}-{{ loop.index }}" {% if v in selected %}checked{% endif %}><label class="form-check-label" for="f-{{ pre }}-{{ loop.index }}">{{ v }}</label></div>{% endfor %}{% endmacro %}
       {% macro need(label) %}{% if label in task.unknown_required %} <span class="badge text-bg-warning">不明</span>{% elif label in missing %} <span class="badge text-bg-warning">未入力</span>{% endif %}{% endmacro %}
-      {% macro text_field(col, key, label, ph='') %}<div class="{{ col }}">
-          <label class="form-label small mb-0" for="f-{{ key }}">{{ label }}</label>
+      {% macro text_field(col, key, label, ph='', req='') %}<div class="{{ col }}">
+          <label class="form-label small mb-0" for="f-{{ key }}">{{ label }}{% if req %}{{ need(req) }}{% endif %}</label>
           <input type="text" name="{{ key }}" id="f-{{ key }}" class="form-control form-control-sm" value="{{ task[key] or '' }}" maxlength="500"{% if ph %} placeholder="{{ ph }}"{% endif %}>
+        </div>{% endmacro %}
+      {% macro check_field(key, pre, label, options, selected, req='', note_ph='', note_label='') %}<div class="col-12" id="f-{{ key }}">
+          <div class="form-label small mb-0">{{ label }}{% if req %}{{ need(req) }}{% endif %}</div>
+          {{ checks(key, pre, options, selected) }}{% if note_ph %}
+          <input type="text" name="{{ key }}_note" class="form-control form-control-sm mt-1" value="{{ task[key ~ '_note'] or '' }}" maxlength="500" placeholder="{{ note_ph }}" aria-label="{{ note_label }}">{% endif %}
         </div>{% endmacro %}
       <label class="form-label small mb-1 mt-2" id="case-info"><strong>業務情報</strong></label>{{ C.tip("直すと推定の印が外れます。必須項目が空なら「未入力」が付きます。\n頻度・1回の時間・担当人数を変えると、保存したときに月間時間を計算し直します。") }}
       <div class="row g-2 mb-2">
@@ -12699,20 +12575,9 @@ document.addEventListener("click", function (e) {
           <label class="form-label small mb-0" for="f-purpose">目的（なぜやるのか・誰が何に使うか）{{ need('目的') }}</label>
           <textarea name="purpose" id="f-purpose" class="form-control form-control-sm" rows="2" maxlength="500">{{ task.purpose or '' }}</textarea>
         </div>
-        <div class="col-12">
-          <label class="form-label small mb-0" for="f-output">アウトプット（最終的にできるもの）{{ need('アウトプット') }}</label>
-          <input type="text" name="output" id="f-output" class="form-control form-control-sm" value="{{ task.output or '' }}" maxlength="500">
-        </div>
-        <div class="col-12" id="f-output_users">
-          <div class="form-label small mb-0">利用者{{ need('利用者') }}</div>
-          {{ checks('output_users', 'ou', C.OUTPUT_USERS, task.output_users_list) }}
-          <input type="text" name="output_users_note" class="form-control form-control-sm mt-1" value="{{ task.output_users_note or '' }}" maxlength="500" placeholder="渡す相手のGr・役割・部署・役職・氏名（「、」区切り。氏名は業務マップと流れ図だけに出ます）" aria-label="利用者の補足">
-        </div>
-        <div class="col-12" id="f-inputs">
-          <div class="form-label small mb-0">入力元（情報のもと）{{ need('入力元') }}</div>
-          {{ checks('inputs', 'in', C.INPUT_SOURCES, task.inputs_list) }}
-          <input type="text" name="inputs_note" class="form-control form-control-sm mt-1" value="{{ task.inputs_note or '' }}" maxlength="500" placeholder="具体的なシステム名・ファイル名・帳票名（「、」区切り）" aria-label="入力元の補足">
-        </div>
+        {{ text_field('col-12', 'output', 'アウトプット（最終的にできるもの）', req='アウトプット') }}
+        {{ check_field('output_users', 'ou', '利用者', C.OUTPUT_USERS, task.output_users_list, '利用者', '渡す相手のGr・役割・部署・役職・氏名（「、」区切り。氏名は業務マップと流れ図だけに出ます）', '利用者の補足') }}
+        {{ check_field('inputs', 'in', '入力元（情報のもと）', C.INPUT_SOURCES, task.inputs_list, '入力元', '具体的なシステム名・ファイル名・帳票名（「、」区切り）', '入力元の補足') }}
         <div class="col-12">
           <label class="form-label small mb-0" for="f-frequency">頻度{{ need('頻度') }}</label>
           <select name="frequency" id="f-frequency" class="form-select form-select-sm">
@@ -12736,19 +12601,9 @@ document.addEventListener("click", function (e) {
         {{ text_field('col-6', 'next_task', '後の業務') }}
         {{ text_field('col-12', 'actors', '関わる人・部署（「、」区切り。氏名は業務マップと流れ図だけに出ます）', '例：課長、生産管理課') }}
         {{ text_field('col-12', 'info_from', '情報の受け取り元（「、」区切り）', '例：生産管理システム、課長') }}
-        <div class="col-12" id="f-tools">
-          <div class="form-label small mb-0">使用ツール</div>
-          {{ checks('tools', 'tl', C.TOOLS, task.tools_list) }}
-        </div>
-        <div class="col-12" id="f-nature">
-          <div class="form-label small mb-0">作業の性質</div>
-          {{ checks('nature', 'na', C.NATURES, task.nature_list) }}
-        </div>
-        <div class="col-12" id="f-pains">
-          <div class="form-label small mb-0">困りごと</div>
-          {{ checks('pains', 'pa', C.PAINS, task.pains_list) }}
-          <input type="text" name="pains_note" class="form-control form-control-sm mt-1" value="{{ task.pains_note or '' }}" maxlength="500" placeholder="本人の言葉（補足）" aria-label="困りごとの補足">
-        </div>
+        {{ check_field('tools', 'tl', '使用ツール', C.TOOLS, task.tools_list) }}
+        {{ check_field('nature', 'na', '作業の性質', C.NATURES, task.nature_list) }}
+        {{ check_field('pains', 'pa', '困りごと', C.PAINS, task.pains_list, note_ph='本人の言葉（補足）', note_label='困りごとの補足') }}
       </div>
 
       <label class="form-label small mb-1 mt-2"><strong>標準手順</strong>（自動化は最後）</label>
@@ -13176,12 +13031,10 @@ document.addEventListener("click", function (e) {
 {% endblock %}
 ''',
     'monthly/admin.html': r'''{% extends "base.html" %}
+{% from "ui/_macros.html" import crumbs %}
 {% block title %}{{ C.tab('monthly') }}の設問{% endblock %}
 {% block content %}
-<nav aria-label="breadcrumb"><ol class="breadcrumb small mb-2">
-  <li class="breadcrumb-item"><a href="{{ url_for('monthly.results', view='month', period=period) }}">{{ C.tab('results') }}</a></li>
-  <li class="breadcrumb-item active">設問の編集</li>
-</ol></nav>
+{{ crumbs(url_for('monthly.results', view='month', period=period), C.tab('results'), '設問の編集') }}
 <div class="d-flex flex-wrap justify-content-between align-items-end gap-2 mb-3">
   <div>
     <h2 class="mb-0">{{ C.tab('monthly') }}の設問{{ C.tip("月度ごとに設問を決めます。変えられるのは来月以降の月度だけです（今月と過去の月度は、すでに回答した人のデータと対応が取れなくなるため変えられません）。基本設問（鍵マーク）は毎月の推移に使うため、設問の文面と選択肢の表現だけ変えられます（選択肢の数・順番・意味と必須は固定）。") }}</h2>
@@ -14240,6 +14093,15 @@ document.addEventListener("click", function (e) {
 </script>
 {% endblock %}
 ''',
+    'ui/_macros.html': r'''
+{# 画面の上のパンくず（ひとつ上の画面へのリンクと、いまの画面の名前）。管理の各画面・案件の詳細・設問の編集で同じものを使う #}
+{% macro crumbs(href, parent, here, cls='breadcrumb small mb-2') -%}
+<nav aria-label="breadcrumb"><ol class="{{ cls }}">
+  <li class="breadcrumb-item"><a href="{{ href }}">{{ parent }}</a></li>
+  <li class="breadcrumb-item active">{{ here }}</li>
+</ol></nav>
+{%- endmacro %}
+''',
     'stats/_macros.html': r'''
 {% macro pct(v) -%}{% if v is none %}－{% else %}{{ C.fmt_num(v) }}%{% endif %}{%- endmacro %}
 {% macro num(v, digits=0) -%}{{ C.fmt_num(v, digits) }}{%- endmacro %}
@@ -14464,7 +14326,7 @@ document.addEventListener("click", function (e) {
 </script>
 {% if mode != "doc" %}<script src="{{ C.MERMAID_JS }}"></script>
 <script type="application/json" id="fe-kinds">{{ kinds_json|safe }}</script>
-<script src="https://cdn.jsdelivr.net/npm/dagre@0.8.5/dist/dagre.min.js"></script>
+<script src="{{ C.DAGRE_JS }}"></script>
 <script src="{{ url_for('static', filename='flowedit.js') }}"></script>{% endif %}
 <script src="{{ url_for('static', filename='survey.js') }}"></script>
 {% endblock %}
@@ -14808,7 +14670,7 @@ document.addEventListener("DOMContentLoaded", function () {
   if (document.querySelector("[data-celebrate]")) setTimeout(window.uiCelebrate, 300);
 })();
 ''',
-    'flowedit.js': r'''// 業務マップ 編集エディタ
+    'flowedit.js': r'''// 流れ図の部品: 業務マップの編集エディタ。聞き取りの流れ図（data-host="intake"）と業務マップのスイムレーン（data-host="map"）にも載せる
 (function () {
   var app = document.getElementById("fe-app");
   if (!app) return;
@@ -15220,19 +15082,15 @@ document.addEventListener("DOMContentLoaded", function () {
     if (!layer) return;
     layer.innerHTML = "";
     frameBoxes = [];
+    var rects = frameRects(G.nodes.filter(function (n) { return !hiddenNode(n); }));
     Object.keys(frames).forEach(function (key) {
-      var box = null;
-      G.nodes.forEach(function (n) {
-        var b = n.group === key && !hiddenNode(n) ? bounds(n.id) : null;
-        if (!b) return;
-        box = { l: Math.min(box ? box.l : Infinity, n.x), t: Math.min(box ? box.t : Infinity, n.y), r: Math.max(box ? box.r : -Infinity, n.x + b.w), b: Math.max(box ? box.b : -Infinity, n.y + b.h) };
-      });
-      if (!box) return;
-      var x = box.l - FRAME_PAD, y = box.t - FRAME_TOP;
-      frameBoxes.push({ x: x, y: y, w: box.r - box.l + FRAME_PAD * 2, h: box.b - box.t + FRAME_TOP + FRAME_PAD });
-      layer.appendChild(svgEl("rect", { x: x, y: y, width: box.r - box.l + FRAME_PAD * 2, height: box.b - box.t + FRAME_TOP + FRAME_PAD, rx: 10, "class": "fe-frame" }));
-      var t = svgEl("text", { x: x + 10, y: y + 18, "class": "fe-frame-title" });
-      var mark = frames[key].icon ? iconGlyph(frames[key].icon) : "";
+      var f = rects[key];
+      if (!f) return;
+      var box = { x: f.l, y: f.t, w: f.r - f.l, h: f.b - f.t };
+      frameBoxes.push(box);
+      layer.appendChild(svgEl("rect", { x: box.x, y: box.y, width: box.w, height: box.h, rx: 10, "class": "fe-frame" }));
+      var t = svgEl("text", { x: box.x + 10, y: box.y + 18, "class": "fe-frame-title" });
+      var mark = iconGlyph(frames[key].icon);
       if (mark) tspan(t, { "class": "fe-frame-icon" }, mark);
       tspan(t, mark ? { dx: 4 } : {}, frames[key].title || "");
       layer.appendChild(t);
@@ -15242,6 +15100,7 @@ document.addEventListener("DOMContentLoaded", function () {
   var drawnEnds = {};  // 線の id → いま描いている線の両はし（選んだ線の ● を、描いた線のはしに出す）
   var MAP_NOTE_SPAN = 150;  // 業務マップの閲覧で、線に受け取るものまで書く線の長さ（これより短い線は渡し方だけ）
   var edgeMarks = {};  // 線の id → 付ける印（class）。業務マップの閲覧で、押した業務の流れを点滅させる（描き直しても残す）
+  function edgeClass(id) { return "fe-edge-group" + (id === selectedEdge ? " fe-edge-selected" : "") + (edgeMarks[id] ? " " + edgeMarks[id] : ""); }  // 線の g の class（選んだ線と、付けた印）
   function drawEdges() {
     drawLanes();
     drawFrames();
@@ -15251,13 +15110,13 @@ document.addEventListener("DOMContentLoaded", function () {
     if (topLayer) topLayer.innerHTML = "";
     G.edges.forEach(function (e) {
       if (hiddenEdge(e) || (merged && merged.hide[e.id])) return;
-      var tail = (merged && merged.tail[e.id]) || tailOf(e);
-      var p = endpoints(tail, headOf(e));
+      var tail = (merged && merged.tail[e.id]) || tailOf(e), head = headOf(e);
+      var p = endpoints(tail, head);
       if (!p) return;
-      var c = (lanes && laneRoute(tail, headOf(e), rects, seq++)) || curve(p);
+      var plain = curve(p), c = (lanes && laneRoute(tail, head, plain, rects, seq++)) || plain;
       drawnEnds[e.id] = c.ends;
       var type = e.type === "work" ? "work" : "info";
-      var g = svgEl("g", { "class": "fe-edge-group" + (e.id === selectedEdge ? " fe-edge-selected" : "") + (edgeMarks[e.id] ? " " + edgeMarks[e.id] : ""), "data-id": e.id });
+      var g = svgEl("g", { "class": edgeClass(e.id), "data-id": e.id });
       var hit = svgEl("path", { d: c.d, "class": "fe-hit" });
       var path = svgEl("path", { d: c.d, "class": "fe-edge fe-type-" + type + (e.inferred ? " fe-inferred" : "") + (e.source === "manual" ? " fe-src-manual" : "") });
       path.setAttribute("marker-end", "url(#fe-arrow-" + type + ")");
@@ -15272,7 +15131,7 @@ document.addEventListener("DOMContentLoaded", function () {
           else { var near = c.at(0.8); lx = near[0]; ly = near[1] - 4; }
         }
         var t = svgEl("text", { x: lx, y: ly, "class": "fe-edge-label", "text-anchor": "middle" });
-        var mr = edgeMethodRow(e), glyph = mr && mr.icon ? iconGlyph(mr.icon) : "", gc = e.method_guess ? "fe-edge-guess" : "";
+        var mr = edgeMethodRow(e), glyph = mr ? iconGlyph(mr.icon) : "", gc = e.method_guess ? "fe-edge-guess" : "";
         if (mr) {
           // スイムレーンは列のあいだが狭いので、渡し方だけを書く（何を渡すかは、手順の箱とできるものの箱で分かる）
           var before = lanes ? "" : lab.slice(0, lab.length - mr.label.length), name = lanes ? mr.label.replace(/（[^）]*）$/, "") : mr.label;
@@ -15859,21 +15718,15 @@ document.addEventListener("DOMContentLoaded", function () {
     drawEdges();
   }
 
+  // 図の全体を欄に収める（業務マップの編集だけ。画面に載せたときは hostFit）
   function fitView() {
-    if (!G.nodes.length) return;
-    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    G.nodes.forEach(function (n) {
-      var b = bounds(n.id);
-      if (!b) return;
-      minX = Math.min(minX, n.x); minY = Math.min(minY, n.y);
-      maxX = Math.max(maxX, n.x + b.w); maxY = Math.max(maxY, n.y + b.h);
-    });
+    var ext = extent();
+    if (!ext) return;
     var cw = els.container.clientWidth, ch = els.container.clientHeight;
-    var bw = Math.max(1, maxX - minX), bh = Math.max(1, maxY - minY);
-    var z = Math.min(1.2, Math.max(0.2, Math.min((cw - 60) / bw, (ch - 60) / bh)));
+    var z = Math.min(1.2, Math.max(0.2, Math.min((cw - 60) / ext.w, (ch - 60) / ext.h)));
     view.zoom = z;
-    view.x = (cw - bw * z) / 2 - minX * z;
-    view.y = (ch - bh * z) / 2 - minY * z;
+    view.x = (cw - ext.w * z) / 2 - ext.x * z;
+    view.y = (ch - ext.h * z) / 2 - ext.y * z;
     applyView();
   }
 
@@ -16284,7 +16137,7 @@ document.addEventListener("DOMContentLoaded", function () {
   onClick("fe-restore", restoreHidden);
   onClick("fe-reset", resetAuto);
 
-  // ---------- 聞き取りの画面に載せたとき: 欄の幅に収めて大きく出し、図は画面（host）から受け取る ----------
+  // ---------- 画面に載せたとき（聞き取り・業務マップの閲覧）: 欄の幅に収めて大きく出し、図は画面（host）から受け取る ----------
   var HOST_MAX_ZOOM = 1.35, HOST_MIN_H = 300, hostDir = "";
   // 箱と置き場所の枠をすべて入れた範囲
   function extent() {
@@ -16356,14 +16209,11 @@ document.addEventListener("DOMContentLoaded", function () {
         var s = bounds(n.id) || { w: 120, h: 40 };
         if (n.step) { n.x = sx; n.y = 0; sx += s.w + 60; } else { n.x = ox; n.y = 150; ox += s.w + 30; }
       });
-      updateNodePositions();
-      drawEdges();
-      hostFit();
-      return;
+    } else {
+      var dir = !tb ? "LR" : !lr ? "TB" : (hostDir && Math.max(lr.scale, tb.scale) < Math.min(lr.scale, tb.scale) * 1.15) ? hostDir : (tb.scale > lr.scale * 1.08 ? "TB" : "LR");
+      hostDir = dir;
+      G.nodes.forEach(function (n, i) { n.x = tried[dir].at[i][0]; n.y = tried[dir].at[i][1]; });
     }
-    var dir = !tb ? "LR" : !lr ? "TB" : (hostDir && Math.max(lr.scale, tb.scale) < Math.min(lr.scale, tb.scale) * 1.15) ? hostDir : (tb.scale > lr.scale * 1.08 ? "TB" : "LR");
-    hostDir = dir;
-    G.nodes.forEach(function (n, i) { n.x = tried[dir].at[i][0]; n.y = tried[dir].at[i][1]; });
     updateNodePositions();
     drawEdges();
     hostFit();
@@ -16376,7 +16226,15 @@ document.addEventListener("DOMContentLoaded", function () {
       return !!b && n.x < m.x + b.w + 16 && n.x + s.w + 16 > m.x && n.y < m.y + b.h + 14 && n.y + s.h + 14 > m.y;
     });
   }
-  // もう置いてある箱から、置き場所の枠の範囲を出す（これから置く箱は入れない）
+  // id の箱と線でつながっている、もう置いてある箱（線の並びで、はじめの1つ）。after: その箱から id の箱へ向かう線か
+  function linkedPlaced(id, placed) {
+    for (var i = 0; i < G.edges.length; i++) {
+      var e = G.edges[i], other = e.from === id ? nodeById(e.to) : e.to === id ? nodeById(e.from) : null;
+      if (other && placed.indexOf(other) >= 0) return { node: other, after: e.to === id };
+    }
+    return null;
+  }
+  // 渡した箱から、置き場所の枠の範囲を出す（新しい箱を置くときは、もう置いてある箱だけ。枠を描くときは、出している箱だけ）
   function frameRects(nodes) {
     var out = {};
     nodes.forEach(function (n) {
@@ -16399,13 +16257,9 @@ document.addEventListener("DOMContentLoaded", function () {
       });
     }
     ids.forEach(function (id) {
-      var n = nodeById(id), s = bounds(id) || { w: 120, h: 40 }, near = null, after = true;
+      var n = nodeById(id), s = bounds(id) || { w: 120, h: 40 };
       if (!n) return;
-      G.edges.forEach(function (e) {
-        if (near) return;
-        var other = e.from === id ? nodeById(e.to) : e.to === id ? nodeById(e.from) : null;
-        if (other && placed.indexOf(other) >= 0) { near = other; after = e.to === id; }
-      });
+      var hit = linkedPlaced(id, placed), near = hit && hit.node, after = !hit || hit.after;
       var ext = extent(), b = near ? bounds(near.id) : null, down = hostDir === "TB";
       if (near && b) {
         n.x = down ? near.x : (after ? near.x + b.w + 76 : near.x - s.w - 76);
@@ -16455,7 +16309,7 @@ document.addEventListener("DOMContentLoaded", function () {
     return fresh;
   }
 
-  // ---------- スイムレーン（聞き取りの流れ図）: 人・部署ごとの縦の列に分け、手順を上から下へ並べる ----------
+  // ---------- スイムレーン（聞き取りの流れ図・業務マップの閲覧）: 人・部署（業務マップは Gr・役割）ごとの縦の列に分け、手順（業務）を上から下へ並べる ----------
   // 手順が多くても字が小さくならないように、幅は欄に合わせ（列が多いときは箱を細くして字を折り返す）、縦に伸びるぶんはページのスクロールに任せる。
   // 「レーン」のボタンで、いままでの自由な並びと切り替える（選んだほうを、このブラウザーに覚える）
   var LANE_KEY = "rq-flow-lanes", laneOn = true, laneGeo = null;
@@ -16538,8 +16392,7 @@ document.addEventListener("DOMContentLoaded", function () {
     if (!laneGeo || (!g.moved && Math.abs(e.clientX - g.startX) < 5)) return;
     var layer = document.getElementById("fe-lanes");
     if (!g.ghost || !g.ghost.isConnected) {
-      var src = null;
-      layer.querySelectorAll(".fe-lane-col").forEach(function (el) { if (el.getAttribute("data-key") === g.key) src = el; });
+      var src = layer.querySelector('.fe-lane-col[data-key="' + CSS.escape(g.key) + '"]');
       if (!src) return;
       g.moved = true;
       els.container.classList.add("fe-lane-moving");
@@ -16581,12 +16434,21 @@ document.addEventListener("DOMContentLoaded", function () {
       if (el) { el.style.width = ""; el.style.maxWidth = ""; el.classList.remove("fe-who-off", "fe-ghost"); }
     });
   }
-  function laneSet(n, col) {
+  // 箱を列に入れる（isGhost: 出さない箱にするか）
+  function laneSet(n, col, isGhost) {
     var el = nodeEl(n.id);
     n.w = col.w;
     // 列の見出しに名前があるので、箱の「だれが」は出さない（「そのほか」の列だけ出す）。業務マップでは、見出しと同じ名前のときだけ出さない（Gr・役割の列の箱には、勤務形態・役職を出す）
     n.who_off = MAPVIEW ? normText(n.who) === normText(col.lane.title) : col.lane.kind !== "others";
-    if (el) { el.style.width = col.w + "px"; el.style.maxWidth = "none"; el.classList.toggle("fe-who-off", n.who_off); }
+    n.ghost_on = isGhost;
+    if (el) { el.style.width = col.w + "px"; el.style.maxWidth = "none"; el.classList.toggle("fe-who-off", n.who_off); el.classList.toggle("fe-ghost", isGhost); }
+  }
+  // 出さない箱（依頼・連絡の「渡すもの」）は、作った手順の箱の所に重ねておく（図の範囲を広げない）。作った手順がなければ、x の列のいちばん上
+  function ghostPlace(n, x) {
+    var made = null;
+    G.edges.forEach(function (e) { if (!made && e.to === n.id && nodeById(e.from) && nodeById(e.from).step) made = nodeById(e.from); });
+    n.x = made ? made.x : x;
+    n.y = made ? made.y : LG.edge + LG.head + LG.gap;
   }
   function laneLayout() {
     laneAlias = {};
@@ -16614,12 +16476,7 @@ document.addEventListener("DOMContentLoaded", function () {
     var home = at.me || cols[0];
     function colOf(n) { return at[laneKey(n)] || home; }
     var ghost = laneMerged().ghost;
-    G.nodes.forEach(function (n) {
-      var el = nodeEl(n.id);
-      laneSet(n, colOf(n));
-      n.ghost_on = !!ghost[n.id];
-      if (el) el.classList.toggle("fe-ghost", n.ghost_on);
-    });
+    G.nodes.forEach(function (n) { laneSet(n, colOf(n), !!ghost[n.id]); });
     function size(n) { return bounds(n.id) || { w: colOf(n).w, h: 40 }; }
     // 段: 手順1つが1段。ほかの箱は、つながっている手順のうち一番はじめの段に置く（手順につながっていない箱は、となりの箱と同じ段）
     var steps = G.nodes.filter(function (n) { return rowNo(n); }).sort(function (a, b) { return rowNo(a) - rowNo(b); }), bandOf = {};
@@ -16684,14 +16541,7 @@ document.addEventListener("DOMContentLoaded", function () {
       });
       bottom = Math.max(bottom, cur2 - LG.sub);
     }
-    // 出さない箱は、作った手順の箱の所に重ねておく（図の範囲を広げない）
-    G.nodes.forEach(function (n) {
-      if (!n.ghost_on) return;
-      var made = null;
-      G.edges.forEach(function (e) { if (!made && e.to === n.id && nodeById(e.from) && nodeById(e.from).step) made = nodeById(e.from); });
-      n.x = made ? made.x : home.x;
-      n.y = made ? made.y : top + LG.head + LG.gap;
-    });
+    G.nodes.forEach(function (n) { if (n.ghost_on) ghostPlace(n, home.x); });
     var last = cols[cols.length - 1];
     laneGeo = { cols: cols, bands: bands, top: top, bottom: bottom + LG.pad, right: last.x + last.w + LG.side + LG.edge };
     hostDir = "TB";
@@ -16709,28 +16559,15 @@ document.addEventListener("DOMContentLoaded", function () {
       return;
     }
     ids.forEach(function (id) {
-      var n = nodeById(id), near = null;
+      var n = nodeById(id);
       if (!n) return;
-      var col = colFor(n) || laneGeo.cols[0], el = nodeEl(id);
-      laneSet(n, col);
-      if (ghost[id]) {  // 出さない箱（依頼・連絡の「渡すもの」）は、作った手順の箱の所に重ねておく
-        var made = null;
-        G.edges.forEach(function (e) { if (!made && e.to === id && nodeById(e.from) && nodeById(e.from).step) made = nodeById(e.from); });
-        n.ghost_on = true;
-        if (el) el.classList.add("fe-ghost");
-        n.x = made ? made.x : col.x;
-        n.y = made ? made.y : laneGeo.top + LG.head + LG.gap;
-        return;
-      }
-      var s = bounds(id) || { w: col.w, h: 40 };
-      G.edges.forEach(function (e) {
-        var other = e.from === id ? nodeById(e.to) : e.to === id ? nodeById(e.from) : null;
-        if (!near && other && placed.indexOf(other) >= 0) near = other;
-      });
-      var low = 0;
+      var col = colFor(n) || laneGeo.cols[0];
+      laneSet(n, col, !!ghost[id]);
+      if (ghost[id]) { ghostPlace(n, col.x); return; }  // 出さない箱（依頼・連絡の「渡すもの」）
+      var s = bounds(id) || { w: col.w, h: 40 }, hit = linkedPlaced(id, placed), low = 0;
       placed.forEach(function (m) { var mb = bounds(m.id); if (mb && Math.abs(m.x - col.x) < 12) low = Math.max(low, m.y + mb.h); });
       n.x = col.x;
-      n.y = near ? near.y : (low ? low + LG.gap : laneGeo.top + LG.head + LG.gap);
+      n.y = hit ? hit.node.y : (low ? low + LG.gap : laneGeo.top + LG.head + LG.gap);
       for (var k = 0; k < 80 && overlaps(n, s, placed); k++) n.y += 22;
       placed.push(n);
     });
@@ -16755,7 +16592,7 @@ document.addEventListener("DOMContentLoaded", function () {
       col.appendChild(svgEl("rect", { x: x, y: laneGeo.top, width: w, height: bottom - laneGeo.top, rx: 12, "class": "fe-lane fe-lane-" + kind + tone }));
       var head = col.appendChild(svgEl("rect", { x: x, y: laneGeo.top, width: w, height: LG.head, rx: 12, "class": "fe-lane-head fe-lane-" + kind + tone }));
       if (LANE_SAVE && laneGeo.cols.length > 1) laneGrab(head, c.key);  // 動かせるのは、ログイン中の人だけ
-      var mark = c.lane.icon ? iconGlyph(c.lane.icon) : "", sub = c.lane.sub || "";
+      var mark = iconGlyph(c.lane.icon), sub = c.lane.sub || "";
       var title = svgEl("text", { x: x + w / 2, y: laneGeo.top + (sub ? 18 : 26), "class": "fe-lane-title", "text-anchor": "middle" });
       if (mark) tspan(title, { "class": "fe-frame-icon" }, mark);
       tspan(title, mark ? { dx: 5 } : {}, clip(c.lane.title, Math.floor((w - (mark ? 24 : 8)) / 12.6)));
@@ -16822,14 +16659,13 @@ document.addEventListener("DOMContentLoaded", function () {
     }
     return d + " L " + pts[pts.length - 1][0] + " " + pts[pts.length - 1][1];
   }
-  // 2つ以上はなれた列を結ぶ線が、ほかの箱の上を通るとき: 列と列のあいだ・段と段のあいだ（箱のない通り道）を、かぎ形に通す。通らないなら null（いままでの曲線）
-  function laneRoute(aId, bId, rects, seq) {
+  // 2つ以上はなれた列を結ぶ線が、ほかの箱の上を通るとき: 列と列のあいだ・段と段のあいだ（箱のない通り道）を、かぎ形に通す。通らないなら null（plain: drawEdges で作った、いままでの曲線のまま）
+  function laneRoute(aId, bId, plain, rects, seq) {
     var A = bounds(aId), B = bounds(bId);
-    if (!A || !B) return null;
     var ca = laneColAt(A), cb = laneColAt(B), cols = laneGeo.cols, bands = laneGeo.bands;
     var same = MAPVIEW && ca >= 0 && ca === cb;  // 業務マップ: 同じ列の、あいだに箱をはさんだ線
     if (ca < 0 || cb < 0 || (Math.abs(ca - cb) < 2 && !same) || !bands.length) return null;
-    var plain = curve(link(A, B)), hit = false;
+    var hit = false;
     for (var k = 1; k < 24 && !hit; k++) {
       var pt = plain.at(k / 24);
       hit = rects.some(function (r) { return r.id !== aId && r.id !== bId && pt[0] > r.l && pt[0] < r.r && pt[1] > r.t && pt[1] < r.b; });
@@ -16871,10 +16707,9 @@ document.addEventListener("DOMContentLoaded", function () {
       markEdges: function (ids, cls) {
         edgeMarks = {};
         (ids || []).forEach(function (id) { edgeMarks[id] = cls; });
-        els.edges.querySelectorAll(".fe-edge-group").forEach(function (g) { g.setAttribute("class", "fe-edge-group" + (edgeMarks[g.getAttribute("data-id")] ? " " + edgeMarks[g.getAttribute("data-id")] : "")); });
+        els.edges.querySelectorAll(".fe-edge-group").forEach(function (g) { g.setAttribute("class", edgeClass(g.getAttribute("data-id"))); });
       },
-      fitted: function () { return mapFitted; },
-      close: function () { endGesture(); cancelLink(); closePopovers(); selectOnly(null); }
+      fitted: function () { return mapFitted; }
     };
     return;
   }
@@ -16952,6 +16787,7 @@ document.addEventListener("DOMContentLoaded", function () {
       s.style.setProperty("stroke", PAINT[key][1], "important");
     });
   }
+  function unmarkAll(cls) { nodes().forEach(function (n) { if (n.classList.contains(cls)) mark(n, cls, false); }); }  // 印 cls を、いまの図のすべての箱から外す
 
   // ---------- 押した業務の流れ（その登録から描いた箱と線）を点滅させる ----------
   var FLOWS = {};
@@ -16959,9 +16795,7 @@ document.addEventListener("DOMContentLoaded", function () {
   var flowEdges = [];
   function nodeOf(nid) {
     if (laneOn) return window.FlowEdit.nodeEl(nid);
-    var hit = null;
-    nodes().some(function (n) { var m = (n.id || "").match(/^(?:.*-)?flowchart-(.+)-\d+$/); if (m && m[1] === nid) { hit = n; return true; } return false; });
-    return hit;
+    return nodes().filter(function (n) { var m = (n.id || "").match(/^(?:.*-)?flowchart-(.+)-\d+$/); return !!m && m[1] === nid; })[0] || null;
   }
   function edgesOf(a, b) {
     var head = "L_" + a + "_" + b + "_";
@@ -16970,7 +16804,7 @@ document.addEventListener("DOMContentLoaded", function () {
     });
   }
   function clearFlow() {
-    nodes().forEach(function (n) { if (n.classList.contains("bm-flow")) mark(n, "bm-flow", false); });
+    unmarkAll("bm-flow");
     if (laneOn) window.FlowEdit.markEdges([], "");
     flowEdges.forEach(function (pth) {
       pth.classList.remove("bm-flow-edge");
@@ -17051,7 +16885,7 @@ document.addEventListener("DOMContentLoaded", function () {
   }
   function clearMarks() {
     clearFlow();
-    nodes().forEach(function (n) { ["bm-picked", "bm-mine"].forEach(function (c) { if (n.classList.contains(c)) mark(n, c, false); }); });
+    unmarkAll("bm-picked"); unmarkAll("bm-mine");
     picked = null;
   }
   var switchSeq = 0;
@@ -17099,7 +16933,7 @@ document.addEventListener("DOMContentLoaded", function () {
   if (!input) return;
   var KEY = "bizmap-me";
   function say(text, bad) { msg.textContent = text; msg.className = "small mt-1 " + (bad ? "text-danger" : "text-muted"); }
-  function unmark() { mineIds = null; nodes().forEach(function (n) { if (n.classList.contains("bm-mine")) mark(n, "bm-mine", false); }); }
+  function unmark() { mineIds = null; unmarkAll("bm-mine"); }
   // 点滅させた箱を、画面のまん中の高さに出す（スイムレーンの欄は中でスクロールさせないので、ページだけ動かす）
   function reveal(node) {
     if (!isLaneNode(node)) { node.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" }); return; }
@@ -17457,10 +17291,7 @@ document.addEventListener("DOMContentLoaded", function () {
   margin-top: 0.75rem;
 }
 .flow-canvas::-webkit-scrollbar { display: none; }
-.flow-inner {
-  display: inline-block;
-  padding: 12px;
-}
+.flow-inner { display: inline-block; padding: 12px; -webkit-user-select: none; user-select: none; }
 .flow-inner svg {
   max-width: none !important;
   height: auto;
@@ -17473,14 +17304,13 @@ document.addEventListener("DOMContentLoaded", function () {
 .sc-tab::before { flex: 0 0 auto; }
 .sc-tab-name { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 0.35rem; }
 .sc-move { flex: 0 0 auto; }
-/* 業務マップ: 押した箱（サイドバーに出している業務）と、ユーザーIDで探した自分の業務（点滅） */
-.flow-inner .bm-mine { animation: bm-blink 0.9s ease-in-out infinite; }
+/* 業務マップ: 押した箱（サイドバーに出している業務）と、ユーザーIDで探した自分の業務・押した業務の流れ（点滅） */
+.flow-inner .bm-mine, .flow-inner .bm-flow:not(.bm-picked):not(.bm-mine) { animation: bm-blink 0.9s ease-in-out infinite; }
 /* 色は bizmap.js が箱の形に書く（Mermaid が形に直接 !important で書くため）。ここでは太さだけ。縮小した図でも同じ太さに見せる */
 .flow-inner .bm-mine :is(rect, path, polygon, circle) { stroke-width: 4px !important; vector-effect: non-scaling-stroke; }
 @keyframes bm-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
 .flow-inner .bm-picked :is(rect, path, polygon, circle) { stroke-width: 5px !important; vector-effect: non-scaling-stroke; }
 /* 押した業務の流れ（その登録から描いた箱と線）は青で点滅 */
-.flow-inner .bm-flow:not(.bm-picked):not(.bm-mine) { animation: bm-blink 0.9s ease-in-out infinite; }
 .flow-inner .bm-flow:not(.bm-picked):not(.bm-mine) :is(rect, path, polygon, circle) { stroke-width: 3px !important; vector-effect: non-scaling-stroke; }
 .flow-inner path.bm-flow-edge { stroke-width: 3.5px !important; vector-effect: non-scaling-stroke; animation: bm-blink 0.9s ease-in-out infinite; }
 @media (min-width: 992px) { body.bm-side-open main.container { padding-right: calc(min(440px, 100vw) + clamp(16px, 2.5vw, 40px)); } }
@@ -17560,7 +17390,6 @@ g.frame-title foreignObject > div { background: var(--ui-place); box-shadow: 0 0
 .flow-max-btn { white-space: nowrap; }
 .flow-canvas { cursor: grab; }
 .flow-canvas.is-panning, .flow-canvas.is-panning * { cursor: grabbing !important; }
-.flow-inner { -webkit-user-select: none; user-select: none; }
 .flow-canvas.flow-max { position: fixed; inset: 0; z-index: 1055; display: flex; margin: 0; overflow: auto; border: 0; border-radius: 0; }
 .flow-canvas.flow-max .flow-inner { flex: 0 0 auto; margin: auto; }
 .flow-max-host { animation: none !important; transform: none !important; }
@@ -17631,7 +17460,7 @@ body.flow-max-open { overflow: hidden; }
 .fe-shape-doc { background: transparent; border-color: transparent; box-shadow: none; padding-bottom: 14px; }
 .fe-shape-bg { position: absolute; left: -2px; top: -2px; width: calc(100% + 4px); height: calc(100% + 4px); overflow: visible; pointer-events: none; z-index: -1; filter: drop-shadow(0 2px 2px rgba(60, 44, 28, 0.08)); }
 .fe-shape-bg path { fill: var(--fe-fill, #fff); stroke: var(--fe-stroke, var(--ui-accent)); stroke-width: 2px; vector-effect: non-scaling-stroke; }
-.fe-cls-pending .fe-shape-bg path { stroke-dasharray: 6 3; }
+.fe-cls-pending .fe-shape-bg path, .fe-cls-dupout .fe-shape-bg path { stroke-dasharray: 6 3; }
 .fe-node:hover { box-shadow: 0 4px 10px rgba(60, 44, 28, 0.15); z-index: 5; }
 .fe-node.fe-selected { outline: 3px solid rgba(25, 135, 84, 0.45); outline-offset: 1px; z-index: 6; }
 .fe-node.fe-link-source { outline: 3px solid rgba(246, 173, 85, 0.8); outline-offset: 1px; }
@@ -17727,6 +17556,7 @@ body.flow-max-open { overflow: hidden; }
 .pb-scope-select:focus { outline: none; border-bottom-color: var(--ui-accent); }
 .pb-section { display: flex; align-items: baseline; gap: 0.4rem; font-size: 1.1rem; font-weight: 700; color: var(--ui-text); letter-spacing: -0.02em; margin: 1.75rem 0 0.7rem; }
 .pb-section .pb-link { margin-left: auto; font-weight: 400; letter-spacing: 0; }
+.pb-section .pb-n { color: var(--ui-text-3); font-weight: 600; font-size: 1rem; }
 .pb-row { display: grid; grid-template-columns: 170px minmax(220px, 1fr) minmax(460px, 2.2fr); gap: 1.25rem; align-items: center;
   background: #fff; padding: 1rem 1.25rem; margin-bottom: 0.6rem; box-shadow: var(--ui-shadow); border-radius: var(--ui-radius); }
 .pb-wp { font-weight: 600; font-size: 0.95rem; }
@@ -17744,14 +17574,16 @@ body.flow-max-open { overflow: hidden; }
 .pb-rank { display: inline-flex; align-items: center; justify-content: center; min-width: 1.6rem; height: 1.6rem; margin-right: 0.6rem; padding: 0 0.35rem; border-radius: 999px; background: #f1ede8; color: var(--ui-text-2); font-size: 0.8rem; font-weight: 700; }
 .pb-when { margin-left: 0.75rem; white-space: nowrap; }
 .pb-dim { color: #77716a; white-space: nowrap; font-size: 0.88rem; }
-@media (max-width: 575.98px) { .pb-dim { white-space: normal; } .pb-when { display: inline-block; } }  /* スマホで横にはみ出さない */
 /* タブレット以下: 1列に積む */
 @media (max-width: 991.98px) {
   .pb-row { grid-template-columns: 1fr; gap: 0.6rem; padding: 0.9rem 1rem; }
   .pb-from { display: flex; gap: 0.5rem; align-items: baseline; }
 }
-/* スマホ: 順番待ちの行は縦に積む */
+/* スマホ: 見出しを小さく・横にはみ出さない・順番待ちの行は縦に積む */
 @media (max-width: 575.98px) {
+  .pb-h1 { font-size: 1.6rem; }
+  .pb-dim { white-space: normal; }
+  .pb-when { display: inline-block; }
   .pb-waiting li { flex-direction: column; gap: 0.1rem; }
 }
 /* ============================================================
@@ -17967,12 +17799,6 @@ hr { border-color: var(--ui-line); opacity: 1; }
 .alert-danger { background: var(--ui-red-soft); color: var(--ui-red-text); }
 .alert-secondary { background: #eee9e2; color: #4f4a45; }
 .btn-close:focus { box-shadow: none; }
-
-/* 案件進捗（見出しの強弱） */
-.pb-section .pb-n { color: var(--ui-text-3); font-weight: 600; font-size: 1rem; }
-@media (max-width: 575.98px) {
-  .pb-h1 { font-size: 1.6rem; }
-}
 
 /* ============================================================
    動き（控えめに。OS の「視差効果を減らす」設定では止める）
@@ -18249,7 +18075,6 @@ summary { transition: color 0.15s ease; }
 .qe-orig { grid-column: 1 / -1; font-size: 0.8rem; color: var(--ui-text-2); }
 .qe-orig:empty { display: none; }
 @media (max-width: 575.98px) { .qe-q.qe-sub { margin-left: 0.75rem; } .qe-choice { grid-template-columns: 1fr; } }
-/* ---- 自動化したい業務を登録（入口・AI と対話して登録・手順書を送り登録） ---- */
 /* 活動目的: 大きな文字と短い文で読ませる。色と部品は他のページと同じ（題名・区切りの見出し・白いカード・青いボタン。アイコンは使わない） */
 .pv { word-break: auto-phrase; text-wrap: pretty; }
 .pv-page { margin: 0 0 1rem; font-size: 1.65rem; }
@@ -18278,6 +18103,7 @@ summary { transition: color 0.15s ease; }
 @media (max-width: 767.98px) {
   .pv-text br { display: none; }
 }
+/* ---- 自動化したい業務を登録（入口・AI と対話して登録・手順書を送り登録） ---- */
 .rq { margin: 0 auto; }
 .rq-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem 1.5rem; margin-bottom: 1rem; }
 .rq-title { font-size: 1.6rem; margin: 0; }
@@ -18376,12 +18202,11 @@ summary { transition: color 0.15s ease; }
 
 /* ---- 業務マップ: 同じアウトプット（統合候補） ---- */
 .lg-dupout { background: #ffe5d0; border-color: #fd7e14; border-style: dashed; border-width: 2px; }
-.fe-cls-dupout { --fe-fill: #ffe5d0; --fe-stroke: #fd7e14; background: var(--fe-fill); border-color: var(--fe-stroke); border-style: dashed; color: #7a3a00; transform: skewX(-6deg); }
+.fe-cls-dupout { --fe-fill: #ffe5d0; --fe-stroke: #fd7e14; border-style: dashed; color: #7a3a00; transform: skewX(-6deg); }  /* 塗り・枠の色は .fe-node が --fe-fill / --fe-stroke で付ける */
 .fe-cls-dupout .fe-text { transform: skewX(6deg); }
-/* 書類などの形の箱は、形（.fe-shape-bg）の色を使う。四角の枠・塗り・傾きは付けない */
-.fe-shape-doc.fe-cls-dupout { background: transparent; border-color: transparent; transform: none; }
+/* 書類などの形の箱は、形（.fe-shape-bg）の色を使う（四角の枠・塗りは .fe-shape-doc が消す）。傾きは付けない */
+.fe-shape-doc.fe-cls-dupout { transform: none; }
 .fe-shape-doc.fe-cls-dupout .fe-text { transform: none; }
-.fe-cls-dupout .fe-shape-bg path { stroke-dasharray: 6 3; }
 
 /* ---- 自動化したい業務を登録: 業務の選択・月次アンケートからの続き・手順書を送り登録・AI との聞き取り・流れ図の手直し ---- */
 .rq-intro { flex: 1 1 100%; }
@@ -18504,29 +18329,28 @@ body.rq-resizing { cursor: col-resize; user-select: none; }
 .rq-stepcount.is-bump { animation: rq-bump 0.5s ease-out; }
 .rq-flowwrap { position: relative; }
 .rq-flowbox { background: var(--ui-surface); border-radius: var(--ui-radius-sm); padding: 0.5rem; overflow: hidden; min-height: 9rem; display: flex; align-items: center; justify-content: center; }
-/* 線・箱を手で消す: 線は当たりを太くして押しやすくし、押した線・箱は色を変える */
 /* 聞き取りの流れ図: 業務マップの編集と同じ部品（箱をつまんで動かす・線を引く）を、流れ図の欄に載せる。欄の高さは図に合わせ、中にスクロールバーは出さない */
 .rq-fe .fe-container { flex: none; height: 300px; border: 0; border-radius: var(--ui-radius-sm); background: var(--ui-surface); }
 .rq-fe .fe-node { max-width: 180px; }
 .rq-fe .fe-node.fe-step { max-width: 210px; cursor: pointer; }
-.rq-fe .fe-node.fe-hide { visibility: hidden; pointer-events: none; }
+.fe-node.fe-ghost, .rq-fe .fe-node.fe-hide { visibility: hidden; pointer-events: none; }  /* fe-ghost: スイムレーンで出さない箱（業務マップでも使う） */
 .rq-fe .fe-node.fe-new { animation: rq-pop 0.6s ease-out; }
 .rq-fe .fe-node.rq-node-on { outline: 3px solid var(--ui-accent); outline-offset: 2px; z-index: 6; }
 .rq-fe.fe-busy .fe-container { pointer-events: none; }
 .rq-fe .fe-popover { z-index: 110; }
 .rq-fe #fe-handoff-row, .rq-fe #fe-edge-label, .rq-fe #fe-edge-type { display: none !important; }
-.fe-frame { fill: var(--ui-place); stroke: #cfc6ba; stroke-width: 1.2px; stroke-dasharray: 5 4; }
+.fe-frame { fill: var(--ui-place); stroke: var(--ui-place-line); stroke-width: 1.2px; stroke-dasharray: 5 4; }
 /* スイムレーン（人・部署ごとの縦の列）: 列の帯と見出し。線の名前は、箱より上の層に白い札で出す */
 .fe-lane { fill: var(--lane-a); }
 .fe-lane-head { fill: var(--lane-a-head); }
 .fe-lane.fe-lane-b { fill: var(--lane-b); }
 .fe-lane-head.fe-lane-b { fill: var(--lane-b-head); }
-.fe-lane.fe-lane-me { fill: var(--lane-me); }
-.fe-lane-head.fe-lane-me { fill: var(--lane-me-head); }
+.fe-lane.fe-lane-me, .fe-lane.fe-lane-group { fill: var(--lane-me); }  /* 業務マップの Gr・役割の列も、自分の列と同じ色 */
+.fe-lane-head.fe-lane-me, .fe-lane-head.fe-lane-group { fill: var(--lane-me-head); }
 .fe-lane.fe-lane-things { fill: var(--lane-things); }
 .fe-lane-head.fe-lane-things { fill: var(--lane-things-head); }
 .fe-lane-title { font-size: 12.5px; font-weight: 700; fill: var(--ui-text); }
-.fe-lane-title .fe-frame-icon { font-family: "bootstrap-icons"; font-weight: 400; }
+.fe-lane-title .fe-frame-icon, .fe-frame-title .fe-frame-icon { font-family: "bootstrap-icons"; font-weight: 400; }
 .fe-lane-sub { font-size: 10px; fill: var(--ui-text-2); }
 .fe-lane-head.fe-lane-grab { pointer-events: auto; cursor: grab; touch-action: none; }
 .fe-container.fe-lane-moving, .fe-container.fe-lane-moving .fe-node, .fe-container.fe-lane-moving .fe-lane-head.fe-lane-grab { cursor: grabbing; }
@@ -18538,7 +18362,6 @@ body.rq-resizing { cursor: col-resize; user-select: none; }
 .fe-lane-drop { fill: var(--ui-accent); }
 .fe-lane-on .fe-frame { fill: rgba(255, 255, 255, 0.55); }
 .fe-node.fe-who-off .fe-who { display: none; }
-.fe-node.fe-ghost { visibility: hidden; pointer-events: none; }
 .fe-edge-pill rect { fill: #fff; stroke: var(--ui-line); stroke-width: 1px; }
 .fe-edge-pill .fe-edge-label { stroke: none; }
 .rq-lane.active { color: var(--ui-accent-text); font-weight: 700; }
@@ -18547,20 +18370,15 @@ body.rq-resizing { cursor: col-resize; user-select: none; }
 .bm-lanes .fe-container { flex: none; height: 300px; border: 0; border-radius: var(--ui-radius-sm); background: var(--ui-surface); touch-action: auto; user-select: none; }
 .bm-lanes .fe-node { max-width: 200px; cursor: grab; }
 .bm-lanes .fe-node.fe-open { cursor: pointer; }
-.bm-lanes .fe-node > .fe-state { text-align: center; }
 .bm-lanes .fe-node.fe-open:focus-visible { outline: 3px solid var(--ui-accent); outline-offset: 2px; }
-.bm-lanes .fe-container.fe-panning, .bm-lanes .fe-container.fe-panning .fe-node { cursor: grabbing; }
-.bm-lanes .fe-container.fe-lane-moving, .bm-lanes .fe-container.fe-lane-moving .fe-node.fe-open { cursor: grabbing; }
+.bm-lanes .fe-container.fe-panning .fe-node, .bm-lanes .fe-container.fe-lane-moving .fe-node.fe-open { cursor: grabbing; }  /* 欄そのものは共通の .fe-container.fe-panning / .fe-lane-moving */
 .bm-lanes .fe-svg .fe-edge-group { pointer-events: none; }
 .bm-lanes .fe-edge-pill { pointer-events: auto; }
-.fe-lane.fe-lane-group { fill: var(--lane-me); }
-.fe-lane-head.fe-lane-group { fill: var(--lane-me-head); }
 .bm-lanes .fe-node.bm-flow { --fe-fill: var(--bm-flow-fill); --fe-stroke: var(--bm-flow-line); animation: bm-blink 0.9s ease-in-out infinite; }
 .bm-lanes .fe-node.bm-mine { --fe-fill: var(--bm-mine-fill); --fe-stroke: var(--bm-mine-line); box-shadow: 0 0 0 2px var(--bm-mine-line); animation: bm-blink 0.9s ease-in-out infinite; z-index: 5; }
 .bm-lanes .fe-node.bm-picked { --fe-fill: var(--bm-picked-fill); --fe-stroke: var(--bm-picked-line); box-shadow: 0 0 0 3px var(--bm-picked-line); animation: none; z-index: 6; }
 .bm-lanes .fe-edge-group.bm-flow-edge .fe-edge { stroke: var(--bm-flow-line); stroke-width: 3.5px; animation: bm-blink 0.9s ease-in-out infinite; }
-.fe-frame-title { font-size: 11.5px; font-weight: 700; fill: #6f6a64; }
-.fe-frame-title .fe-frame-icon { font-family: "bootstrap-icons"; font-weight: 400; }
+.fe-frame-title { font-size: 11.5px; font-weight: 700; fill: var(--ui-text-2); }
 .rq-flow-empty { color: var(--ui-text-3); font-size: 0.9rem; }
 .rq-steps { margin: 0.6rem 0 0; padding-left: 1.3rem; font-size: 0.88rem; }
 .rq-steps li { margin: 0.15rem 0; }
@@ -18710,6 +18528,8 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   }
   function pillValue(c) { var on = c.querySelector(".rq-pill.is-on"); return on ? on.dataset.value : ""; }
   function setPill(c, v) { c.querySelectorAll(".rq-pill").forEach(function (p) { p.classList.toggle("is-on", !!v && p.dataset.value === v); }); }
+  // 頻度・1回の時間・いつやるか・どうしたいかの選択肢（テンプレートの pill_fields と同じ id の並び）
+  function pillFields(prefix) { [["frequency", O.frequencies], ["duration", O.durations], ["shift", O.shift_options], ["wish", O.wishes]].forEach(function (p) { pills($(prefix + p[0]), p[1]); }); }
   function fieldError(key, msg) {
     var f = document.querySelector('#rq-final .rq-field[data-key="' + key + '"]');
     if (f) markError(f, msg);
@@ -18729,8 +18549,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       var first = el("option", null, "選択");
       first.value = "";
       sel.appendChild(first);
-      var opts = f.options === "work_patterns" ? O.work_patterns.map(function (w) { return { value: w, label: w }; })
-        : f.options === "shift_teams" ? O.shift_teams.map(function (w) { return { value: w, label: w }; })
+      var opts = f.options === "work_patterns" || f.options === "shift_teams" ? O[f.options].map(function (w) { return { value: w, label: w }; })
         : O.workplaces.map(function (w) { return { value: String(w.id), label: w.name }; });
       opts.forEach(function (o) { var op = el("option", null, o.label); op.value = o.value; sel.appendChild(op); });
       wrap.appendChild(sel);
@@ -18800,6 +18619,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   var NOT_FOUND = O.emp_not_found;
   function normId(v) { return (v || "").normalize("NFKC").trim().toLowerCase(); }
   function setIdentity(text, ng) { identity.textContent = text || ""; identity.classList.toggle("is-ng", !!ng); }
+  function idRejected(msg) { found = false; idProblem = msg; setIdentity(msg, true); }  // 見つからない・対象外: 理由を出し、保存もその理由で止める
   function fillSelects(workplaceId, pattern, team) {
     var ws = personBox.querySelector('select[name="workplace_id"]');
     if (ws && workplaceId) { ws.value = String(workplaceId); if (ws.value) clearError(ws.closest(".rq-field")); }
@@ -18824,7 +18644,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   function respondentLost(j) {
     if (!j || !j.errors || j.errors._ !== "respondent") return false;
     forgetPerson();
-    if (j.errors.emp_id) { found = false; idProblem = j.errors.emp_id; setIdentity(j.errors.emp_id, true); }
+    if (j.errors.emp_id) idRejected(j.errors.emp_id);
     toast(j.message || "「基本情報」を入れ直してください");
     $("sec-person").scrollIntoView({ behavior: "smooth", block: "start" });
     return true;
@@ -18850,10 +18670,8 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       var v = getValues(personBox);
       if (v.workplace_id && v.work_pattern && (v.work_pattern !== O.shift_pattern || v.shift_team)) debounce("person", function () { savePerson(false); }, 200);
     } else {
-      found = false;
-      idProblem = j.excluded ? (j.message || NOT_FOUND) : NOT_FOUND;
       if (S.respondent || confirmedId) forgetPerson();
-      setIdentity(idProblem, true);
+      idRejected((j.excluded && j.message) || NOT_FOUND);
     }
   }
   empInput.addEventListener("input", function () { if (AI) $("rq-done").classList.add("d-none"); debounce("lookup", lookupEmp, 500); });
@@ -18881,7 +18699,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       personSaving = null;
       if (personAgain) { personAgain = false; return savePerson(showErr); }
       if (!j._ok) {
-        if (j.errors && j.errors.emp_id) { found = false; idProblem = j.errors.emp_id; setIdentity(j.errors.emp_id, true); }
+        if (j.errors && j.errors.emp_id) idRejected(j.errors.emp_id);
         showErrors(personBox, j.errors || {});
         return false;
       }
@@ -18952,10 +18770,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       docDoneBox.classList.add("d-none");
       docBox.classList.remove("d-none");
     }
-    pills($("rq-doc-frequency"), O.frequencies);
-    pills($("rq-doc-duration"), O.durations);
-    pills($("rq-doc-shift"), O.shift_options);
-    pills($("rq-doc-wish"), O.wishes);
+    pillFields("rq-doc-");
     ["rq-doc-title", "rq-doc-workers"].forEach(function (id) { $(id).addEventListener("input", function () { clearError(this.closest(".rq-field")); }); });
     var drop = $("rq-doc-drop");
     $("rq-doc-files").addEventListener("change", function () { addDocFiles(this.files); this.value = ""; });
@@ -19105,7 +18920,6 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     box.classList.remove("d-none");
   }
   async function startFromMonthly() {
-    renderMonthlyBanner();
     titleInput.value = nextMonthlyTask();
     fillSelects(CFG.monthly.workplace_id, CFG.monthly.work_pattern, CFG.monthly.shift_team);
     await lookupEmp();
@@ -19190,7 +19004,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     flowBox.classList.add("d-none");
     var fresh = FE.set(graph || null, Object.assign({ pinned: !!(conv && conv.pinned) }, opts || {}));
     var any = FE.graph().nodes.length > 0;
-    if (!(opts && (opts.replay || opts.quiet))) followFlow(fresh);
+    if (!(opts && opts.replay)) followFlow(fresh);
     feApp.classList.toggle("d-none", !any);
     flowBox.classList.toggle("d-none", any);
     document.querySelectorAll(".rq-fe-tool").forEach(function (b) { b.classList.toggle("d-none", !any); });
@@ -19199,10 +19013,10 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   // 増えた手順の箱が画面の外にあるとき: その箱が見える所まで、画面を上下に動かす（流れ図は縦に長くなる。会話は画面に残る）
   function followFlow(ids) {
     var last = null;
-    (ids || []).forEach(function (id) { var m = /^st(\d+)$/.exec(id); if (m && (!last || Number(m[1]) > last.no)) last = { no: Number(m[1]), id: id }; });
-    var el = last && FE.graph().nodes.length > (ids || []).length ? FE.nodeEl(last.id) : null;
-    if (!el) return;
-    var r = el.getBoundingClientRect();
+    ids.forEach(function (id) { var m = /^st(\d+)$/.exec(id); if (m && (!last || Number(m[1]) > last.no)) last = { no: Number(m[1]), id: id }; });
+    var box = last && FE.graph().nodes.length > ids.length ? FE.nodeEl(last.id) : null;
+    if (!box) return;
+    var r = box.getBoundingClientRect();
     if (r.top >= 96 && r.bottom <= window.innerHeight - 24) return;
     window.scrollTo({ top: Math.max(0, window.scrollY + r.top - window.innerHeight * 0.45), behavior: "smooth" });
   }
@@ -19247,7 +19061,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       if (!conv) return;
       var ops = flowOps();
       if (!ops.length) { placePop(); return; }  // まだ線でつないでいない箱を足した・消しただけ（手順は変わらない）
-      applySteps(conv.state.steps, "", null, false, ops);
+      applySteps(conv.state.steps, "", false, ops);
     },
     dragged: function () { if (conv) conv.pinned = true; placePop(); },  // 箱を手で動かした: このあとは、箱の位置をそのままにする（「整える」で並べ直せる）
     moved: function () { placePop(); },
@@ -19348,9 +19162,9 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   // いまの手順を描き直す（開いている手直しの欄は閉じる）
   function redrawSteps() { var s = conv.view.steps || []; renderSteps(s, s.length); }
   // 直した手順をサーバーで整えてもらい、図を描き直す。会話の記録にも「手で直した」と残す（このあとの AI にも伝わる）
-  // cut: 消す項目（手順の番号・項目・何番目）。undo: 「元に戻す」で呼んだとき（戻す前の手順を覚え直さない）。
+  // undo: 「元に戻す」で呼んだとき（戻す前の手順を覚え直さない）。
   // ops: 図の上で直した内容（線を引いた・向きを逆にした・消した、箱を足した・消した・名前を直した）。会話に残す文は、サーバーが返す
-  async function applySteps(steps, note, cut, undo, ops) {
+  async function applySteps(steps, note, undo, ops) {
     if (!conv) return;
     var c = conv;
     if (busy) { if (ops) drawFlow(c.graph); return; }  // 送っている途中に図を直したら、図を元に戻す
@@ -19358,7 +19172,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     setBusy(true);
     var before = JSON.stringify(c.state.steps || []);
     var state = Object.assign({}, c.state, { steps: steps.map(function (x, k) { return Object.assign({}, x, { no: k + 1 }); }) });
-    var j = await api("POST", CFG.api.flow, { emp_id: empNow(), state: state, cut: cut || null, ops: ops || null });
+    var j = await api("POST", CFG.api.flow, { emp_id: empNow(), state: state, ops: ops || null });
     if (conv !== c) return;
     setBusy(false);
     if (!j._ok || j.refused) {  // 反映できなかった・手順に書けない直し方だった: 図を元に戻して、理由を出す
@@ -19767,13 +19581,17 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   }
   function normName(v) { return (v || "").normalize("NFKC").replace(/\s+/g, "").toLowerCase(); }
   function ownTask(name) { var n = normName(name); return n ? (S.tasks || []).filter(function (t) { return normName(t.name) === n || normName(t.monthly_name) === n; })[0] : null; }
-  function showDupNote(task, origin, monthlyName) {
-    var box = $("rq-dup-note");
+  // 同じ名前の業務を登録済みのときの確認（文・「別の業務として〜」・「やめる」）を box に出す
+  function showDup(box, text, goLabel, go) {
     box.innerHTML = "";
-    box.appendChild(el("div", null, "同じ名前の業務「" + task.name + "」を登録済みです（月 " + task.hours + " h）。このまま始めると別の案件になります。"));
-    box.appendChild(button("btn btn-sm btn-outline-dark", "別の業務として続ける", function () { box.classList.add("d-none"); startIntake(true, origin, monthlyName); }));
+    box.appendChild(el("div", null, text));
+    box.appendChild(button("btn btn-sm btn-outline-dark", goLabel, go));
     box.appendChild(button("btn btn-sm btn-outline-secondary", "やめる", function () { box.classList.add("d-none"); }));
     box.classList.remove("d-none");
+  }
+  function showDupNote(task, origin, monthlyName) {
+    var box = $("rq-dup-note");
+    showDup(box, "同じ名前の業務「" + task.name + "」を登録済みです（月 " + task.hours + " h）。このまま始めると別の案件になります。", "別の業務として続ける", function () { box.classList.add("d-none"); startIntake(true, origin, monthlyName); });
   }
   var starting = false;
   async function startIntake(skipDup, origin, monthlyName) {
@@ -19791,7 +19609,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       if (dupTask) { showDupNote(dupTask, origin, monthlyName); return; }
     }
     $("rq-dup-note").classList.add("d-none");
-    conv = { title: title, messages: [], state: { title: title, steps: [], sources: [], outputs: [], recipients: [], purpose: "", frequency: null, duration: null, shift: null, pains: [], unknowns: [] }, view: { title: title, steps: [] }, graph: null, pinned: false, shownSteps: 0, allowDup: skipDup ? normName(title) : "", origin: origin || "", monthlyName: monthlyName || "" };
+    conv = { title: title, messages: [], state: { title: title, steps: [] }, view: { title: title, steps: [] }, graph: null, pinned: false, shownSteps: 0, allowDup: skipDup ? normName(title) : "", origin: origin || "", monthlyName: monthlyName || "" };
     renderMonthlyBanner();
     $("rq-replay").classList.add("d-none");
     $("rq-undo").classList.add("d-none");
@@ -19887,10 +19705,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     finalBox.classList.remove("d-none");
     finalBox.scrollIntoView({ behavior: "smooth", block: "start" });
   });
-  pills($("rq-frequency"), O.frequencies);
-  pills($("rq-duration"), O.durations);
-  pills($("rq-wish"), O.wishes);
-  pills($("rq-shift"), O.shift_options);
+  pillFields("rq-");
   $("rq-self-label").textContent = O.self_improve_yes;
   $("rq-name").addEventListener("input", function () { clearError($("rq-name-field")); });
   $("rq-save-task").addEventListener("click", async function () {
@@ -19926,11 +19741,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     var same = conv === c;  // 登録を待つ間に会話が変わったら、結果の画面は出さない
     if (!j._ok && !same) { respondentLost(j); return; }
     if (!j._ok && j.duplicate) {
-      box.innerHTML = "";
-      box.appendChild(el("div", null, "同じ名前の業務「" + j.duplicate.name + "」を " + j.duplicate.created_at + " に登録済みです（月 " + j.duplicate.hours + " h）。別の業務として登録しますか？前の登録を取り消したいときは、改善チームに連絡してください。"));
-      box.appendChild(button("btn btn-sm btn-outline-dark", "別の業務として登録", function () { registerTask(Object.assign({}, body, { force: true }), btn); }));
-      box.appendChild(button("btn btn-sm btn-outline-secondary", "やめる", function () { box.classList.add("d-none"); }));
-      box.classList.remove("d-none");
+      showDup(box, "同じ名前の業務「" + j.duplicate.name + "」を " + j.duplicate.created_at + " に登録済みです（月 " + j.duplicate.hours + " h）。別の業務として登録しますか？前の登録を取り消したいときは、改善チームに連絡してください。", "別の業務として登録", function () { registerTask(Object.assign({}, body, { force: true }), btn); });
       box.scrollIntoView({ behavior: "smooth", block: "center" });
       return;
     }
@@ -19976,7 +19787,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   $("rq-next-monthly").addEventListener("click", function () { titleInput.value = this.dataset.task; startIntake(false, "monthly", this.dataset.task); });
   $("rq-undo").addEventListener("click", function () {
     if (!conv || busy || !(conv.undo || []).length) return;
-    applySteps(JSON.parse(conv.undo.pop()), "ひとつ前の流れに戻しました", null, true);
+    applySteps(JSON.parse(conv.undo.pop()), "ひとつ前の流れに戻しました", true);
   });
   $("rq-replay").addEventListener("click", async function () {
     if (!conv || busy || !FE || !(conv.view.steps || []).length) return;
@@ -20021,7 +19832,6 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     from.innerHTML = "";
     from.classList.add("d-none");
     $("rq-dup-note").classList.add("d-none");
-    $("rq-dup").classList.add("d-none");
     backToPick(true);
     updateActions();
     if (window.history && history.replaceState) history.replaceState(null, "", location.pathname);
@@ -20096,11 +19906,7 @@ def create_app(test_config=None):
 
     @app.before_request
     def require_login():
-        if request.endpoint is None:
-            return None
-        if request.endpoint in public_endpoints or request.blueprint in public_blueprints:
-            return None
-        if session.get("user"):
+        if request.endpoint is None or request.endpoint in public_endpoints or request.blueprint in public_blueprints or session.get("user"):
             return None
         nxt = request.full_path.rstrip("?") if request.method == "GET" else url_for("main.index")
         return redirect(url_for("auth.login", next=nxt))
