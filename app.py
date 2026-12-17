@@ -2567,8 +2567,8 @@ class Diagram:
                 old.update(method=new["method"], show_method=new["show_method"], method_guess=False, method_edited=True)
             elif not old["method"] and new["method"] and not old.get("method_edited"):
                 old.update(method=new["method"], show_method=new["show_method"], method_guess=new["method_guess"])
-            if new["note"] and not old.get("note"):
-                old["note"] = new["note"]
+            if new["note"] and new["note"] not in (old.get("note") or "").split("・"):  # 同じ相手から受け取るものが2つ（請求書・支払一覧）: 2つとも線に書く
+                old["note"] = "・".join(v for v in (old.get("note"), new["note"]) if v)
 
     def info_edge(self, a, b, method, info_node=None, inferred=False, note=""):
         show = show_method_for(method, self.nodes[info_node or a]["medium"])
@@ -3748,12 +3748,17 @@ def source_infos(names, inp, action):
         if k < 0:
             continue
         rest = text[k + len(n) + 2:].lstrip("、, ")
+        cut = False
         for other in names:
             j = rest.find(other + "から") if other != n else -1
             if j >= 0:
-                rest = rest[:j]
-        rest = re.split(r"[、。,，を]", rest)[0].strip()
-        rest = re.sub(r"(と|や|および|及び)$", "", rest).strip()
+                rest, cut = rest[:j], True
+        head = re.split(r"[、。,，を]", rest)[0]
+        tail, head = rest[len(head):].strip(), head.strip()
+        # 取り出すものの名前と読むのは、「〜を」と続くときと、次の取り出し元の前に並べてあるとき（「A から X、B から Y を」）だけ。「基幹から出して…」「販売管理からCSVで出力し、…」の続きは名前ではない
+        if not (tail.startswith("を") or (cut and (tail in ("、", ",", "，") or re.search(r"(と|や|および|及び)$", head)))):
+            continue
+        rest = re.sub(r"(と|や|および|及び)$", "", head).strip()
         if rest and len(rest) <= 30:
             out[n] = rest
     return out
@@ -3846,8 +3851,8 @@ def _step_sources(x, internal):
             meth = r_m or method_of(r["how"])  # 媒体のヒントは、案件の流れ（build_steps_flow）と同じく「どう受け取るか」からも付ける
             yield r["what"], meth, _method_medium(meth), "", ""
     role, m = field_role(system)
-    if role == "line":
-        if not recs and inp and not to and not internal(inp):
+    if role == "line" and not recs and not to:
+        if inp and not internal(inp):
             yield inp, m, _method_medium(m), "", ""
         return
     covered = _receive_covers(recs)
@@ -3870,6 +3875,7 @@ def _raw_task_sources(t):
             same = normalize_text(name) == normalize_text(it["name"])
             if not same and not exact and it["name"] not in C.SYSTEM_SOURCES:
                 same = same_thing(name, it["name"]) if fixed or it["fixed"] else same_name(name, it["name"], 2)
+                same = same and is_actor_name(name) == is_actor_name(it["name"])  # 人・部署の名前と、ものの名前は、別の取り出し元（「経理」と「経理システム」）
             if same:
                 it["method"] = it["method"] or method
                 if info and info not in it["info"]:
@@ -4298,7 +4304,17 @@ def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
     seen, latest, latest_no, prev = [], None, 0, None
 
     def find(v):
-        return next((nd for text, nd in reversed(seen) if same_name(v, text, 2)), None) if v else None
+        """同じ名前の箱。なければ、似た名前の箱（いちばん新しいもの）。人・部署の名前と、ものの名前は、似ていても別の箱（「営業」と「営業日報」、「経理」と「経理システム」）。
+        置き場所そのものの箱（「共有フォルダ」）も、似た名前のもの（「共有フォルダの週報」）とは別の箱"""
+        key = normalize_text(v)
+        if not key:
+            return None
+        exact = next((nd for text, nd in reversed(seen) if normalize_text(text) == key), None)
+        if exact is not None:
+            return exact
+        near = [(text, nd) for text, nd in reversed(seen) if same_name(v, text, 2) and nd not in d.place_boxes]
+        actor = is_actor_name(v) if near else False
+        return next((nd for text, nd in near if is_actor_name(text) == actor), None)
 
     def same_box(v, outputs=False):
         exact = next((nd for text, nd in seen if normalize_text(text) == normalize_text(v)), None)  # 同じ名前の箱があれば、似た名前の箱（「月次報告書」と「月次報告書のPDF」）より先
@@ -4410,7 +4426,7 @@ def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
         else:
             covered = _receive_covers(recs)
             all_names = _names(system)
-            named = [(k, n) for k, n in enumerate(all_names if role != "line" else []) if normalize_text(n) not in covered]  # (system の何番目か, 名前)
+            named = [(k, n) for k, n in enumerate(all_names) if normalize_text(n) not in covered]  # (system の何番目か, 名前)。方法の語（メール・Outlook）は、下で1つずつ飛ばす
             names = [n for _k, n in named]
             notes = {} if recs else source_infos(names, inp, action)
             sources = [n for n in names if field_role(n)[0] != "line" and not (_is_destination(n, action) or same_info_box(out, n))]
@@ -4470,9 +4486,12 @@ def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
                     # 取り出し元: 置き場所（システム・フォルダ）なら、取り出すものを枠の中に置く
                     what = notes.get(name, "")
                     got = recv if not recs or place_kind(recv) else ""  # 受け取り元ごとの行があれば、渡し方（メール・手渡し）はその行のもの。置き場所なら、同じ手順で使うファイルもそこにあるとみる
-                    if not what and inp and len(sources) == 1 and not src and spot_of(name, n_m or got, tool=True):
+                    from_inp = bool(not what and inp and len(sources) == 1 and not src and spot_of(name, n_m or got, tool=True))
+                    if from_inp:
                         what = inp
                     node = source(name, what, n_m or got, name if n_m or not got else how_from, sid, tool=True)
+                    if from_inp and (x["no"], "input", 0) not in d.origins[(node, sid)]:
+                        d.origins[(node, sid)].append((x["no"], "input", 0))  # 枠の中に置いた「元になる情報」: 線・箱を消したら、元になる情報も手順から外す（外さないと、枠だけ消えて箱と線が残る）
                 sys_nodes.append(node)
                 dests.append(dest)
             d.src = (x["no"], "input", 0)
@@ -4572,7 +4591,10 @@ def cut_steps(steps, cuts):
             elif field == "output":
                 x["output"] = ""
             else:  # system・to: 消した名前だけ外す（渡す相手がいなくなったら、渡し方・使いみちも）
-                left = [n for i, n in enumerate(_names(x.get(field))) if i not in idx]
+                names, items = _names(x.get(field)), _names(x.get("input"))
+                if field == "system" and len(names) >= 2 and len(items) == len(names) and not step_receives(x):
+                    x["input"] = "、".join(v for i, v in enumerate(items) if i not in idx)  # 取り出し元と同じ順に並べた「元になる情報」（source_infos が対にしたもの）も、いっしょに外す
+                left = [n for i, n in enumerate(names) if i not in idx]
                 x[field] = "、".join(left)
                 if field == "to" and not left:
                     x["how"], x["use"] = "", ""
@@ -4953,8 +4975,10 @@ def flow_edit(steps, vsteps, ops, d, limit=20):
                 if field == "to" or step_at(a) is not None:  # 渡す相手・入れる先だった → そこから受け取る
                     adds.append(lambda x=x, who=who, how=(x.get("how") or "") if field == "to" else "": add_receive(
                         x, {"from": who, "what": "", "how": how}, lambda: f"線の向きを逆にしました（{name(x)}で、{who}から受け取る）"))
-                else:  # 使うシステム・道具から取っていた → そこへ入れる
+                elif medium_of(who) == "system" or is_people_name(who):  # 使うシステムから取っていた → そこへ入れる
                     adds.append(lambda x=x, who=who: add_to(x, who, "", lambda: f"線の向きを逆にしました（{name(x)}から{who}へ入れる）"))
+                else:  # 使うファイル・道具・置き場所から取っていた → この手順でできるもの（渡す相手にすると、人の箱になる）
+                    adds.append(lambda x=x, who=who: set_output(x, who, lambda: f"線の向きを逆にしました（{name(x)}で「{who}」ができる）"))
             cuts.append([no, field, idx])
 
     def cut_edge(a, b):
@@ -5646,9 +5670,17 @@ def _extract_json(text, brackets="{}"):
             pass
         try:
             # 正しい JSON のあとに余りがある（閉じ括弧が1つ多い「…}}}」など）ときは、最初の JSON だけを読む
-            value, _end = json.JSONDecoder().raw_decode(part[start:])
+            value, used = json.JSONDecoder().raw_decode(part[start:])
         except ValueError:
             continue
+        nxt = part.find(brackets[0], start + used)
+        while not value and nxt != -1:
+            # 空の {} のあとに本物の答えが続く（「{}（改行）{"reply": …}」と返してくることがある）: あとのほうを読む
+            try:
+                value, used = json.JSONDecoder().raw_decode(part[nxt:])
+            except ValueError:
+                break
+            nxt = part.find(brackets[0], nxt + used)
         if isinstance(value, dict if brackets[0] == "{" else list):
             return value
     return None
@@ -6011,7 +6043,7 @@ def build_intake_prompt(cfg, work_pattern=None, methods=None):
         "- 写真が読めないときは、そう伝えて文字で教えてほしいと頼む。",
         "- 推測で手順を作らない。相手が言ったことだけを入れる。",
         "- 本人の今回の答えに、この職場・業界の言葉（システム・帳票・設備・役職・部署・取引先の呼び名や、略語）が出てきたら terms に入れる（1回に3つまで）。"
-        "「## 用語」にある言葉・だれでも知っているふつうの言葉（メール、Excel、課長、会議、共有フォルダ）・人の名前・説明の句（「設備故障を連絡する人」）・名前を見れば何のことか分かる言葉（「保全管理システム」「部品在庫表」「設備図面」）は入れない。"
+        "「## 用語」にある言葉・だれでも知っているふつうの言葉（メール、Excel、課長、会議、共有フォルダ）・人の名前・説明の句（「設備故障を連絡する人」）は入れない。"
         f"word は本人が言ったとおりの言葉。category は {'／'.join(label for label, _g, _k in TERM_CATEGORIES.values())} から1つ。description は、本人の話と一般の知識から分かる範囲で40字以内（分からなければ空）。"
         "業界で広く使われている言葉（乙仲、サプライヤー、ミルシート、かんばん）は、意味を知っている言葉として sure を true にする。"
         "その言葉が何を指すのか、本人の話からも一般の知識からもはっきりしないとき（社内だけで通じそうな略語・呼び名）は、sure を false にして category と description を空にする（サーバーが本人に聞く。reply では聞かない）。",
@@ -6366,6 +6398,7 @@ _NO_NAME_RX = re.compile(r"^(?:不明|分からない|わからない|未確認|
 _NOT_DONE = r"(?:終わ|おわ)って(?:は)?い?(?:な|ませ)"
 _NOT_DONE_RX = re.compile(_NOT_DONE)  # 「まだ終わってないです」「終わっていません」: 「ない」で終わるが、手順に続きがある（「特にない」「分からない」の答えではない）
 _REOPEN_RX = re.compile(r"^まだ(?:です|だ|だよ)?(?:[。、．！!\s]|$)|まだ(?:ある|あり|あった|続|つづ|途中|終わ|おわ)|" + _NOT_DONE + r"|続きが|(?:ほか|他)にも(?:ある|あり|あった|や)|(?:手順|作業)が?(?:抜け|もれ|漏れ)|言い忘れ|書き忘れ|忘れて(?:た|いた|まし)")  # 本人が、手順にまだ続きがあると言っている
+_WHOLE_WORK_RX = re.compile(r"頻度|この(?:業務|仕事|作業)|(?:業務|仕事|作業)(?:全体|自体)|全体(?:で|として|では)")  # 業務全体の話（「この業務は毎週やる」「頻度は月1回」）
 _RENAME_RX = re.compile(r"業務名|業務の名前|タイトル")  # 本人が業務名を変えたいと言っている
 _RESTART_RX = re.compile(r"最初から|やり直|全部(?:消|やめ)")  # 本人が手順を最初からやり直したいと言っている
 
@@ -6504,6 +6537,10 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
     reply = str(data.get("reply") or "").strip()[:400]
     chips = _limit_chips([str(c).strip()[:40] for c in _as_list(data.get("chips")) if str(c).strip()], cfg)
     steps = new_state["steps"]
+    if (fast is None and not plain and new_state["frequency"] and new_state["frequency"] != state["frequency"] and topic != "item:frequency"
+            and state["steps"] and len(steps) > len(state["steps"]) and not image and not _WHOLE_WORK_RX.search(answer)):
+        # 2つ目からの手順を足す答えの中の時期（「請求書を照合する。月末にやってる」）を、AI が業務全体の頻度にした: その手順の時期なので受け取らず、頻度は本人に聞く
+        new_state["frequency"] = state["frequency"]
     if not plain:
         if fast is None and not image:
             _fold_twin_steps(steps, len(state["steps"]))
@@ -6560,7 +6597,7 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
         skip = {_term_key(w) for w in terms_told + terms_asked + terms_wait}
         terms_new = [w for w in _unknown_names(steps) if _term_key(w) not in skip and _term_key(w) in _term_key(said_all)]
     done, missing, show = False, [], []  # show: 画面に出す似た業務の id
-    asked, asking, items_asked = list(state["asked"]), [], list(state["items"])
+    asked, asking, items_asked = _moved_keys(state["asked"], state["steps"], steps), [], list(state["items"])
     closed, unsure, new_topic = state["closed"], state["unsure"], topic
     if plain:
         asking = list(state["asking"])  # 文だけの返事は、前の質問の聞き返し（state も、何を聞いているかも変えない）
@@ -6575,7 +6612,7 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
         still = {(no, key) for no, key, _kind, _name in step_gaps([dict(x, na=[]) for x in steps], cfg, True)}
         for x in steps:
             x["na"] = [k for k in (x.get("na") or []) if (x["no"], k) in still]
-        _settle_gaps(steps, settled)  # AI が na を書き落としても、確かめ済みの要素は聞き直さない
+        _settle_gaps(steps, _moved_keys(settled, state["steps"], steps))  # AI が na を書き落としても、確かめ済みの要素は聞き直さない
         ai_done, asks = _truthy(data.get("done")), bool(re.search(r"[？?]", reply))
         full = bool(steps) and not closed and not closing and len(steps) >= cfg["step_limit"]  # 手順が上限になった
         # 「最後に一覧を保存しておわり」: 作業を足したうえで、手順を言い終えたものとする（「次に何をしますか？」と聞き直さない）
@@ -7182,15 +7219,21 @@ def infer_hows(steps):
             # 「基幹システムの販売管理から前月の出荷実績をCSVで出す」: そのシステムから出す、と言ってある（AI が受け取り方を空で返しても「どうやって受け取りますか？」と聞かない）
             if r.get("from") and _how_unknown(r.get("how")) and medium_of(r["from"]) == "system" and (r["from"] + "から") in (x.get("action") or "") and "receive" not in (x.get("na") or []):
                 r["how"] = "システムで見る"
-    known = {}  # 受け取り元 → 分かっている受け取り方（同じ受け取り元を、ほかの手順で聞き直さない）
+    known, held = {}, {}  # 受け取り元 → 分かっている受け取り方（同じ受け取り元を、ほかの手順で聞き直さない）
     for x in steps:
         for r in x.get("receive") or []:
             if r.get("from") and not is_step_ref(r["from"]) and not _how_unknown(r.get("how")):
                 known.setdefault(normalize_text(r["from"]), r["how"])
+            if r.get("from") and r.get("what") and not is_step_ref(r["from"]) and not _how_unknown(r.get("how")):
+                # 受け取ったもの → その受け取り方（「部品在庫表（Excel）」は共有フォルダにある、と答えてある。あとの手順の「部品在庫表から…」で聞き直さない）
+                thing = normalize_text(_PAREN_TAIL_RX.sub("", r["what"]))
+                if len(thing) >= 2 and not is_actor_name(r["what"]):
+                    held.setdefault(thing, r["how"])
     for x in steps:
         for r in x.get("receive") or []:
-            if r.get("from") and _how_unknown(r.get("how")) and known.get(normalize_text(r["from"])):
-                r["how"] = known[normalize_text(r["from"])]
+            if r.get("from") and _how_unknown(r.get("how")):
+                key = normalize_text(r["from"])
+                r["how"] = known.get(key) or held.get(key) or r.get("how") or ""
     for x in steps:
         if not x.get("to") and "to_use" not in (x.get("na") or []) and (x.get("who") or "").strip() in _SELF_WHO | {""} and _APPLY_RX.search(_APPROVED_RX.sub("", x.get("action") or "")):
             x["to"] = "、".join(_approvers_in(x.get("action")))  # 「課長、部長、工場長の承認をもらう」: 承認する人は、もう言ってある
@@ -7224,6 +7267,8 @@ def infer_hows(steps):
         for r in x.get("receive") or []:
             if r.get("from") and _how_unknown(r.get("how")) and _LOCAL_RX.search(r["from"]):
                 r["how"] = "自分のPCで見る"  # 「自分のPCにあるテンプレート」: どこにあるかは、もう言ってある
+            elif r.get("from") and _how_unknown(r.get("how")) and _SITE_RX.search(r["from"]) and (r["from"] + "で") in (x.get("action") or "") and "how" not in (x.get("na") or []):
+                r["how"] = "見に行く"  # 「現場でエフを見てロットを控える」: その場所に行って見る、と言ってある（「現場は、どこにありますか？」と聞かない）
     for x in steps:
         act = x.get("action") or ""
         row = vocab_row("methods", method_of(act)) if method_of(act) else None
@@ -7236,6 +7281,10 @@ def infer_hows(steps):
                 x["how"] = way
         elif len(got) == 1:
             got[0]["how"] = way or ("取りに行く" if _FETCH_RX.search(act) else got[0].get("how") or "")
+
+
+_SITE_RX = re.compile(r"現場|ライン|倉庫|工場|構内|ヤード|置き?場|作業場|売り?場|詰所|保管庫")  # 自分が出向いて見る場所（「現場でエフを見る」）
+_PAREN_TAIL_RX = re.compile(r"[（(][^（()）]*[）)]$")  # 名前の終わりのかっこ書き（「部品在庫表（Excel）」）
 
 
 def _how_unknown(how):
@@ -7359,7 +7408,12 @@ def _gap_questions(gaps, steps, cfg):
         skip = _unknown_givers(steps)  # もう「分からない」と答えた相手は、質問に入れない
         names = list(dict.fromkeys(r["from"] for r in step_receives(x) if r["from"] and not is_step_ref(r["from"]) and _how_unknown(r["how"]) and normalize_text(r["from"]) not in skip))
         # 人・部署・置き場所（「設計から依頼を受ける」の設計のように、手順の文で「〜から」と言っているものも）。それ以外は、ファイル・帳票
-        giver = lambda v: bool(is_actor_name(v) or place_box_name(v) or re.search(re.escape(v) + r"(?:さん|の人|の方|の担当)?(?:から|より)", x["action"]))
+        # 名前から書類・ファイルと分かるもの（「部品在庫表から在庫を減らす」の部品在庫表）は、「〜から」と言っていても、ファイル・帳票
+        # 「PMKとライン管理から状況を聞く」の PMK のように、並べて書いた受け取り元も、「〜から」と言っているものに数える
+        tail = r"(?:さん|の人|の方|の担当)?"
+        also = r"(?:(?:と|や|・|、|，|,|および|及び)\s*(?:" + "|".join(re.escape(w) for w in names) + ")" + tail + ")*"
+        giver = lambda v: bool(is_actor_name(v) or place_box_name(v) or (medium_of(v) == "unknown" and not _THING_TAIL_RX.search(v)
+                                                                             and re.search(re.escape(v) + tail + also + r"(?:から|より)", x["action"])))
         people, files = [v for v in names if giver(v)], [v for v in names if not giver(v)]
         if len(names) > 1 and not people:
             q = f"{n}{act}の{''.join('「' + v + '」' for v in names[:3])}は、それぞれどこにありますか？ どうやって見ますか？"  # ファイル・帳票（人でも置き場所でもない）
@@ -7399,10 +7453,19 @@ GAP_ASK_LIMIT = 2  # 1つの手順の1つの要素を本人に確かめる回数
 _NONE_ANSWER_RE = re.compile(r"(?:ない|なし|ません|不明|いいえ|[分わ]からん|[分わ]からへん|知らん|あらへん|せえへん|しいひん)(?:です|っす|よ|ね|わ|で|な|けど|かな)*[。．！!]?$")
 
 
+_NONE_FILLER_RX = re.compile(r"(?:いいえ|いえ|いや|はい|うーん|えーと|ええと|そうですね|特に|とくに|別に|もう|今は|いまは|今のところ|たぶん|多分|あとは?|ほかに?は?|他に?は?|それは|そこは|ここは)")  # 「ない」の前に置く、中身のない言葉
+
+
 def _is_none_answer(text, cfg):
-    """本人の「ない」「しない」「特にない」「分からない」という答え（短い答えだけ）"""
+    """本人の「ない」「しない」「特にない」「分からない」という答え（短い答えだけ）。
+    「メールで送る。使いみちは分からない」「課長にメールして、あとはない」のように、答え・作業と「ない」が混じっているものは数えない（答えのほうを AI に読ませる）"""
     t = str(text or "").strip()
-    return bool(t) and len(t) <= 20 and (t in _split_choices(cfg["unknown_chips"]) or bool(_NONE_ANSWER_RE.search(t)))
+    if not t or len(t) > 20:
+        return False
+    if t in _split_choices(cfg["unknown_chips"]):
+        return True
+    parts = [p for p in re.split(r"[、。，,．！!\s]+", t) if p]
+    return bool(parts) and bool(_NONE_ANSWER_RE.search(parts[-1])) and all(_NONE_FILLER_RX.fullmatch(p) or _NONE_ANSWER_RE.search(p) for p in parts[:-1])
 
 
 _DONE_ANSWER_RX = re.compile(r"(?:(?:手順|作業|やること)は)?(?:もう|これで|それで|あとは)?(?:以上|終わり|おわり|おしまい|全部|これだけ|完了)(?:です|だ|だよ|ですね|になります|かな)?[。．！!\s]*")
@@ -7420,6 +7483,21 @@ def _is_done_answer(text, cfg):
     if not t or len(t) > 30:
         return False
     return t == cfg["chip_done"] or bool(re.fullmatch(re.escape(_done_word(cfg["chip_done"])) + _DONE_TAIL, t)) or bool(_DONE_ANSWER_RX.fullmatch(t))
+
+
+def _moved_keys(keys, old_steps, new_steps):
+    """手順の番号が変わったとき（途中に足した・消した・入れ替えた・最初からやり直した）に、「手順の番号:要素」を、同じ手順の新しい番号に付け替える。
+    なくなった手順のものは捨てる（番号のままだと、別の手順が「もう聞いた」ことになり、足りない要素を聞かずに先へ進む）"""
+    if len(new_steps) >= len(old_steps) and all(_same_step(o, n) for o, n in zip(old_steps, new_steps)):
+        return list(keys)  # 番号は変わっていない（後ろに足した・中身を直しただけ）
+    to, left = {}, list(new_steps)
+    for same in (lambda o, n: normalize_text(o["action"]) == normalize_text(n["action"]), _same_step):  # まず同じ文の手順、次に、書き直された手順
+        for o in old_steps:
+            hit = None if str(o["no"]) in to else next((n for n in left if same(o, n)), None)
+            if hit is not None:
+                left = [n for n in left if n is not hit]
+                to[str(o["no"])] = hit["no"]
+    return [f"{to[no]}:{key}" for no, _sep, key in (k.partition(":") for k in keys) if no in to]
 
 
 def _settle_gaps(steps, keys):
@@ -9325,7 +9403,7 @@ def rule_categories(task, state):
 
 def _clean_messages(items):
     out = []
-    for m in items or []:
+    for m in items if isinstance(items, list) else []:
         if isinstance(m, dict):
             text = str(m.get("text") or "").strip()[:2000]
             if text:
@@ -9421,6 +9499,7 @@ def api_flow():
         return err
     state = _clean_state(data.get("state") or {}, mask=False)
     notes, refused, used = [], "", []
+    before = state["steps"]
     if data.get("cut"):
         state["steps"] = cut_steps(state["steps"], data.get("cut"))
         state = _clean_state(state, mask=False)
@@ -9431,6 +9510,8 @@ def api_flow():
             state = _clean_state(dict(state, steps=steps), mask=False)
         except FlowEditRefused as e:
             refused = str(e)
+    for key in ("asked", "asking"):  # 図の上で手順を足した・消した・入れ替えたら、聞いた回数（「手順の番号:要素」）を、同じ手順の新しい番号に付け替える
+        state[key] = _moved_keys(state[key], before, state["steps"])
     return jsonify({"success": True, "state": state, "notes": notes, "refused": refused, "used": used, **_flow_views(state, r)})
 
 
@@ -9782,6 +9863,27 @@ def detail(task_id):
         task_legend=task_legend,
     )
 
+_NAME_ITEM_SEP_RX = re.compile(r"([、，,\n]+)")
+
+
+def _restore_names(typed, raw):
+    """案件詳細の欄に出ているのは、氏名を置き換えた文。手を付けなかった項目は、控えてある氏名つきの文に戻す（「、」・改行で区切った項目ごと）。
+    置き換えると同じ文になる項目の数が、前とちがうとき（「担当者、担当者」の片方を消した）は、どの人か分からないので戻さない"""
+    kept = defaultdict(list)
+    for x in _NAME_ITEM_SEP_RX.split(raw or "")[::2]:
+        x = x.strip()
+        if x and mask_person_names(x) != x:
+            kept[mask_person_names(x)].append(x)
+    parts = _NAME_ITEM_SEP_RX.split(typed)
+    shown = Counter(x.strip() for x in parts[::2])
+    for i in range(0, len(parts), 2):
+        item = parts[i].strip()
+        if item and len(kept.get(item, ())) == shown[item]:
+            parts[i] = parts[i].replace(item, kept[item].pop(0), 1)
+            shown[item] -= 1
+    return "".join(parts)
+
+
 def _update_task_info(task, f):
     changed = False
     minutes = False
@@ -9803,12 +9905,20 @@ def _update_task_info(task, f):
     for key in ("purpose", "output", "output_users_note", "inputs_note", "prev_task", "next_task", "actors", "info_from", "pains_note"):
         if key in f:
             typed = (f.get(key) or "").replace("\r\n", "\n").strip()
+            named = None
+            if key in NAME_FIELDS:
+                named = (task.names_dict.get("fields") or {}).get(key)
+                named = named if isinstance(named, str) and mask_person_names(named)[:500] == (getattr(task, "_" + key) or "") else ""
+                typed = _restore_names(typed, named)
             value = mask_person_names(typed)[:500]
             if value != (getattr(task, key) or "").strip():
                 setattr(task, key, value)
                 if key in NAME_FIELDS:
                     task.set_names(fields={key: typed})
                 unmark_estimate(task, key)
+                changed = True
+            elif named is not None and typed[:500] != (named or value):  # 氏名だけを変えた（「山田さん」を「鈴木さん」に。置き換えたあとの文は同じ）
+                task.set_names(fields={key: typed})
                 changed = True
     for key, choices in (("output_users", C.OUTPUT_USERS), ("inputs", C.INPUT_SOURCES), ("tools", C.TOOLS), ("nature", C.NATURES), ("pains", C.PAINS)):
         if key in f:
@@ -9854,7 +9964,10 @@ def update(task_id):
         task.after_minutes = None
     else:
         try:
-            task.after_minutes = max(float(after), 0.0)
+            minutes = float(after)
+            if minutes != minutes or abs(minutes) == float("inf"):
+                raise ValueError(after)
+            task.after_minutes = max(minutes, 0.0)
         except ValueError:
             after_ok = False
     task.result_note = (f.get("result_note") or "").strip()
@@ -9874,6 +9987,9 @@ def set_stage(task_id):
     f = request.form
     key = f.get("stage")
     if key not in C.STAGE_INDEX:
+        if f.get("direction") not in ("next", "prev"):
+            flash("段階は変わっていません。", "secondary")
+            return redirect(f.get("next") or url_for("cases.detail", task_id=task.id))
         step = 1 if f.get("direction") == "next" else -1
         idx = min(max(task.stage_index + step, 0), len(C.STAGE_KEYS) - 1)
         key = C.STAGE_KEYS[idx]
@@ -10148,7 +10264,8 @@ def edit():
 def api_classify():
     data = _json_body()
     out = []
-    for it in (data.get("items") or [])[:300]:
+    items = data.get("items")
+    for it in (items if isinstance(items, list) else [])[:300]:
         if not isinstance(it, dict):
             continue
         if it.get("type") == "info":
@@ -10224,7 +10341,8 @@ def api_writeback_candidates():
 def api_writeback_apply():
     payload = _json_body()
     kind, workplace_id = _kind_and_scope(payload)
-    selected = set(str(x) for x in (payload.get("ids") or []))
+    ids = payload.get("ids")
+    selected = set(str(x) for x in (ids if isinstance(ids, list) else []))
     cands, tasks_by_id = _writeback_state(kind, workplace_id)
     applied, ai_stale = apply_writeback(cands, selected, tasks_by_id)
     db.session.commit()
@@ -10681,7 +10799,7 @@ def remove_demo():
 # ===== 画面: 月次アンケート =====
 bp_monthly = Blueprint("monthly", __name__, url_prefix="/monthly")
 
-_PERIOD_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+_PERIOD_RE = re.compile(r"^[0-9]{4}-(0[1-9]|1[0-2])$")
 QUESTION_TYPES = ("choice", "text", "list")
 
 
@@ -10689,7 +10807,7 @@ def current_period():
     return datetime.now().strftime("%Y-%m")
 
 def parse_period(value):
-    value = (value or "").strip()
+    value = str(value or "").strip()
     return value if _PERIOD_RE.match(value) else current_period()
 
 def answerable_periods():
@@ -10991,6 +11109,8 @@ def survey_admin_questions():
 def _clean_questions(items):
     core = {q["key"]: q for q in C.MONTHLY_CORE_QUESTIONS}
     cleaned, seen = [], set()
+    if items is not None and not isinstance(items, list):
+        return None, "設問の形式が不正です"
     for i, q in enumerate(items or [], start=1):
         if not isinstance(q, dict):
             return None, f"設問{i}の形式が不正です"
@@ -11029,7 +11149,7 @@ def _clean_questions(items):
         seen.add(key)
         item = {"key": key, "type": qtype, "text": text[:200], "required": bool(q.get("required"))}
         if qtype == "choice":
-            options = [str(o).strip()[:60] for o in (q.get("options") or []) if str(o).strip()]
+            options = [str(o).strip()[:60] for o in (q.get("options") if isinstance(q.get("options"), list) else []) if str(o).strip()]
             if len(options) < 2 or len(options) > 7:
                 return None, f"設問{i}「{text[:20]}」の選択肢は2〜7個にしてください"
             if len(set(options)) != len(options):
@@ -20600,6 +20720,13 @@ def create_app(test_config=None):
     @app.errorhandler(404)
     def not_found(_error):
         return render_template("errors/error.html", icon="bi-signpost-split", heading="ページが見つかりません", detail="URLが変わったか、削除された可能性があります。"), 404
+
+    @app.errorhandler(OverflowError)
+    def number_too_big(error):
+        db.session.rollback()
+        if "SQLite INTEGER" not in str(error):
+            raise error
+        return not_found(error)  # 番号が大きすぎて DB に渡せない（URL を手で書き換えたとき）
 
     @app.errorhandler(413)
     def too_large(_error):
