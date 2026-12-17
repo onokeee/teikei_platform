@@ -1883,7 +1883,7 @@ def _term_key(text):
 
 
 def _term_index():
-    """用語の索引: exact は そろえた言葉 → 用語、rx は名前の一部として探す正規表現。
+    """用語の索引: exact は そろえた言葉 → 用語、keys は名前の一部として探すときの並び（長い言葉から）。
     1回のリクエストの中だけ覚える（リクエストの外では、アプリの文脈の中だけ）。用語を変えたら _terms_changed() で捨てる"""
     cached = request.environ.get("app.terms") if has_request_context() else (g.get("term_index") if has_app_context() else None)
     if cached is not None:
@@ -5176,16 +5176,15 @@ def _extra_case_links(d, t, steps):
     step_to = any(u["step"] for u in users)
     extra = [u for u in users if not u["step"]]
     deliver = next((i for i, n in reversed(d.nodes.items()) if n["cls"] == "output"), None)
-    for r in extra:
-        node, typ = recipient_node(d, r["name"], own, r["use"] or (purpose if len(extra) == 1 and not step_to else ""), who=r["who"])
+    for r in extra:  # 手順に書いていない相手（「渡す相手」の欄・利用者の区分）: 渡し方・使いみちは、いつも空
+        node, typ = recipient_node(d, r["name"], own, purpose if len(extra) == 1 and not step_to else "", who=r["who"])
         if typ == "info":
             d.edge(last, node, "info", method="system")
             continue
         if deliver is None:
             deliver = _output_box(d, f"o{t.id}", last, t.output or "")
-        how = method_of(r["how"])
-        d.info_edge(deliver, node, how)
-        d.edge(last, node, "work", handoff=handoff_of(steps[-1].get("action") or "", r["how"], side="push"))
+        d.info_edge(deliver, node, "")
+        d.edge(last, node, "work", handoff=handoff_of(steps[-1].get("action") or "", side="push"))
 
 def build_task_flow(t, names=True):
     own = _own_wp(t)
@@ -6235,7 +6234,7 @@ def _clean_state(data, mask=True):
     base["asked"] = gap_keys("asked")[-120:]  # 本人に確かめた必須要素（「手順の番号:要素」。聞いた回数だけ入る。同じ要素を聞くのは2回まで）
     base["asking"] = list(dict.fromkeys(gap_keys("asking")))[:6]  # 直前の返事で確かめた必須要素（次の答えが「ない・分からない」なら、確かめ済みにする）
     base["closed"] = _truthy(data.get("closed"))  # 本人が手順を言い終えた（「ここまで」と答えた）
-    base["topic"] = data["topic"][:30] if isinstance(data.get("topic"), str) else ""  # 直前の返事で聞いたこと（next: 次の手順／gap: 必須要素／item:項目／similar／unsure／confirm／start）
+    base["topic"] = data["topic"][:30] if isinstance(data.get("topic"), str) else ""  # 直前の返事で聞いたこと（next: 次の手順／gap: 必須要素／item:項目／term: 言葉の意味／similar／unsure／confirm／start）
     base["items"] = [v[:20] for v in _as_list(data.get("items")) if isinstance(v, str) and v.strip()][-40:]  # 手順のあとに聞いた項目（聞いた回数だけ入る）
     base["unsure"] = min(9, max(0, _int_or(data.get("unsure"), 0)))  # AI が自分から聞き返した回数
     words = lambda key, n: list(dict.fromkeys(_plain_clip(v, 40) for v in _as_list(data.get(key)) if isinstance(v, str) and v.strip()))[-n:]
@@ -7239,23 +7238,23 @@ def infer_hows(steps):
     for x in steps:
         if not x.get("to") and "to_use" not in (x.get("na") or []) and (x.get("who") or "").strip() in _SELF_WHO | {""} and _APPLY_RX.search(_APPROVED_RX.sub("", x.get("action") or "")):
             x["to"] = "、".join(_approvers_in(x.get("action")))  # 「課長、部長、工場長の承認をもらう」: 承認する人は、もう言ってある
+    open_to = lambda x: x.get("to") and _how_unknown(x.get("how")) and "how" not in (x.get("na") or [])  # 渡す相手がいて、渡し方がまだ分からない（「分からない」とも答えていない）
     for x in steps:
         act, tool = x.get("action") or "", (x.get("system") or "").strip()
-        if x.get("to") and _how_unknown(x.get("how")) and "how" not in (x.get("na") or []) and _FACE_RX.search(act):
+        if open_to(x) and _FACE_RX.search(act):
             x["how"] = vocab_label("methods", "verbal") or "口頭"  # 「班長に立ち会ってもらい復旧を確認する」: 顔を合わせているので、どう伝えるかは聞かない
-        if x.get("to") and _how_unknown(x.get("how")) and "how" not in (x.get("na") or []):
+        if open_to(x):
             # 「ワークフローで申請する」「材料リストをワークフローで購買課に渡す」: 回す仕組みが手順に書いてあれば、それが回し方（「どうやって渡しますか？」と聞かない）
             route = _ROUTE_RX.search(act)
             if _APPLY_RX.search(act) and tool and (tool + "で") in act and "、" not in tool:
                 x["how"] = tool
             elif route:
                 x["how"] = route.group(1).translate(_HIRAGANA)
-        if x.get("to") and _how_unknown(x.get("how")) and "how" not in (x.get("na") or []) and _CARRY_RX.search(act):
+        if open_to(x) and _CARRY_RX.search(act):
             x["how"] = vocab_label("methods", "hand") or "手渡し"  # 「検査依頼票を付けて品質保証課に持っていく」: 自分で持っていくので、手渡し
     for k, x in enumerate(steps[1:], 1):
         prev = steps[k - 1]
-        if (x.get("to") and _how_unknown(x.get("how")) and "how" not in (x.get("na") or []) and _ALSO_RX.search(x.get("action") or "")
-                and prev.get("to") and not _how_unknown(prev.get("how"))):
+        if open_to(x) and _ALSO_RX.search(x.get("action") or "") and prev.get("to") and not _how_unknown(prev.get("how")):
             x["how"] = prev["how"]  # 「上長にメールで知らせ、課長にも共有する」: 課長にも、同じ渡し方（メール）
     route = ""  # 直前の承認の手順の回し方
     for x in steps:
@@ -10661,8 +10660,7 @@ def map_vocab_try():
 
 # ----- AI の聞き取り（自動化したい業務を登録）の設定 -----
 def _intake_choices():
-    return {"fixed_keys": [k for k, *_rest in INTAKE_ITEMS], "labels": {k: label for k, label, *_rest in INTAKE_ITEMS},
-            "fixed_chips": INTAKE_FIXED_CHIPS, "when": INTAKE_WHEN,
+    return {"fixed_keys": [k for k, *_rest in INTAKE_ITEMS], "fixed_chips": INTAKE_FIXED_CHIPS, "when": INTAKE_WHEN,
             "elements": {k: label for k, label, _t in INTAKE_ELEMENTS}, "tools": {k: label for k, label, _t in INTAKE_TOOL_LINES},
             "limits": INTAKE_RULE_LIMITS, "work_patterns": C.WORK_PATTERNS, "custom_max": INTAKE_CUSTOM_MAX}
 
@@ -12539,7 +12537,7 @@ document.addEventListener("click", function (e) {
   {% with messages = get_flashed_messages(with_categories=true) %}
     {% set toasts = [] %}
     {% for category, message in messages %}
-      {% if category in ('success', 'info', 'secondary', 'message') %}
+      {% if category in ('success', 'info', 'secondary') %}
         {% set _ = toasts.append((category, message)) %}
       {% else %}
       <div class="alert alert-{{ category }} alert-dismissible fade show" role="alert">
@@ -12551,7 +12549,7 @@ document.addEventListener("click", function (e) {
     {% if toasts %}
     <div class="ui-toasts" role="status" aria-live="polite">
       {% for category, message in toasts %}
-      <div class="alert alert-{{ 'secondary' if category == 'message' else category }} alert-dismissible fade show" role="alert">
+      <div class="alert alert-{{ category }} alert-dismissible fade show" role="alert">
         <i class="bi {{ 'bi-check-circle-fill' if category == 'success' else 'bi-info-circle-fill' }}"></i>{{ message }}
         <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="閉じる"></button>
       </div>
@@ -13450,7 +13448,7 @@ document.addEventListener("click", function (e) {
 {% endblock %}
 ''',
     'flow/_macros.html': r'''
-{# 図を手で直す欄（箱・線・吹き出し）。業務マップの編集と、聞き取りの流れ図で同じものを使う（flowedit.js が動かす） #}
+{# 図を手で直す欄（箱・線・吹き出し）。業務マップの編集・業務マップのスイムレーン表示・聞き取りの流れ図で同じものを使う（flowedit.js が動かす） #}
 {% macro fe_stage(intake=False) -%}
 <div class="fe-container" id="fe-container">
   <div id="fe-mode" class="fe-mode"></div>
@@ -13467,7 +13465,7 @@ document.addEventListener("click", function (e) {
       <g id="fe-temp"></g>
     </svg>
     <div id="fe-nodes"></div>
-    <svg class="fe-svg fe-svg-top" id="fe-top"></svg>
+    <svg class="fe-svg" id="fe-top"></svg>
     <div id="fe-grips"></div>
   </div>
   <div class="fe-selection" id="fe-selection"></div>
@@ -13595,7 +13593,7 @@ document.addEventListener("click", function (e) {
   {% if show('self_rate') %}{% call card('bi-hand-thumbs-up', 'tile-blue', '自分で・一緒に取り組みたい率', num(sl.self_rate) if sl else '－', '%', '月次アンケートで「自分で取り組みたい」か「学びながら改善チームと一緒に取り組みたい」と答えた人の割合（いちばん新しい月度）', 'col-6 col-lg-4') %}{{ vs_prev('self_rate', 'pt') }}{% endcall %}{% endif %}
 </div>{% endif %}
 {% if show('wish') %}
-<h5 class="sub-title mt-3 mb-2"><span>意欲{{ C.tip("回答した人（対象外を除く）で数えます。月次アンケートの改善の進め方は、直近" ~ C.STANCE_MONTHS ~ "か月の答えで数えます。") }}</span></h5>
+<h5 class="mt-3 mb-2"><span>意欲{{ C.tip("回答した人（対象外を除く）で数えます。月次アンケートの改善の進め方は、直近" ~ C.STANCE_MONTHS ~ "か月の答えで数えます。") }}</span></h5>
 <div class="row g-3 mb-4">
   <div class="col-lg-8">
     <div class="card h-100"><div class="card-body">
@@ -14373,7 +14371,7 @@ document.addEventListener("click", function (e) {
   <a class="btn btn-primary btn-sm text-nowrap" href="{{ url_for('export.download_all') }}"><i class="bi bi-file-earmark-zip"></i> すべてまとめて出力（ZIP）</a>
 </div>
 <div class="card"><div class="card-body">
-  <table class="table align-middle mb-0 export-table">
+  <table class="table align-middle mb-0">
     <thead><tr><th>データ</th><th class="text-end">件数</th><th></th></tr></thead>
     <tbody>
     {% for x in items %}
@@ -15250,7 +15248,7 @@ window.chartKit = (function () {
   function lineOf(radius) {
     return function (label, data, color, axis) { return { type: "line", label: label, data: data, borderColor: color, backgroundColor: color, tension: 0.3, pointRadius: radius, borderWidth: 2.5, yAxisID: axis || "y", spanGaps: true }; };
   }
-  function bar(label, data, color, stack, axis) { return { type: "bar", label: label, data: data, backgroundColor: color, borderRadius: 4, borderSkipped: false, barPercentage: 0.6, stack: stack, yAxisID: axis || "y" }; }
+  function bar(label, data, color, stack) { return { type: "bar", label: label, data: data, backgroundColor: color, borderRadius: 4, borderSkipped: false, barPercentage: 0.6, stack: stack, yAxisID: "y" }; }
   function short(label) { return label.replace("年", "/").replace("月度", ""); }
   var COL = { blue: "#5b7fe3", sky: "#7cc8ec", green: "#4cc27a", orange: "#f5a742", purple: "#b98ae6", red: "#ee6a5f", pink: "#f08ea2", teal: "#3aaea4", gray: "#ada79f", indigo: "#7a6fe0" };
   return { COL: COL, X: X, PCT: PCT, Y: Y, opts: opts, draw: draw, col: col, lineOf: lineOf, bar: bar, short: short };
@@ -16494,7 +16492,7 @@ document.addEventListener("DOMContentLoaded", function () {
   }
 
   function placeNewNodes(ids) {
-    var placed = G.nodes.filter(function (n) { return n.x !== null && n.x !== undefined && ids.indexOf(n.id) === -1; });
+    var placed = G.nodes.filter(function (n) { return ids.indexOf(n.id) === -1; });
     var maxX = 0, minY = 0;
     placed.forEach(function (n) { var b = bounds(n.id); maxX = Math.max(maxX, n.x + (b ? b.w : 120)); minY = Math.min(minY, n.y); });
     var y = minY;
@@ -16918,7 +16916,7 @@ document.addEventListener("DOMContentLoaded", function () {
     laneButton();
     if (G.nodes.length) { hostLayout(); if (host) host.arranged(); }
   });
-  onClick("fe-fit", function () { if (HOSTED) hostFit(); else fitView(); });
+  onClick("fe-fit", fitView);
   onClick("fe-zoom-in", function () { if (MAPVIEW) mapZoom(1.25); else zoomAt(1.25); });
   onClick("fe-zoom-out", function () { if (MAPVIEW) mapZoom(1 / 1.25); else zoomAt(1 / 1.25); });
   if (els.zoomLabel) els.zoomLabel.addEventListener("click", function () {
@@ -17274,18 +17272,18 @@ document.addEventListener("DOMContentLoaded", function () {
     // 段: 手順1つが1段。ほかの箱は、つながっている手順のうち一番はじめの段に置く（手順につながっていない箱は、となりの箱と同じ段）
     var steps = G.nodes.filter(function (n) { return rowNo(n); }).sort(function (a, b) { return rowNo(a) - rowNo(b); }), bandOf = {};
     steps.forEach(function (s, i) { bandOf[s.id] = i; });
-    function spread(stepsOnly) {
+    function spread() {
       var got = {};
       G.edges.forEach(function (e) {
         [[e.from, e.to], [e.to, e.from]].forEach(function (pair) {
           var n = nodeById(pair[0]), m = nodeById(pair[1]);
-          if (!n || !m || bandOf[n.id] !== undefined || bandOf[m.id] === undefined || (stepsOnly && !rowNo(m))) return;
+          if (!n || !m || bandOf[n.id] !== undefined || bandOf[m.id] === undefined) return;
           got[n.id] = Math.min(got[n.id] === undefined ? Infinity : got[n.id], bandOf[m.id]);
         });
       });
       Object.keys(got).forEach(function (id) { bandOf[id] = got[id]; });
     }
-    spread(true); spread(false); spread(false);
+    spread(); spread(); spread();
     G.nodes.forEach(function (n) { if (bandOf[n.id] === undefined) bandOf[n.id] = steps.length; });
     var top = LG.edge, y = top + LG.head + LG.gap, bands = [], order = {};
     G.nodes.forEach(function (n, i) { order[n.id] = i; });
