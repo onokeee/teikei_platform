@@ -6488,6 +6488,8 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
     def cleaned(d):
         """AI の答えの state（手順は、変わったものだけを書いてくることがある）を、いまの手順に合わせて整える"""
         got = d.get("state") if isinstance(d.get("state"), dict) and d.get("state") else state
+        if got is not state:
+            got = dict(state, **got)  # AI が書き落とした項目（頻度・時間・目的など）は、いまの値のまま（変わったものだけを書いてくることがある）
         if got is not state and fast is None:
             got = dict(got, steps=_merge_steps(state["steps"], got.get("steps"), _truthy(d.get("steps_all")), answer))
         return _clean_state(got, mask=False)
@@ -6546,6 +6548,7 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
         if fast is None and not image:
             _fold_twin_steps(steps, len(state["steps"]))
             _drop_guessed_hows(state["steps"], steps, answer, {_int_or(a.split(":")[0], 0) for a in state["asking"] if a.endswith(":how")})
+            _drop_guessed_receives(state["steps"], steps, answer, topic == "term")
             said_by = _approvers_in(answer)  # 今回の答えにある、承認する人（「課長、部長、工場長の順に承認をもらう稟議書を起票します」）
             for k, x in enumerate(steps[len(state["steps"]):], len(state["steps"])):
                 later = k + 1 < len(steps) and steps[k + 1].get("to") and tell_use(steps[k + 1].get("action")) == "確認・承認する"
@@ -6847,6 +6850,19 @@ def _clean_people(parts):
     return list(dict.fromkeys(names)) if ok else []
 
 
+# 「製造課長に報告する」「課長にメールで連絡する」: 知らせる相手を、手順の文に書いてある
+_TELL_TO_RX = re.compile(r"([^\s、。，,]{2,20}?)(?:さん)?に(?:[^\s、。をにで]{1,8}で)?(?:報告|連絡|共有|提出)(?:を)?(?:する|します|して|した|しておく)")
+
+
+def _told_in(action):
+    """手順の文に書いてある、知らせる相手（「翌朝の朝会で製造課長に報告する」の製造課長）。人・部署の名前でなければ空"""
+    m = _TELL_TO_RX.search(str(action or ""))
+    if not m:
+        return ""
+    name = re.split(r"[ぁ-ゖ]+", m.group(1))[-1].strip()  # 「異常があれば課長に連絡する」の課長（ひらがなの続くところの後ろ）
+    return name if name and _clean_people([name]) == [name] and is_actor_name(name) else ""
+
+
 def _approvers_in(action):
     """手順の文に書いてある、承認する人（「稟議書を起票して、課長、部長、工場長の承認をもらう」の課長・部長・工場長）"""
     m = _APPROVER_RX.search(_APPROVED_RX.sub("", str(action or "")))
@@ -6902,6 +6918,36 @@ def _drop_guessed_hows(old_steps, new_steps, said, asked=()):
             continue  # 「集計表を課長に渡して、はんこをもらう」: 紙・はんこを渡すと言っているので、手渡し
         if not any(w.strip() and _kana(w) in text for w in words):
             x["how"] = ""
+
+
+def _drop_guessed_receives(old_steps, new_steps, answer, term=False):
+    """AI が、本人の言っていない受け取り方を入れたら外す（サーバーが本人に聞く）。
+    見るのは、言葉の意味を聞いたターン（term）の前からある手順（「エフ」は「品番とロット番号が書いてある紙の札」と答えたのに「システムで見る」）と、
+    今回の答えで増えた手順の「システムで見る」（「エフ見てロット控える」のエフ。AI は、分からない受け取り方をシステムにしがち）。
+    答えに方法の語（業務マップの区分「方法」の語）があるもの・紙と言っている手渡し・方法の区分にない言葉（「見に行く」）・前からある受け取り方、
+    システムから受け取るもの（用語集でシステムの言葉・その手順で使うシステム）はそのまま"""
+    before = {(x.get("no"), normalize_text(r.get("from"))): (r.get("how") or "").strip() for x in old_steps for r in step_receives(x)}
+    olds = {x.get("no") for x in old_steps}
+    text = _kana(answer)
+    for x in new_steps:
+        if x.get("no") in olds and not term:
+            continue
+        for r in x.get("receive") or []:
+            if x.get("no") not in olds and not term and method_of(r.get("how") or "") != "system":
+                continue  # 増えた手順で見るのは「システムで見る」だけ
+            if method_of(r.get("how") or "") == "system" and (medium_of(r.get("from")) == "system" or normalize_text(r.get("from")) == normalize_text(x.get("system"))):
+                continue
+            how = (r.get("how") or "").strip()
+            if not how or before.get((x.get("no"), normalize_text(r.get("from")))) or is_step_ref(r.get("from") or ""):
+                continue
+            row = vocab_row("methods", method_of(how)) if method_of(how) else None
+            if row is None:
+                continue
+            words = [how] + [w.lstrip("~").strip() for w in _split_words(row["words"])] + [re.sub(r"[（(][^（()）]*[）)]$", "", row["label"])]
+            if row["key"] == "hand" and _PAPER_RX.search(answer or ""):
+                continue  # 「紙の伝票を見て」: 紙で受け取ると言っている
+            if not any(w.strip() and _kana(w) in text for w in words):
+                r["how"] = ""
 
 
 # 受け取り方として、何も言っていない言葉。AI が、分からない受け取り方の欄を埋めるのに書いてくる（「メールで届く」「システムで見る」のような方法の入った言葉は、ここには来ない）
@@ -7234,10 +7280,15 @@ def infer_hows(steps):
         for r in x.get("receive") or []:
             if r.get("from") and _how_unknown(r.get("how")):
                 key = normalize_text(r["from"])
+                if _FACE_RX.search(x.get("action") or "") and is_actor_name(r["from"]):
+                    r["how"] = vocab_label("methods", "verbal") or "口頭"  # 「班長に立ち会ってもらって確認する」: 顔を合わせているので、ほかの手順の受け取り方（PHS）は引き継がない
+                    continue
                 r["how"] = known.get(key) or held.get(key) or r.get("how") or ""
     for x in steps:
         if not x.get("to") and "to_use" not in (x.get("na") or []) and (x.get("who") or "").strip() in _SELF_WHO | {""} and _APPLY_RX.search(_APPROVED_RX.sub("", x.get("action") or "")):
             x["to"] = "、".join(_approvers_in(x.get("action")))  # 「課長、部長、工場長の承認をもらう」: 承認する人は、もう言ってある
+        if not x.get("to") and "to_use" not in (x.get("na") or []) and (x.get("who") or "").strip() in _SELF_WHO | {""}:
+            x["to"] = _told_in(x.get("action"))  # 「翌朝の朝会で製造課長に報告する」: 知らせる相手は、もう言ってある（「どこかに入力したり、誰かに渡したりしますか？」と聞かない）
     open_to = lambda x: x.get("to") and _how_unknown(x.get("how")) and "how" not in (x.get("na") or [])  # 渡す相手がいて、渡し方がまだ分からない（「分からない」とも答えていない）
     for x in steps:
         act, tool = x.get("action") or "", (x.get("system") or "").strip()
@@ -7387,7 +7438,7 @@ def _gap_questions(gaps, steps, cfg):
     no = gaps[0][0]
     kinds = {(key, kind): name for g_no, key, kind, name in gaps if g_no == no}
     x = next(s for s in steps if s["no"] == no)
-    n, act, extra = _circled(no), "『" + _plain_clip(x["action"], 30) + "』", []
+    n, act, extra = _circled(no), "『" + _short(x["action"], 30) + "』", []
     at = steps.index(x)
     made = x.get("output") or (steps[at - 1].get("output") if at else "")  # 相手に渡すもの（書いていなければ、直前の手順でできたもの）
     thing = f"「{_plain_clip(made, 20)}」" if made else "それ"
