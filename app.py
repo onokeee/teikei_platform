@@ -2325,6 +2325,17 @@ def is_step_ref(text):
     return bool(STEP_REF_RE.match(str(text or "").strip()))
 
 
+def step_ref_no(text):
+    """「手順13」「⑬」「13番目」の番号。番号のない「前の手順」と、前の手順を指さない言葉は 0"""
+    s = str(text or "").strip()
+    if not is_step_ref(s):
+        return 0
+    m = re.search(r"[0-9０-９]+", s)
+    if m:
+        return int(m.group())
+    return next((k for k, c in enumerate(_CIRCLED, 1) if c in s), 0)
+
+
 def place_kind(method):
     """方法が置き場所（共有フォルダ・システム。ものを置いておく所）か"""
     row = vocab_row("methods", method) if method else None
@@ -6228,6 +6239,8 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
                 later = k + 1 < len(steps) and steps[k + 1].get("to") and tell_use(steps[k + 1].get("action")) == "確認・承認する"
                 if said_by and not x.get("to") and not later and "to_use" not in (x.get("na") or []) and _APPLY_RX.search(_APPROVED_RX.sub("", x.get("action") or "")):
                     x["to"] = "、".join(said_by)  # AI が手順の文から承認する人を落としても、本人に聞き直さない
+        if fast is None:
+            _drop_empty_hows(state["steps"], steps)
         infer_hows(steps)
     done, missing, show = False, [], []  # show: 画面に出す似た業務の id
     asked, asking, items_asked = list(state["asked"]), [], list(state["items"])
@@ -6522,6 +6535,40 @@ def _drop_guessed_hows(old_steps, new_steps, said, asked=()):
             x["how"] = ""
 
 
+# 受け取り方として、何も言っていない言葉。AI が、分からない受け取り方の欄を埋めるのに書いてくる（「メールで届く」「システムで見る」のような方法の入った言葉は、ここには来ない）
+_EMPTY_HOW_RX = re.compile(r"^(?:で|を|から|に)?(?:受け?取(?:る|り|って|った)?|受領(?:する)?|もらう|もらって|いただく|届く|届いた|来る|くる|見る|みる|確認(?:する)?|参照(?:する)?|使う|使用(?:する)?|取得(?:する)?|入手(?:する)?)$")
+
+
+# 置き場所の名前（そこにある、と分かっている受け取り元）。「製造課の書庫」から「見る」ものに、「どこにありますか？」と聞かない。
+# 部署の名前にもなる言葉（倉庫・現場・事務所）は入れない（「倉庫から受け取る」は、どう受け取るかを聞く）
+_PLACE_NAME_RX = re.compile(r"書庫|保管庫|棚(?!卸)|机|キャビネット|ロッカー|引き出し|掲示板|ホワイトボード|フォルダ|サーバ|ドライブ|クラウド|サイト|ポータル|ボックス|[Bb][Oo][Xx]")
+
+
+# 運び方・連絡の道具。区分にない言葉でも、受け取り方として中身がある（「宅配便／現品／宅配便」を外して「宅配便は、どこにありますか？」と聞かない）
+_SENT_BY_RX = re.compile(r"便$|郵便|郵送|宅配|配送|配達|無線|内線|電話|FAX|ファクス|ファックス|LINE|チャット|EDI|ワークフロー|電子決裁|回覧|会議|朝礼|打ち合わせ|ミーティング", re.I)
+
+
+def _drop_empty_hows(old_steps, new_steps):
+    """AI が受け取り方に、何も言っていない言葉（「受け取る」「届く」「見る」）や、受け取り元・受け取るものの名前そのもの（「部品在庫表」）を入れたら外す。
+    入ったままだと、分かっているものとして扱い、「どこにありますか？」「どうやって受け取りますか？」を聞かずに終わる（置き場所・受け取り方が流れ図に出ない）。
+    システムから受け取るものは「システムで見る」にする。運び方（宅配便）、受け取り元が置き場所（共有フォルダ・書庫）のもの、前からある受け取り方（本人が図の上で書いたものも）はそのまま"""
+    had = {(normalize_text(r["from"]), normalize_text(r["how"])) for y in old_steps for r in step_receives(y) if r["how"]}
+    for x in new_steps:
+        changed = False
+        for r in x.get("receive") or []:
+            how = str(r.get("how") or "").strip()
+            if not (how and r.get("from")) or is_step_ref(r["from"]) or method_of(how) or _SENT_BY_RX.search(vnorm(how)) or (normalize_text(r["from"]), normalize_text(how)) in had:
+                continue
+            if medium_of(r["from"]) != "system" and (method_of(r["from"]) or _PLACE_NAME_RX.search(vnorm(r["from"]))):
+                continue  # どこにあるかは、もう言ってある
+            if _EMPTY_HOW_RX.match(how) or normalize_text(how) in (normalize_text(r["from"]), normalize_text(r.get("what"))):
+                r["how"] = "システムで見る" if medium_of(r["from"]) == "system" else ""
+                changed = True
+        if changed:
+            hows = list(dict.fromkeys(r["how"] for r in x["receive"] if r.get("how")))
+            x["how_from"] = hows[0] if len(hows) == 1 else ""
+
+
 def _keep_filled(old_steps, new_steps, answer):
     """AI が、本人に言われずに消した手順の要素（受け取り方・渡し方・渡す相手など）を戻す。
     本人が「違う」「直したい」と言った答えのとき、手順が減った・入れ替わったときは戻さない"""
@@ -6701,6 +6748,21 @@ def _unknown_givers(steps):
     return {normalize_text(r["from"]) for y in steps if "how" in (y.get("na") or ()) for r in step_receives(y) if r["from"] and not is_step_ref(r["from"]) and _how_unknown(r["how"])}
 
 
+def _split_into_later(steps, i):
+    """i 番目の手順の渡す相手の全員に、その手順のものを受け取った後ろの手順が、分かっている渡し方で渡している
+    （「請求書を客先に送る」のあとに「8割はメールで送る」「2割は印刷して手渡す」と、内訳の手順がある）。渡し方は内訳の手順にあるので、聞かない"""
+    x = steps[i]
+    names = {normalize_text(n) for n in _names(x.get("to"))}
+    done = set()
+    for j in range(i + 1, len(steps)):
+        y = steps[j]
+        if not y.get("to") or _how_unknown(y.get("how")):
+            continue
+        if any(is_step_ref(r["from"]) and (step_ref_no(r["from"]) or steps[j - 1]["no"]) == x["no"] for r in step_receives(y)):
+            done |= {normalize_text(n) for n in _names(y["to"])}
+    return bool(names) and names <= done
+
+
 def step_gaps(steps, cfg, closing=False):
     """手順ごとの、まだ確かめていない必須要素。管理で確かめることにした要素のうち、手順に入っておらず、本人が「ない・分からない」とも答えていない（na にない）もの。
     1つの手順の1つの要素につき1件: (手順の番号, 要素, 何が足りないか, 名前)。
@@ -6729,7 +6791,7 @@ def step_gaps(steps, cfg, closing=False):
             row = next((r for r in recs if r["from"] and not is_step_ref(r["from"]) and _how_unknown(r["how"]) and normalize_text(r["from"]) not in unknown_from), None)
             if row:
                 gaps.append((no, "how", "from", row["from"]))
-            elif x.get("to") and _how_unknown(x.get("how")):
+            elif x.get("to") and _how_unknown(x.get("how")) and not _split_into_later(steps, i):
                 gaps.append((no, "how", "to", x["to"]))
         if on.get("to_use", True) and "to_use" not in na:
             vague = next((v for v in [x.get("system") or ""] + _names(x.get("to")) if is_vague(v, who=v != x.get("system"))), "")
@@ -6767,6 +6829,11 @@ def infer_hows(steps):
     if first and not first.get("receive") and first.get("system") and (first["system"] + "から") in (first.get("action") or "") and "receive" not in (first.get("na") or []):
         # 「販売管理システムから出荷実績を出す」: 取り出し元は、そのシステム（もう言ってあることを聞き直さない）
         first["receive"] = [{"from": first["system"], "what": first.get("output") or "", "how": "システムで見る" if medium_of(first["system"]) == "system" else ""}]
+    for x in steps:
+        for r in x.get("receive") or []:
+            # 「基幹システムの販売管理から前月の出荷実績をCSVで出す」: そのシステムから出す、と言ってある（AI が受け取り方を空で返しても「どうやって受け取りますか？」と聞かない）
+            if r.get("from") and _how_unknown(r.get("how")) and medium_of(r["from"]) == "system" and (r["from"] + "から") in (x.get("action") or "") and "receive" not in (x.get("na") or []):
+                r["how"] = "システムで見る"
     known = {}  # 受け取り元 → 分かっている受け取り方（同じ受け取り元を、ほかの手順で聞き直さない）
     for x in steps:
         for r in x.get("receive") or []:
@@ -8940,6 +9007,27 @@ def api_flow():
 _STATE_TEXT_FIELDS = (("output", "outputs"), ("inputs_note", "sources"), ("output_users_note", "recipients"), ("pains_note", "pains"))
 
 
+def final_outputs(steps):
+    """手順から見た、この業務でできるもの: だれかに渡す手順のできるもの（渡す手順がなければ、最後にできたもの）"""
+    made = [v for x in steps if x.get("to") for v in _names(x.get("output"))] or next((_names(x.get("output")) for x in reversed(steps) if (x.get("output") or "").strip()), [])
+    out = []
+    for v in made:
+        if not any(normalize_text(v) == normalize_text(w) for w in out):
+            out.append(v)
+    return out
+
+
+def _with_summary(state):
+    """聞き取りのまとめ（できるもの・渡す相手）が空・足りないときは、手順から足す。
+    まとめは AI が書くので、手順に入っていても書き落とすことがある（そのままだと、AI の仕上げが使えないとき、できるものが空・渡す相手が一部だけで登録される）"""
+    steps = state["steps"]
+    names = []
+    for n in list(state["recipients"]) + [n for x in steps for n in _names(x.get("to"))]:
+        if not any(normalize_text(n) == normalize_text(m) for m in names):  # AI が同じ名前を2回書いていても、1つにする
+            names.append(n)
+    return dict(state, outputs=(list(state["outputs"]) or final_outputs(steps))[:10], recipients=names[:10])
+
+
 def _fill_text_fields(task, state):
     for field, key in _STATE_TEXT_FIELDS:
         if not (getattr(task, field) or "").strip() and state[key]:
@@ -9060,8 +9148,8 @@ def api_task_create():
     r, err = _need_respondent(data.get("emp_id"))
     if err:
         return err
-    state = _clean_state(data.get("state") or {})
-    raw_state = _clean_state(data.get("state") or {}, mask=False)
+    state = _with_summary(_clean_state(data.get("state") or {}))
+    raw_state = _with_summary(_clean_state(data.get("state") or {}, mask=False))
     messages = [dict(m, text=mask_person_names(m["text"])) for m in _clean_messages(data.get("messages"))]
     errors = {}
     name = mask_person_names(str(data.get("name") or "").strip() or state["title"])[:200]
