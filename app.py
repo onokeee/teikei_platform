@@ -27,8 +27,9 @@ from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid
 from types import SimpleNamespace as _NS
 
-from flask import Blueprint, Flask, Request, Response, abort, current_app, flash, g, has_request_context, jsonify, redirect, render_template, request, session, url_for
+from flask import Blueprint, Flask, Request, Response, abort, current_app, flash, g, has_app_context, has_request_context, jsonify, redirect, render_template, request, session, url_for
 from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy.exc import IntegrityError
 from jinja2 import DictLoader
 from markupsafe import Markup
 
@@ -635,6 +636,26 @@ class Employee(db.Model):
     created_at = db.Column(db.DateTime, default=datetime.now)
 
     workplace = db.relationship("Workplace")
+
+class Term(db.Model):
+    """用語集（この職場・業界の言葉）。聞き取りで出てきた言葉を貯め、次の聞き取りと登録時の AI 分析に渡す"""
+    __tablename__ = "terms"
+    id = db.Column(db.Integer, primary_key=True)
+    word = db.Column(db.String(60), unique=True, nullable=False)
+    aliases = db.Column(db.String(300), default="")  # 別の呼び方（「、」区切り）
+    category = db.Column(db.String(20), default="other")  # 分類（TERM_CATEGORIES のキー）
+    description = db.Column(db.String(300), default="")
+    emp_id = db.Column(db.String(50), default="")  # 登録者のユーザーID（管理者にだけ見せる）
+    workplace = db.Column(db.String(100), default="")  # 登録者の Gr・役割（利用者に見せるのはこちら）
+    source = db.Column(db.String(10), default="manual")  # asked: 本人に聞いた / ai: AI が推定 / manual: 手動
+    task_name = db.Column(db.String(200), default="")  # 最初に出てきた業務
+    checked = db.Column(db.Boolean, default=False)  # 管理者が確かめた
+    updated_at = db.Column(db.DateTime, default=datetime.now, onupdate=datetime.now)
+    created_at = db.Column(db.DateTime, default=datetime.now)
+
+    @property
+    def aliases_list(self):
+        return _split_words(self.aliases)
 
 class MonthlySurvey(db.Model):
     __tablename__ = "monthly_surveys"
@@ -1844,13 +1865,95 @@ def _masked(text, row):
 def _row_search(row, text):
     return row["_rx"].search(_masked(text, row)) if row and row["_rx"] else None
 
-def vocab_match(group, text, vocab=None):
+# ----- 用語集（この職場・業界の言葉） -----
+# 分類: キー → (名前, 業務マップの区分のグループ, その区分のキー)。業務マップの区分と同じ分け方なので、用語に入れた言葉は、そのまま人・システム・書類の見分けに効く
+TERM_CATEGORIES = OrderedDict([
+    ("system", ("システム", "media", "system")), ("doc", ("書類・ファイル", "media", "doc")),
+    ("boss", ("上司・役職", "actors", "boss")), ("team", ("職場の人", "actors", "team")), ("dept", ("他部署", "actors", "dept")), ("external", ("取引先・社外", "actors", "external")),
+    ("method", ("渡し方・運び方", "", "")), ("other", ("その他", "", "")),
+])
+TERM_SOURCES = OrderedDict([("asked", "本人に聞いた"), ("ai", "AI が推定"), ("manual", "手動")])
+TERM_PART_MIN = 3  # 名前の一部として見分けるのは、この字数以上の言葉だけ（「直長」のような短い言葉は、名前がその言葉そのもののときだけ）
+
+
+def _term_key(text):
+    return normalize_text(vnorm(text))
+
+
+def _term_index():
+    """用語の索引: exact は そろえた言葉 → 用語、rx は名前の一部として探す正規表現。
+    1回のリクエストの中だけ覚える（リクエストの外では、アプリの文脈の中だけ）。用語を変えたら _terms_changed() で捨てる"""
+    cached = request.environ.get("app.terms") if has_request_context() else (g.get("term_index") if has_app_context() else None)
+    if cached is not None:
+        return cached
+    exact = {}
+    try:
+        rows = Term.query.order_by(Term.id).all()
+    except Exception:  # テーブルがまだない（起動の途中）
+        rows = []
+    for t in rows:
+        row = {"id": t.id, "word": t.word, "category": t.category if t.category in TERM_CATEGORIES else "other", "description": t.description or ""}
+        for w in [t.word] + t.aliases_list:
+            if _term_key(w):
+                exact.setdefault(_term_key(w), row)
+    # keys: (そろえた言葉, 英数字だけの言葉の探し方, 用語) を長い順に。英数字だけの言葉は、ほかの英単語の中では当てない（「EDI」を「Credit Memo」の中で当てない）
+    index = {"exact": exact, "keys": [(k, re.compile(r"(?<![a-z0-9])" + re.escape(k) + r"(?![a-z0-9])") if k.isascii() and k.isalnum() else None, exact[k])
+                                      for k in sorted(exact, key=len, reverse=True)]}
+    if has_request_context():
+        request.environ["app.terms"] = index
+    elif has_app_context():
+        g.term_index = index
+    return index
+
+
+def _terms_changed():
+    """用語を足した・直した・消したあとに呼ぶ（同じリクエストの中でも、新しい用語で見分ける）"""
+    if has_request_context():
+        request.environ.pop("app.terms", None)
+    if has_app_context():
+        g.pop("term_index", None)
+
+
+def _terms_in(text, min_len=1):
+    """文・名前の中にある用語（そろえた言葉が min_len 字以上のもの。長い言葉から）"""
+    key = _term_key(text)
+    if key:
+        for k, rx, row in _term_index()["keys"]:
+            if len(k) >= min_len and (rx.search(key) if rx else k in key):
+                yield row
+
+
+def term_of(text, part=False):
+    """用語集にある言葉なら、その用語（word・category・description）。part なら、名前の中に用語（TERM_PART_MIN 字以上）があるときも"""
+    key = _term_key(text)
+    if not key:
+        return None
+    row = _term_index()["exact"].get(key)
+    return row if row or not part else next(_terms_in(text, TERM_PART_MIN), None)
+
+
+def _term_vocab_key(group, text, part, vocab):
+    """用語の分類を、業務マップの区分のキーに（その区分のグループの言葉でなければ None）。part なら、名前の中の用語のうち、そのグループの最初のもの"""
+    if part and group == "media" and _ACTOR_TAIL_RX.search(str(text).strip()):
+        return None  # 部署・人の呼び名（「生産管理課」「トレサビ担当」）は、名前の中にシステムの用語（「生産管理」）があっても、人・部署
+    for row in (_terms_in(text, TERM_PART_MIN) if part else [term_of(text)]):
+        _label, g, key = TERM_CATEGORIES[row["category"]] if row else ("", "", "")
+        if g == group and vocab_row(group, key, vocab):
+            return key
+    return None
+
+
+def vocab_match(group, text, vocab=None, part=True):
+    """名前から、業務マップの区分を見分ける。用語集に登録した言葉は区分の言葉より先に見て、名前の一部が用語のときは区分の言葉のあとに見る（part が False なら見ない）"""
     if not str(text or "").strip():
         return None
+    known = _term_vocab_key(group, text, False, vocab)
+    if known:
+        return known
     for row in (vocab or map_vocab())[group]:
         if _row_search(row, text):
             return row["key"]
-    return None
+    return _term_vocab_key(group, text, True, vocab) if part else None
 
 def vocab_row(group, key, vocab=None):
     return next((r for r in (vocab or map_vocab())[group] if r["key"] == key), None)
@@ -1860,7 +1963,9 @@ def vocab_label(group, key):
     return row["label"] if row else ""
 
 def medium_of(name, hint=None, vocab=None):
-    return vocab_match("media", name, vocab) or (hint if hint and vocab_row("media", hint, vocab) else None) or "unknown"
+    # 渡し方から分かる形（紙で受け取る「トレサビの出力」）は、名前の一部の用語（「トレサビ」＝システム）より先
+    return (vocab_match("media", name, vocab, part=False) or (hint if hint and vocab_row("media", hint, vocab) else None)
+            or _term_vocab_key("media", name, True, vocab) or "unknown")
 
 def method_of(text, vocab=None):
     return vocab_match("methods", text, vocab) or ""
@@ -5698,7 +5803,7 @@ def _call_ai(system, user_input, tools=None, handlers=None):
 
 # ----- AI の聞き取りの設定（管理メニューで変えられる。指示書はここから組み立てる） -----
 INTAKE_CONFIG_KEY = "intake_config"
-INTAKE_RULE_LIMITS = {"max_questions": (1, 20), "step_limit": (3, 50), "min_steps": (1, 30), "reply_chars": (20, 200), "chips_min": (1, 10), "chips_max": (1, 10)}
+INTAKE_RULE_LIMITS = {"max_questions": (1, 20), "step_limit": (3, 50), "min_steps": (1, 30), "reply_chars": (20, 200), "chips_min": (1, 10), "chips_max": (1, 10), "term_asks": (0, 5)}
 INTAKE_CUSTOM_MAX = 10  # 追加できる質問の数
 INTAKE_WHEN = (("all", "全員"), ("shift", "交代勤務の人だけ"), ("normal", "普通勤務の人だけ"))
 INTAKE_FIXED_CHIPS = {"shift": SHIFT_OPTIONS, "frequency": FREQUENCIES, "duration": DURATIONS}
@@ -5729,6 +5834,7 @@ INTAKE_ITEMS = (
 )
 DEFAULT_INTAKE_CONFIG = {
     "max_questions": INTAKE_MAX_QUESTIONS, "step_limit": INTAKE_STEP_LIMIT, "min_steps": 2, "reply_chars": 60, "chips_min": 2, "chips_max": 6,
+    "term_asks": 2,  # 1回の聞き取りで、知らない言葉の意味を本人に聞く数（0 なら聞かない。AI が分かる言葉は、聞かずに用語集に入れる）
     "chip_done": "ここまで（手順はこれで全部）", "unknown_chips": "分からない、特にない",
     "tone": "やさしい言葉で、相手の答えに一言だけ反応してから聞く（例:「なるほど、まず実績を出すんですね。次に何をしますか？」）",
     "items": [{"key": k, "label": label, "ask": ask, "chips": chips, "when": when, "counted": counted, "optional": optional, "on": on} for k, label, ask, chips, when, counted, optional, on in INTAKE_ITEMS],
@@ -5904,6 +6010,11 @@ def build_intake_prompt(cfg, work_pattern=None, methods=None):
         "- 相手が「違う」「直したい」と言ったら、state を直して done は false のまま確認し直す。直したところは reply で一言伝える（例:「②の渡す相手を上長に直しました。」）。どこが違うのか読み取れないときは、推測で直さず、どこが違うかを聞く。",
         "- 写真が読めないときは、そう伝えて文字で教えてほしいと頼む。",
         "- 推測で手順を作らない。相手が言ったことだけを入れる。",
+        "- 本人の今回の答えに、この職場・業界の言葉（システム・帳票・設備・役職・部署・取引先の呼び名や、略語）が出てきたら terms に入れる（1回に3つまで）。"
+        "「## 用語」にある言葉・だれでも知っているふつうの言葉（メール、Excel、課長、会議、共有フォルダ）・人の名前・説明の句（「設備故障を連絡する人」）・名前を見れば何のことか分かる言葉（「保全管理システム」「部品在庫表」「設備図面」）は入れない。"
+        f"word は本人が言ったとおりの言葉。category は {'／'.join(label for label, _g, _k in TERM_CATEGORIES.values())} から1つ。description は、本人の話と一般の知識から分かる範囲で40字以内（分からなければ空）。"
+        "業界で広く使われている言葉（乙仲、サプライヤー、ミルシート、かんばん）は、意味を知っている言葉として sure を true にする。"
+        "その言葉が何を指すのか、本人の話からも一般の知識からもはっきりしないとき（社内だけで通じそうな略語・呼び名）は、sure を false にして category と description を空にする（サーバーが本人に聞く。reply では聞かない）。",
         "- 本人が答えたことは、まず state に入れる。本人が次の手順を答えたら、足りない要素が残っていても、似た業務を確かめるときでも、先にその手順を steps に足す（本人の答えを取りこぼしたまま、別の質問をしない）。",
         "- title（業務名）の言い回しを整えるのは、手順を聞く前だけ。手順が入ったあとは変えない。本人の答え（手順や、似た業務への感想）を業務名にしない。入っている手順を、本人に言われずに消さない。",
         *(["- 本人以外の人がやる作業（例:「上長がまとめて課長に出す」）は、本人の手順に混ぜず、who にその人を書いた別の手順にする。「上長が使う。課長に提出する」のように、だれがやる作業か読み取れないときは、決めつけずに「課長に提出するのは、あなたですか、上長ですか？」と確かめる（unsure を true にする）。"]
@@ -5930,7 +6041,8 @@ def build_intake_prompt(cfg, work_pattern=None, methods=None):
         "}",
         "",
         "出力はこの JSON オブジェクトだけ（前後に説明を付けない）。相手の答えが分かりにくくて聞き返すときも、文だけで返さず、聞き返す文を reply に入れてこの形で返す:",
-        '{"reply": "<相手への一言と次の質問>", "chips": ["<選択肢>"], "done": false, "remaining": <残り質問数>, "similar": false, "unsure": false, "steps_all": false, "state": {...}}',
+        '{"reply": "<相手への一言と次の質問>", "chips": ["<選択肢>"], "done": false, "remaining": <残り質問数>, "similar": false, "unsure": false, "steps_all": false, "terms": [{"word": "<言葉>", "category": "<分類>", "description": "<説明>", "sure": true}], "state": {...}}',
+        "- terms は、今回の答えに出てきたこの職場・業界の言葉（なければ []）。",
         "- steps_all は、state.steps に全部の手順を書いたときだけ true（手順を途中に入れる・消す・入れ替えるとき）。変わった手順だけを書いたときは false。",
         "- unsure は、本人の答えがあいまいで state に入れられず、reply で聞き返すときだけ true にする。それ以外は false。",
         "- similar は、道具で見つかった似た業務（別の人の業務）について本人に確かめるときと、本人がその業務を見たいと言ったときに true にする（画面の流れ図の下に、その業務の手順と流れ図が出る）。それ以外は false。",
@@ -6010,7 +6122,7 @@ def _finalize_prompt():
 
 def _intake_state_default():
     return {"title": "", "steps": [], "sources": [], "outputs": [], "recipients": [], "purpose": "", "frequency": None, "duration": None, "shift": None, "pains": [], "unknowns": [], "notes": [], "checked": [], "found": [], "asked": [], "asking": [],
-            "closed": False, "topic": "", "items": [], "unsure": 0}
+            "closed": False, "topic": "", "items": [], "unsure": 0, "term": "", "terms_asked": [], "terms_wait": [], "terms_new": [], "terms_told": []}
 
 
 def _masked_clip(value, limit):
@@ -6092,7 +6204,162 @@ def _clean_state(data, mask=True):
     base["topic"] = data["topic"][:30] if isinstance(data.get("topic"), str) else ""  # 直前の返事で聞いたこと（next: 次の手順／gap: 必須要素／item:項目／similar／unsure／confirm／start）
     base["items"] = [v[:20] for v in _as_list(data.get("items")) if isinstance(v, str) and v.strip()][-40:]  # 手順のあとに聞いた項目（聞いた回数だけ入る）
     base["unsure"] = min(9, max(0, _int_or(data.get("unsure"), 0)))  # AI が自分から聞き返した回数
+    words = lambda key, n: list(dict.fromkeys(_plain_clip(v, 40) for v in _as_list(data.get(key)) if isinstance(v, str) and v.strip()))[-n:]
+    base["term"] = _plain_clip(data["term"], 40) if isinstance(data.get("term"), str) else ""  # 直前の返事で、意味を聞いた言葉
+    base["terms_asked"] = words("terms_asked", 10)  # 意味を本人に聞いた言葉（聞くのは、設定の数まで）
+    base["terms_wait"] = words("terms_wait", 5)  # AI も分からなかった言葉（これから本人に聞く）
+    base["terms_new"] = words("terms_new", 6)  # 手順に出てきた、見分けられない名前（次に AI を呼ぶときに、何のことかを答えさせる）
+    base["terms_told"] = words("terms_told", 40)  # AI に答えさせた名前（同じ名前を何度も渡さない）
     return base
+
+
+# ----- 用語集: 聞き取りで出てきた言葉を見つける・本人に聞く・登録する -----
+_TERM_BAD_RX = re.compile(r"[を、。，,？！?!\s「」『』（）()：:／/]|する|した|して|される|できる|ている|ください")  # 言葉ではなく、説明の句・文
+_TERM_COUNT_RX = re.compile(r"[0-9]+(?:人|名|社|件|個|枚|回|日|月|年|時|分|割|%)?$")
+_TERM_ORG_TAIL_RX = re.compile(r"(?:[部課係室班組]|グループ|チーム|センター|工場|支店|営業所|さん|様|氏|担当|担当者)$")  # 部署・人の呼び名（「資材課」「経理担当」）。名前を見れば分かるので、用語にしない
+# 本人の説明から分類を決める語（AI が分類を返さなかったとき。上から順に見る）
+_TERM_GUESS = (("system", r"システム|ソフト|アプリ|ツール|画面|サイト|データベース|DB|クラウド|サーバ"),
+               ("doc", r"[表票帳紙札]|書(?![かきくけこい])|図面|ファイル|シート|資料|伝票|リスト|ノート|一覧|ラベル|カード"),
+               ("external", r"会社|(?<!作)業者|メーカー|取引先|お客|客先|仕入|外注|社外|商社|運送"), ("dept", r"部署|部門|[課係]|グループ|チーム|センター|工場"),
+               ("boss", r"[班係課部組職直工社店所]長|リーダー|上司|役職|責任者|監督|マネージャ|主任"), ("team", r"人|担当|作業者|メンバー|オペレーター|係員"),
+               ("method", r"便|運[ぶび搬]|配送|渡し方|届け|送り方|方式|やり方|手段"))
+
+
+def term_label(category):
+    return TERM_CATEGORIES.get(category, TERM_CATEGORIES["other"])[0]
+
+
+def _term_category(value):
+    """分類の名前・キー（AI の答え・画面の入力）を、分類のキーに。分類でなければ空"""
+    v = vnorm(_as_text(value)).strip()
+    if v in TERM_CATEGORIES:
+        return v
+    for key, (label, _g, _k) in TERM_CATEGORIES.items():
+        if v == label or (v and v in label.split("・")):
+            return key
+    return {"部署": "dept", "人": "team", "書類": "doc", "役職": "boss", "取引先": "external", "社外": "external", "渡し方": "method"}.get(v, "")
+
+
+def _vocab_word(word):
+    """業務マップの区分に、言葉そのものが入っている（「メール」「課長」「Excel」。だれでも知っている言葉なので、用語にしない）"""
+    w = vnorm(word).strip().lower()
+    vocab = map_vocab()
+    return any(w == x.lstrip("~").strip().lower() for group in VOCAB_GROUPS for row in vocab[group] for x in _split_words(row["words"]) + [vnorm(row["label"])])
+
+
+def _term_word_ok(word):
+    """用語にできる言葉か: 2〜30字の言葉で、説明の句・数・人の名前・部署の呼び名・あいまいな呼び方・Gr・役割の名前・区分の言葉そのものではない"""
+    w = vnorm(word).strip()
+    if not (2 <= len(w) <= 30) or _TERM_BAD_RX.search(w) or _TERM_COUNT_RX.fullmatch(w) or _NO_NAME_RX.match(w) or is_step_ref(w) or _TERM_ORG_TAIL_RX.search(w):
+        return False
+    if mask_person_names(w) != w or vague_name(w) or vague_name(w, who=True) or _vocab_word(w):
+        return False
+    return not any(vnorm(found).strip() == w for found, _wp in _workplace_names())
+
+
+def _clean_terms(value, said):
+    """AI の答えの terms を整える。本人が言っていない言葉・用語にできない言葉・もう用語集にある言葉は捨てる。
+    sure（AI が何のことか分かった）でないものは、分類と説明を空にする。
+    用語集にあって説明のない言葉は、AI が説明を書いてきたら、説明だけを受け取る（known を付ける）"""
+    said_key, out, seen = _term_key(said), [], set()
+    for x in _as_list(value)[:8]:
+        if not isinstance(x, dict):
+            continue
+        word = vnorm(_as_text(x.get("word"))).strip().strip("「」『』\"'")[:40]
+        key = _term_key(word)
+        if not key or key in seen or key not in said_key:
+            continue
+        seen.add(key)
+        description = _masked_clip(_as_text(x.get("description")), 100)
+        known = term_of(word)
+        if known:
+            if not known["description"] and description and _truthy(x.get("sure", True)):
+                out.append({"word": known["word"], "category": known["category"], "description": description, "sure": True, "known": True})
+            continue
+        if not _term_word_ok(word):
+            continue
+        category = _term_category(x.get("category"))
+        sure = _truthy(x.get("sure", True)) and bool(category)
+        out.append({"word": word, "category": category if sure else "", "description": description if sure else "", "sure": sure})
+    return out
+
+
+def describe_term(word, description):
+    """用語集にある言葉に、説明を足す（説明がまだなく、管理者が確かめていないものだけ）"""
+    row = term_of(word)
+    term = db.session.get(Term, row["id"]) if row else None
+    if term is None or term.description or term.checked or not str(description or "").strip():
+        return False
+    term.description = str(description).strip()[:300]
+    db.session.flush()
+    _terms_changed()
+    return True
+
+
+def _name_known(name):
+    """名前を見れば、何のことか見分けられる（区分の言葉が入っている「保全管理システム」「部品在庫表」、人・部署、運び方、手元のもの）"""
+    return bool(medium_of(name) != "unknown" or is_actor_name(name) or method_of(name) or _THING_TAIL_RX.search(name) or _LOCAL_RX.search(name) or _SENT_BY_RX.search(vnorm(name)))
+
+
+def _unknown_names(steps):
+    """手順に出てきた名前（受け取り元・渡す相手・使う道具・やる人）のうち、何のことか見分けられないもの（業務マップの区分にも、用語集にもない）"""
+    out = []
+    for x in steps:
+        names = [r["from"] for r in step_receives(x) if r["from"] and not is_step_ref(r["from"])] + _names(x.get("to")) + _names(x.get("system")) + _names(x.get("who"))
+        for n in (n.strip() for n in names):
+            if n not in out and _term_word_ok(n) and not term_of(n, True) and not _name_known(n):
+                out.append(n)
+    return out[:6]
+
+
+def _guess_term(word, answer):
+    """「〇〇は、何のことですか？」への本人の説明から、分類と説明を決める（AI が返さなかったとき）"""
+    text = vnorm(answer).strip()
+    category = next((key for key, rx in _TERM_GUESS if re.search(rx, text)), "other")
+    return {"word": word, "category": category, "description": _masked_clip(text, 100), "sure": True}
+
+
+def _term_chips():
+    return [label for key, (label, _g, _k) in TERM_CATEGORIES.items() if key != "other"] + ["分からない"]
+
+
+def save_term(word, category, description="", source="manual", emp_id="", workplace="", task_name="", aliases=""):
+    """用語集に足す（同じ言葉・別の呼び方がもうあれば足さない）。足した Term（足さなければ None）"""
+    word = vnorm(word).strip()[:60]
+    _terms_changed()  # AI を待つ間に、ほかの人が同じ言葉を登録していることがある: いまの用語集で確かめる
+    if not _term_key(word) or term_of(word):
+        return None
+    term = Term(word=word, aliases="、".join(w for w in _split_words(aliases) if _term_key(w) != _term_key(word) and not term_of(w))[:300],
+                category=category if category in TERM_CATEGORIES else "other", description=str(description or "").strip()[:300],
+                source=source if source in TERM_SOURCES else "manual", emp_id=str(emp_id or "")[:50], workplace=str(workplace or "")[:100],
+                task_name=mask_person_names(str(task_name or ""))[:200], checked=source == "manual")
+    db.session.add(term)
+    try:
+        db.session.flush()
+    except IntegrityError:  # 確かめた直後に、ほかの人が同じ言葉を登録した
+        db.session.rollback()
+        term = None
+    _terms_changed()
+    return term
+
+
+def _values_text(value):
+    """dict・list の中の、文字の値だけをつないだ文（キーの名前と、分からない要素の印 na は入れない）"""
+    if isinstance(value, dict):
+        return " ".join(_values_text(v) for k, v in value.items() if k != "na")
+    if isinstance(value, (list, tuple)):
+        return " ".join(_values_text(v) for v in value)
+    return value if isinstance(value, str) else ""
+
+
+def _terms_note(text, limit=20, intake=True):
+    """文に出てくる用語の説明（AI に渡す。この職場の言葉を踏まえて読ませる）"""
+    rows = list({row["id"]: row for row in _terms_in(text)}.values())
+    if not rows:
+        return ""
+    lines = [f"- {r['word']}（{term_label(r['category'])}）" + (f": {r['description']}" if r["description"] else "（説明なし）" if intake else "") for r in rows[:limit]]
+    rule = "。ここにある言葉は terms に入れない。「説明なし」の言葉だけは、本人の話から意味が分かったら、description を付けて terms に入れる" if intake else ""
+    return "\n\n## 用語（この職場の言葉。この意味で読む" + rule + "）\n" + "\n".join(lines)
 
 
 _NO_NAME_RX = re.compile(r"^(?:不明|分からない|わからない|未確認|未定|なし|無し|特にな[いし]|[?？\-ー―]+)$")  # AI が、分からない要素に書いてくる語（名前ではない）
@@ -6103,8 +6370,9 @@ _RENAME_RX = re.compile(r"業務名|業務の名前|タイトル")  # 本人が�
 _RESTART_RX = re.compile(r"最初から|やり直|全部(?:消|やめ)")  # 本人が手順を最初からやり直したいと言っている
 
 
-def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools=None, origin="", similar_for=None):
-    """similar_for(AI の similar, 新しい state, 返事) は、画面に出せる似た業務の id を返す関数（なければ似た業務は出さない）"""
+def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools=None, origin="", similar_for=None, registrant=None):
+    """similar_for(AI の similar, 新しい state, 返事) は、画面に出せる似た業務の id を返す関数（なければ似た業務は出さない）。
+    registrant は、用語集の登録者（ユーザーID, Gr・役割）。渡さなければ、用語は登録せず、言葉の意味も聞かない"""
     recent = messages[-24:]
     with_image = lambda text: [{"type": "text", "text": text}, {"type": "image_url", "image_url": {"url": image, "detail": "auto"}}]
     said = lambda m: str(m.get("text") or "").strip() or "（空）"
@@ -6143,7 +6411,10 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
         state["items"] = state["items"] + [topic[5:]] * ITEM_ASK_LIMIT  # 「分からない」「特にない」と答えた項目は、もう聞かない
     # 本人が手順を言い終えた（「ここまで」と答えた・「次に何をしますか？」に「ない」と答えた）: 最後の手順の行き先を確かめ、頻度などの項目へ進むのは、このあと
     closing = bool(state["steps"]) and not state["closed"] and (_is_done_answer(answer, cfg) or (none and not state["asking"] and topic in ("", "next")))
-    system = _intake_prompt(work_pattern, cfg) + pattern_note + _server_note(state, cfg, work_pattern, closing) + "\n\n## 現在の state\n" + json.dumps(state, ensure_ascii=False)
+    said_all = " ".join(str(m.get("text") or "") for m in messages if m.get("role") != "ai")  # 本人が言ったこと全部（用語は、本人が言った言葉だけを登録する）
+    terms_note = _terms_note(" ".join([state["title"], said_all, _values_text(state["steps"])]))
+    system = (_intake_prompt(work_pattern, cfg) + pattern_note + terms_note + _server_note(state, cfg, work_pattern, closing)
+              + "\n\n## 現在の state\n" + json.dumps(state, ensure_ascii=False))
     fast = None if image else _fast_turn(state, answer, cfg, topic, none, closing)
     if fast is not None:
         raw, data = "", fast  # 「ここまで」・頻度や時間の選択肢・「分からない」: AI に聞かずに state に入れて、すぐ次の質問を返す（手順が多いと、AI の答えを待つのに 20 秒ほどかかる）
@@ -6158,9 +6429,11 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
         log.warning("ChatGPT API: 聞き取りの答えを JSON として読めませんでした: %r", raw[:300])
         first, first_data = raw, data
         again = items + ([{"role": "assistant", "content": raw}] if raw.strip() and len(raw) <= INTAKE_RAW_LIMIT else []) + [
-            {"role": "user", "content": "直前の答えを、指示どおりの JSON オブジェクトだけで返し直してください（reply・chips・done・remaining・similar・unsure・state の全部。本人の今回の答えは state に入れる）。"}]
+            {"role": "user", "content": "直前の答えを、指示どおりの JSON オブジェクトだけで返し直してください（reply・chips・done・remaining・similar・unsure・terms・state の全部。本人の今回の答えは state に入れる）。"}]
         raw = _intake_ask(system, again)
         data = _extract_json(raw)
+        if isinstance(data, dict) and isinstance(first_data, dict):
+            data.setdefault("terms", first_data.get("terms"))  # 返し直しで用語を落としても、最初の答えの用語を使う
         if not whole(data):
             if raw is not None:
                 log.warning("ChatGPT API: 返し直してもらった答えも JSON として読めませんでした: %r", raw[:300])
@@ -6217,6 +6490,7 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
             if _truthy(data2.get("supplement")) and len(state2["steps"]) == len(state["steps"]):
                 data2["unsure"] = False  # 前の手順の補足: 聞き返さずに、次の手順を聞く
             if len(state2["steps"]) > len(state["steps"]) or _truthy(data2.get("unsure")) or _truthy(data2.get("supplement")):
+                data2.setdefault("terms", data.get("terms"))  # 入れ直しで用語を落としても、最初の答えの用語を使う
                 data, new_state = data2, state2
                 new_state["title"] = state["title"] if state["title"] and not _RENAME_RX.search(answer) else (new_state["title"] or state["title"])
                 new_state["steps"] = _keep_steps(state["steps"], new_state["steps"], answer)
@@ -6242,6 +6516,49 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
         if fast is None:
             _drop_empty_hows(state["steps"], steps)
         infer_hows(steps)
+    # 用語集: AI が返した言葉を登録し、AI も分からなかった言葉は本人に聞く（聞くのは、設定の数まで）。term は、今回の返事で意味を聞く言葉
+    term, term_lead = "", ""
+    terms_asked, terms_wait, terms_new, terms_told = list(state["terms_asked"]), list(state["terms_wait"]), list(state["terms_new"]), list(state["terms_told"])
+    if plain:
+        term = state["term"]  # 文だけの返事は、前の質問の聞き返し
+    elif registrant is not None:
+        if fast is None:
+            _terms_changed()  # AI を待つ間に、ほかの人が用語を登録していることがある
+        asked_word = state["term"] if topic == "term" else ""
+        got = _clean_terms(data.get("terms"), said_all)
+        if asked_word:
+            mine = next((t for t in got if _term_key(t["word"]) == _term_key(asked_word) and t["sure"]), None)
+            grew = len(steps) > len(state["steps"])  # 言葉の質問に答えず、次の手順を書いた: AI が返した意味は、本人の答えではなく AI の推定
+            if (mine is None and fast is None and not none and not image and not grew and 2 <= len(answer.strip()) <= 80 and not term_of(asked_word)
+                    and not _truthy(data.get("unsure")) and not _UNKNOWN_ANSWER_RX.search(answer)
+                    and not _FIX_RX.search(answer) and not _RESTART_RX.search(answer) and not _RENAME_RX.search(answer)):
+                # AI が分類を返さなかった: 本人の説明をそのまま残す。何のことか読み取れない答え（「はい」「ちょっと待って」「？？」）は、説明ではないので登録しない
+                mine = _guess_term(asked_word, answer)
+                mine = mine if mine["category"] != "other" else None
+            got = [t for t in got if _term_key(t["word"]) != _term_key(asked_word)]
+            if mine and save_term(mine["word"], mine["category"], mine["description"], "ai" if grew else "asked", *registrant, task_name=new_state["title"]):
+                if not grew:
+                    term_lead = f"「{mine['word']}」は{term_label(mine['category'])}ですね。{tab('terms')}に登録しました。"
+                if mine["category"] == "system":  # システムと分かった: その言葉から受け取るものは「システムで見る」（同じ言葉について、続けて聞かない）
+                    for x in steps:
+                        for r in x.get("receive") or []:
+                            if _term_key(r.get("from")) == _term_key(mine["word"]) and _how_unknown(r.get("how")):
+                                r["how"] = "システムで見る"
+        can_ask = _can_ask_term(state, cfg)
+        if fast is None and not can_ask:
+            terms_wait = []  # 本人に聞けない言葉は、今回 AI に推定させた（推定できなかった言葉は、登録しない）
+        for t in got:
+            if t.get("known"):
+                describe_term(t["word"], t["description"])  # 選択肢で分類だけ答えた言葉に、あとの話から分かった説明を足す
+            elif t["sure"]:
+                save_term(t["word"], t["category"], t["description"], "ai", *registrant, task_name=new_state["title"])
+            elif can_ask and _term_key(t["word"]) not in {_term_key(w) for w in terms_asked + terms_wait} and not _name_known(t["word"]):
+                terms_wait.append(t["word"])  # 名前を見れば分かる言葉（「保全管理システム」）は、AI が迷っても本人に聞かない。書き方が少し違うだけの言葉（「QCC」「qcc」）も、聞き直さない
+        terms_wait = [w for w in terms_wait if not term_of(w)][:5]
+        if fast is None:
+            terms_told = (terms_told + terms_new)[-40:]  # AI に答えさせた名前は、もう渡さない
+        skip = {_term_key(w) for w in terms_told + terms_asked + terms_wait}
+        terms_new = [w for w in _unknown_names(steps) if _term_key(w) not in skip and _term_key(w) in _term_key(said_all)]
     done, missing, show = False, [], []  # show: 画面に出す似た業務の id
     asked, asking, items_asked = list(state["asked"]), [], list(state["items"])
     closed, unsure, new_topic = state["closed"], state["unsure"], topic
@@ -6274,12 +6591,19 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
         lead = "手順はここまでですね。" if _is_done_answer(answer, cfg) else _lead_sentence(reply)  # 「ここまで」への相づちは決まった一言（AI に任せると、聞いていないことを決めつける）
         if full:
             lead = f"手順が上限の{cfg['step_limit']}個になったので、手順はここまでにします。"
+        elif term_lead:
+            lead = term_lead
         if not steps:
             new_topic = "start"  # 最初の質問・同じ名前の業務の確認
         elif show:
             new_topic = "similar"  # 似た業務を確かめる返事は、置き換えない（足りない要素は次のターンで確かめる）
         elif _truthy(data.get("unsure")) and asks and topic != "unsure" and unsure < UNSURE_LIMIT:
             new_topic, unsure = "unsure", unsure + 1  # AI が本人の答えを読み取れずに聞き返した（続けては聞かせない）
+        elif registrant is not None and terms_wait and len(terms_asked) < cfg["term_asks"]:  # ここで聞くと数が増えるので、state ではなく、いまの数で見る
+            # AI も分からなかった言葉: 必須要素の質問より先に聞く（人かシステムか書類かで、必須要素の聞き方が変わる）
+            term = terms_wait.pop(0)
+            terms_asked.append(term)
+            reply, chips, new_topic = lead + f"ところで「{term}」は、何のことですか？ 近いものを選ぶか、ひとことで教えてください。", _term_chips(), "term"
         elif gaps:
             question, chips, asking = _gap_questions(gaps, steps, cfg)
             reply, new_topic = lead + question, "gap"
@@ -6306,7 +6630,8 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
                     reply = lead + "この流れで合っていますか？"
     if outline:
         reply, chips = f"全体の流れは分かりました。では順番に、くわしく教えてください。最初の「{mask_person_names(_plain_clip(outline, 30))}」では、具体的に何をしますか？", []
-    new_state.update(asked=asked[-120:], asking=asking, closed=closed, topic=new_topic, items=items_asked[-40:], unsure=unsure)
+    new_state.update(asked=asked[-120:], asking=asking, closed=closed, topic=new_topic, items=items_asked[-40:], unsure=unsure,
+                     term=term, terms_asked=terms_asked[-10:], terms_wait=terms_wait, terms_new=terms_new, terms_told=terms_told)
     if len(steps) < max(1, cfg["min_steps"]) or missing:
         # 「ここまで（手順はこれで全部）」は、完了に必要な数の手順があり、入っている手順の必須要素を確かめ終えてから出す
         reply, chips = _drop_done_chip(reply, chips, cfg["chip_done"])
@@ -6330,6 +6655,12 @@ def _fast_turn(state, answer, cfg, topic, none, closing):
 
     if closing:
         return out("手順はここまでですね。")
+    if topic == "term" and state["term"]:
+        category = _term_category(t) if t in _term_chips() else ""
+        if category:  # 選択肢で答えた: 分類だけを入れる（説明は、あとから管理者が足せる）
+            return dict(out(f"「{state['term']}」は{term_label(category)}ですね。"), terms=[{"word": state["term"], "category": category, "description": "", "sure": True}])
+        # 「分からない」だけの短い答えは、AI に聞かずに次へ。「紙の札です。システムではない」のような、「ない」で終わる説明は AI に読ませる
+        return out("分かりました。") if none and (t in _term_chips() or (len(t) <= 8 and not re.search(r"[。、，,．.\s]", t))) else None
     if topic.startswith("item:"):
         key = topic[5:]
         if key in INTAKE_FIXED_CHIPS and t in INTAKE_FIXED_CHIPS[key]:
@@ -6619,9 +6950,26 @@ def _pending_items(state, asked, cfg, work_pattern):
     return out
 
 
+def _can_ask_term(state, cfg):
+    """言葉の意味を、本人にまだ聞ける（1回の聞き取りで聞くのは、設定の数まで）"""
+    return len(state["terms_asked"]) < cfg["term_asks"]
+
+
 def _server_note(state, cfg, work_pattern, closing):
     """AI に伝える、サーバーの判定（本人の今回の答えを入れる前の state から）: 直前に何を聞いたか、手順を言い終えたか、まだ分かっていない項目"""
     steps, topic, lines = state["steps"], state["topic"], []
+    if topic == "term" and state["term"]:
+        lines.append(f"- 直前の質問は、言葉「{state['term']}」が何のことかを聞くもの。今回の答えがその説明なら、手順には足さず、terms に "
+                     f"{{\"word\": \"{state['term']}\", \"category\": <分類>, \"description\": <本人の説明を40字以内で>, \"sure\": true}} を入れる。"
+                     "本人がその質問に答えず、別の作業（次の手順）を書いたときは、それを新しい手順として steps の最後に足す。")
+    if state["terms_new"]:
+        how = ("何のことか分かれば category・description を付けて sure を true、はっきりしなければ sure を false" if _can_ask_term(state, cfg)
+               else "本人の話の文脈から、いちばん近い category・description を付けて sure を true。見当がつかなければ入れない")
+        lines.append("- 手順に出てきた次の名前は、まだ用語集にない: " + "".join(f"「{w}」" for w in state["terms_new"]) + f"。それぞれ terms に入れる（{how}）。"
+                     "ふつうの言葉・人の名前・説明の句なら入れない。")
+    if not _can_ask_term(state, cfg):
+        lines.append("- 言葉の意味は、本人にはもう聞けない。はっきりしない言葉も、本人の話の文脈から、いちばん近い category と description を付けて、sure を true にして terms に入れる"
+                     "（見当がつかない言葉は入れない）。" + ("まだ聞けていない言葉: " + "".join(f"「{w}」" for w in state["terms_wait"]) + "。" if state["terms_wait"] else ""))
     if state["asking"]:
         nos = sorted({int(k.partition(":")[0]) for k in state["asking"]})
         lines.append(f"- 直前の質問は、手順{'・'.join(_circled(n) for n in nos)}の要素を確かめるもの。今回の答えがその答えなら、その手順の要素（receive・how・output・to・use など）に入れる（新しい手順にしない。名前を確かめる質問への答えなら、その手順の「システム」「関係者」のようなあいまいな呼び方を、答えの名前に書き換える。「何を渡しますか／伝えますか」への答えは output に入れる）。"
@@ -7111,6 +7459,7 @@ def ai_finalize(state, messages, wish, candidates, shift="", handlers=None, curr
         + "\n\n## 勤務\n" + (shift or "不明")
         + ("\n\n## 登録済みの内容（再分析）\n" + json.dumps(current, ensure_ascii=False, indent=1) if current else "")
         + "\n\n## 関連候補の業務（related はこの中か、search_similar_tasks で見つかった業務から選ぶ）\n" + json.dumps(cand, ensure_ascii=False, indent=1)
+        + _terms_note(log_text + " " + _values_text([state.get(k) for k in ("title", "steps", "sources", "outputs", "recipients", "purpose", "pains", "unknowns", "notes")]), intake=False)
     )
     data = _extract_json(_call_ai(_finalize_prompt(), user_text, tools=FINALIZE_TOOLS, handlers=handlers))
     return data if isinstance(data, dict) else None
@@ -8386,12 +8735,13 @@ def public_dashboard():
 # ----- ヘッダーのタブと「自動化したい業務を登録」の入口の文言（管理 →「画面の文言とタブ」で変える） -----
 NAV_TABS = [  # (キー, 既定の名前, 管理者用か)。既定の並びもこの順
     ("purpose", "活動目的", False), ("board", "案件進捗", False), ("dashboard", "ダッシュボード", False),
-    ("survey", "自動化したい業務を登録", False), ("monthly", "月次アンケート", False), ("bizmap", "業務マップ", False),
+    ("survey", "自動化したい業務を登録", False), ("monthly", "月次アンケート", False), ("bizmap", "業務マップ", False), ("terms", "用語集", False),
     ("admin_dashboard", "ダッシュボード", True), ("cases", "改善案件一覧", True), ("admin_bizmap", "業務マップ", True),
     ("results", "アンケート結果分析", True), ("people", "人財一覧", True), ("export", "CSV出力", True), ("admin", "管理", True),
 ]
 NAV_DEFAULT = {key: label for key, label, _admin in NAV_TABS}
 NAV_NOTE = {"dashboard": "利用者向けの項目だけ。出す項目がないときはタブを出しません", "bizmap": "人の名前を除いた図",
+            "terms": "聞き取りで出てきた、この職場の言葉。ログイン中は、足す・直す・消すができます",
             "admin_dashboard": "全部の項目と次のアクション", "admin_bizmap": "氏名つきの図と編集"}
 ENTRY_TEXTS = [  # (キー, 管理の画面に出す名前, 既定の文, 長さの上限)
     ("ai_title", "「AI と対話して登録」のボタンの名前", "AI と対話して登録", 30),
@@ -8450,6 +8800,7 @@ def nav_tabs(admin):
         "survey": (url_for("survey.index"), bp == "survey"),
         "monthly": (url_for("monthly.form"), ep in ("monthly.form", "monthly.done")),
         "bizmap": (url_for("bizmap.index", public=1) if user else url_for("bizmap.index"), map_public),
+        "terms": (url_for("main.terms"), ep == "main.terms"),
         "admin_dashboard": (url_for("main.index"), ep == "main.index"),
         "cases": (url_for("cases.index"), bp == "cases"),
         "admin_bizmap": (url_for("bizmap.index"), bp == "bizmap" and not map_public),
@@ -8527,6 +8878,77 @@ def purpose_view(content):
 @bp_main.route("/purpose")
 def purpose():
     return render_template("purpose.html", p=purpose_view(purpose_content()))
+
+
+# ----- 用語集（利用者は見るだけ。ログイン中の管理者は、足す・直す・消す・別の呼び方をまとめる） -----
+@bp_main.route("/terms")
+def terms():
+    rows = [{"id": t.id, "word": t.word, "aliases": "、".join(t.aliases_list), "category": t.category if t.category in TERM_CATEGORIES else "other",
+             "label": term_label(t.category), "description": t.description or "", "workplace": t.workplace or "", "emp_id": t.emp_id or "",
+             "source": TERM_SOURCES.get(t.source, TERM_SOURCES["manual"]), "task_name": t.task_name or "", "checked": bool(t.checked),
+             "created": t.created_at, "updated": t.updated_at}
+            for t in Term.query.order_by(Term.created_at.desc(), Term.id.desc()).all()]
+    return render_template("terms.html", rows=rows, categories=[(k, v[0]) for k, v in TERM_CATEGORIES.items()])
+
+
+@bp_main.post("/terms")
+def terms_save():
+    """管理者が、用語を足す・直す。別の呼び方にほかの用語の単語を入れると、その用語をこの用語にまとめる"""
+    f = request.form
+    term = db.session.get(Term, _int_or(f.get("id"), 0)) if f.get("id") else None
+    if f.get("id") and term is None:
+        flash("その用語は、もう消されています。", "warning")
+        return redirect(url_for("main.terms"))
+    word = vnorm(f.get("word") or "").strip()[:60]
+    if not _term_key(word):  # 空・記号だけ（「・」）は、言葉として見分けられない
+        flash("単語を入れてください。", "danger")
+        return redirect(url_for("main.terms"))
+    others = [t for t in Term.query.all() if term is None or t.id != term.id]
+    keys = lambda t: {_term_key(w) for w in [t.word] + t.aliases_list}
+    clash = next((t for t in others if _term_key(word) in keys(t)), None)
+    if clash:
+        flash(f"「{word}」は、もう「{clash.word}」として登録されています。", "danger")
+        return redirect(url_for("main.terms"))
+    aliases = [w for w in _split_words(vnorm(f.get("aliases") or "")) if _term_key(w) and _term_key(w) != _term_key(word)]
+    description, merged = (f.get("description") or "").replace("\r\n", "\n").strip()[:300], []
+    for other in others:  # 別の呼び方が、ほかの用語と重なる: その用語を、この用語にまとめる
+        if keys(other) & {_term_key(w) for w in aliases}:
+            aliases += [other.word] + other.aliases_list
+            description = description or other.description or ""
+            merged.append(other)
+    seen, uniq = {_term_key(word)}, []
+    for w in aliases:
+        if _term_key(w) not in seen:
+            seen.add(_term_key(w))
+            uniq.append(w[:60])
+    if len("、".join(uniq)) > 300:  # 切り詰めると、まとめた用語の言葉が消える
+        flash("別の呼び方が長すぎます（合わせて 300 字まで）。減らしてから保存してください。", "danger")
+        return redirect(url_for("main.terms"))
+    merged_words = [t.word for t in merged]
+    for other in merged:
+        db.session.delete(other)
+    category = f.get("category") if f.get("category") in TERM_CATEGORIES else "other"
+    if term is None:
+        term = Term(word=word, source="manual", workplace="管理者")
+        db.session.add(term)
+    term.word, term.aliases, term.category, term.description = word, "、".join(uniq), category, description
+    term.checked = bool(f.get("checked"))
+    term.updated_at = datetime.now()
+    db.session.commit()
+    _terms_changed()
+    flash(f"「{word}」を保存しました。" + (f"（{'・'.join(merged_words)} をまとめました）" if merged else ""), "success")
+    return redirect(url_for("main.terms"))
+
+
+@bp_main.post("/terms/<int:term_id>/delete")
+def terms_delete(term_id):
+    term = db.session.get(Term, term_id)
+    if term:
+        db.session.delete(term)
+        db.session.commit()
+        _terms_changed()
+        flash(f"「{term.word}」を消しました。", "success")
+    return redirect(url_for("main.terms"))
 
 
 @bp_main.post("/ai/suggest")
@@ -8944,9 +9366,17 @@ def api_intake():
     about = " ".join(x for x in [state["title"], *state["outputs"]] if x)
     seen = lambda: list(dict.fromkeys(found + state["found"]))[:10]  # AI は次のターンで道具の結果を見られないので、見つかった業務はここで覚えておく
     result = ai_intake(messages, state, image, r.work_pattern or "", handlers=intake_handlers(r, used, found, about), tools=intake_tools_for(state), origin=origin,
-                       similar_for=lambda asked, st, reply: _similar_to_show(asked, seen(), st, reply, r))
+                       similar_for=lambda asked, st, reply: _similar_to_show(asked, seen(), st, reply, r),
+                       registrant=(r.emp_id or "", r.workplace.name if r.workplace else ""))
     if result is None:
+        db.session.rollback()
         return _json_error("AI から応答がありませんでした。もう一度送ってください（" + (_LAST_ERROR["text"] or "原因不明") + "）", 502)
+    try:
+        db.session.commit()  # 聞き取りで出てきた言葉（用語集）
+    except Exception:  # 同じ言葉を、同時に別の人が登録した
+        db.session.rollback()
+        _terms_changed()
+        result["reply"] = result["reply"].replace(f"{tab('terms')}に登録しました。", "")  # 登録できていないので、そう言わない
     result["state"]["checked"] = sorted(set(state["checked"]) | used)[:20]
     result["state"]["found"] = seen()
     result["similar"] = _similar_cards(result["similar"])
@@ -10802,6 +11232,13 @@ def export_workplaces():
     return ["ID", "Gr・役割", "並び順"], [[w.id, w.name, w.sort] for w in _workplaces()]
 
 
+def export_terms():
+    header = ["単語", "別の呼び方", "分類", "説明", "登録者のユーザーID", "登録者の Gr・役割", "登録のしかた", "確認", "出てきた業務", "登録日", "更新日"]
+    day = lambda d: d.strftime("%Y/%m/%d") if d else ""
+    return header, [[t.word, "、".join(t.aliases_list), term_label(t.category), t.description or "", t.emp_id or "", t.workplace or "", TERM_SOURCES.get(t.source, TERM_SOURCES["manual"]),
+                     "確認済み" if t.checked else "未確認", t.task_name or "", day(t.created_at), day(t.updated_at)] for t in Term.query.order_by(Term.id).all()]
+
+
 EXPORTS = OrderedDict([
     ("tasks", ("業務一覧（改善案件）", "1業務1行。目的・アウトプット・利用者・頻度・時間・段階・改善方針・AI分析・ECRSメモ・手順など", export_tasks)),
     ("steps", ("業務の手順", "1手順1行。だれ・受け取り（どこから・何を・どのように）・システム・できるもの・渡す相手・使いみち", export_steps)),
@@ -10811,6 +11248,7 @@ EXPORTS = OrderedDict([
     ("monthly", ("月次アンケートの回答", "1回答1行。全月度・全設問とコメント", export_monthly)),
     ("questions", ("月次アンケートの設問", "月度ごとの設問（1設問1行）。回答画面と同じ番号・種類・選択肢（表現と集計に使う値）・必須・出す条件", export_questions)),
     ("workplaces", ("Gr・役割マスタ", "Gr・役割の一覧", export_workplaces)),
+    ("terms", ("用語集", "1語1行。聞き取りで出てきた、この職場・業界の言葉（分類・説明・登録者・登録のしかた）", export_terms)),
 ])
 
 
@@ -11196,7 +11634,7 @@ TEMPLATES = {
 <h2 class="mb-3">AI の聞き取りの設定{{ C.tip("「自動化したい業務を登録」で AI が本人に聞くときの、項目・順番・聞き方・ルール・道具を決めます。保存するとすぐ効きます（再起動は不要）。ここで変えられないのは、1回に1問だけ聞くこと、答えの形（JSON と state）、推測で手順を作らないこと、返事に氏名を書かないこと、「分からない」を unknowns に入れて先へ進むことです。") }}</h2>
 <div id="iq-app">
   <div class="card mb-3"><div class="card-body">
-    <h5 class="card-title">聞き方のルール{{ C.tip("返事の長さは1回の返事の字数の上限。選択肢の数は、答えが選択で済むときに AI が出すボタンの数。「必ず入れる選択肢」は、どの質問の選択肢にも足す語（空なら足さない）。「手順の終わりの選択肢」は、手順が「完了に必要な手順の数」に届き、入っている手順の確かめる要素（下の「手順ごとに確かめる要素」）を確かめ終えてから出すボタンの文言。「回数に数える質問の上限」は、手順を聞く質問と必須要素の確認を除いた質問の数。「完了に必要な手順の数」に届き、任意でない項目がそろうと、「この流れで合っていますか？」と確認に入ります。本人が「ここまで」「以上です」と答えるか、確認のあとで「まだあります」と答えたときの進め方は、サーバーが決めます（AI を呼ばないので、すぐ返ります）。手順の上限は、複雑な業務でも途中で打ち切られないように 30 を既定にしています。") }}</h5>
+    <h5 class="card-title">聞き方のルール{{ C.tip("返事の長さは1回の返事の字数の上限。選択肢の数は、答えが選択で済むときに AI が出すボタンの数。「必ず入れる選択肢」は、どの質問の選択肢にも足す語（空なら足さない）。「手順の終わりの選択肢」は、手順が「完了に必要な手順の数」に届き、入っている手順の確かめる要素（下の「手順ごとに確かめる要素」）を確かめ終えてから出すボタンの文言。「回数に数える質問の上限」は、手順を聞く質問と必須要素の確認を除いた質問の数。「完了に必要な手順の数」に届き、任意でない項目がそろうと、「この流れで合っていますか？」と確認に入ります。本人が「ここまで」「以上です」と答えるか、確認のあとで「まだあります」と答えたときの進め方は、サーバーが決めます（AI を呼ばないので、すぐ返ります）。手順の上限は、複雑な業務でも途中で打ち切られないように 30 を既定にしています。「言葉の意味を聞く数」は、AI も知らない言葉が出てきたときに、1回の聞き取りで本人に「何のことですか？」と聞く数（0 なら聞きません）。AI が意味を知っている言葉は、聞かずに「" ~ C.tab('terms') ~ "」に登録します。") }}</h5>
     <div class="row g-2 align-items-end">
       {{ rule_input('reply_chars', '返事の長さ（字以内）') }}
       {{ rule_input('chips_min', '選択肢の数（最少）') }}
@@ -11204,6 +11642,7 @@ TEMPLATES = {
       {{ rule_input('max_questions', '回数に数える質問の上限') }}
       {{ rule_input('step_limit', '手順の上限（個）') }}
       {{ rule_input('min_steps', '完了に必要な手順の数') }}
+      {{ rule_input('term_asks', '言葉の意味を聞く数') }}
       {{ rule_input('unknown_chips', '必ず入れる選択肢（「、」区切り）', 'col-md-6', 'text', 100) }}
       {{ rule_input('chip_done', '手順の終わりの選択肢', 'col-md-6', 'text', 40) }}
       {{ rule_input('tone', '話し方', 'col-12', 'text', 300) }}
@@ -11275,7 +11714,7 @@ TEMPLATES = {
   }
   function cell(tr, child, cls) { var td = el("td", cls); td.appendChild(child); tr.appendChild(td); }
   function isCustom(it) { return CH.fixed_keys.indexOf(it.key) < 0; }
-  var NUMS = ["reply_chars", "chips_min", "chips_max", "max_questions", "step_limit", "min_steps"];
+  var NUMS = ["reply_chars", "chips_min", "chips_max", "max_questions", "step_limit", "min_steps", "term_asks"];
   var TEXTS = ["unknown_chips", "chip_done", "tone", "extra", "finalize_extra"];
   function renderRules() {
     NUMS.forEach(function (k) { var i = document.getElementById("iq-" + k); i.value = V[k]; i.min = CH.limits[k][0]; i.max = CH.limits[k][1]; });
@@ -14493,6 +14932,109 @@ document.addEventListener("click", function (e) {
 </article>
 {% endblock %}
 ''',
+    'terms.html': r'''{% extends "base.html" %}
+{% block title %}{{ C.tab('terms') }}{% endblock %}
+{% block content %}
+<div class="d-flex flex-wrap justify-content-between align-items-end gap-2 mb-3">
+  <div>
+    <h2 class="mb-1">{{ C.tab('terms') }}{{ C.tip("「" ~ C.tab('survey') ~ "」の聞き取りで出てきた、この職場・業界の言葉です。AI が意味を知っている言葉は「AI が推定」としてそのまま登録し、AI も知らない言葉は、聞き取りの途中で本人に「何のことですか？」と聞いて登録します。登録した言葉は、次からはだれの聞き取りでも聞かず、AI はここの説明を踏まえて会話します。\n「未確認」は、推進メンバーがまだ確かめていない言葉です（意味は、登録したときからすぐ使います）。" ~ ("\nログイン中は、足す・直す・消すができます。別の呼び方に、ほかの用語の単語を入れて保存すると、その用語を1つにまとめます。分類は「業務マップの区分」と同じ分け方で、流れ図と業務マップで、人・システム・書類を見分けるのにも使います。聞き取りで本人に聞く言葉の数は、管理 →「AI の聞き取りの設定」で変えられます。" if current_user else "")) }}</h2>
+  </div>
+  {% if current_user %}<button type="button" class="btn btn-primary btn-sm text-nowrap" id="term-add"><i class="bi bi-plus-lg"></i> 用語を足す</button>{% endif %}
+</div>
+<div class="card"><div class="card-body">
+  <div class="d-flex flex-wrap gap-2 align-items-center mb-3">
+    <input type="search" class="form-control form-control-sm term-search" id="term-q" placeholder="単語・説明で探す" aria-label="用語を探す">
+    <select class="form-select form-select-sm term-cat" id="term-cat" aria-label="分類で絞り込む">
+      <option value="">すべての分類</option>
+      {% for key, label in categories %}<option value="{{ key }}">{{ label }}</option>{% endfor %}
+    </select>
+    <span class="small text-muted ms-auto"><span id="term-n">{{ rows|length }}</span> 語</span>
+  </div>
+  <table class="table align-middle mb-0 term-table">
+    <thead><tr><th>単語</th><th>別の呼び方</th><th>分類</th><th class="term-desc">説明</th><th>登録者</th>{% if current_user %}<th>ユーザーID</th>{% endif %}<th>登録のしかた</th><th>確認</th><th class="term-task">出てきた業務</th><th>登録日</th><th>更新日</th>{% if current_user %}<th></th>{% endif %}</tr></thead>
+    <tbody id="term-rows">
+    {% for r in rows %}
+    <tr data-cat="{{ r.category }}">
+      <td class="term-word">{{ r.word }}</td>
+      <td>{{ r.aliases }}</td>
+      <td class="text-nowrap">{{ r.label }}</td>
+      <td>{{ r.description }}</td>
+      <td class="text-nowrap">{{ r.workplace }}</td>
+      {% if current_user %}<td class="text-nowrap">{{ r.emp_id }}</td>{% endif %}
+      <td class="text-nowrap">{{ r.source }}</td>
+      <td class="text-nowrap">{% if r.checked %}確認済み{% else %}<span class="term-unchecked">未確認</span>{% endif %}</td>
+      <td>{{ r.task_name }}</td>
+      <td class="text-nowrap">{{ r.created|jpdate }}</td>
+      <td class="text-nowrap">{{ r.updated|jpdate }}</td>
+      {% if current_user %}<td class="text-end text-nowrap">
+        <button type="button" class="btn btn-outline-secondary btn-sm term-edit" data-term='{{ {"id": r.id, "word": r.word, "aliases": r.aliases, "category": r.category, "description": r.description}|tojson }}' title="直す" aria-label="「{{ r.word }}」を直す"><i class="bi bi-pencil"></i></button>
+        <form method="post" action="{{ url_for('main.terms_delete', term_id=r.id) }}" class="d-inline" data-confirm="「{{ r.word }}」を用語集から消しますか？"><button class="btn btn-outline-secondary btn-sm" title="消す" aria-label="「{{ r.word }}」を消す"><i class="bi bi-trash"></i></button></form>
+      </td>{% endif %}
+    </tr>
+    {% endfor %}
+    <tr id="term-none"{% if rows %} hidden{% endif %}><td colspan="12" class="pb-empty">{% if rows %}当てはまる用語はありません{% else %}まだ用語はありません{% endif %}</td></tr>
+    </tbody>
+  </table>
+</div></div>
+{% if current_user %}
+<div class="modal fade" id="term-modal" tabindex="-1" aria-labelledby="term-modal-title" aria-hidden="true">
+  <div class="modal-dialog"><form class="modal-content" method="post" action="{{ url_for('main.terms_save') }}">
+    <div class="modal-header"><h5 class="modal-title" id="term-modal-title">用語を足す</h5><button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="閉じる"></button></div>
+    <div class="modal-body">
+      <input type="hidden" name="id" id="term-id">
+      <div class="mb-2"><label class="form-label small mb-0" for="term-word">単語</label><input type="text" class="form-control form-control-sm" name="word" id="term-word" maxlength="60" required></div>
+      <div class="mb-2"><label class="form-label small mb-0" for="term-aliases">別の呼び方（「、」区切り）{{ C.tip("同じものを指す別の言い方・表記ゆれ（例: トレサビ、トレーサビリティシステム）。ここに入れた言葉も、同じ用語として見分けます。ほかの用語の単語を入れて保存すると、その用語をこの用語にまとめます。") }}</label><input type="text" class="form-control form-control-sm" name="aliases" id="term-aliases" maxlength="300"></div>
+      <div class="mb-2"><label class="form-label small mb-0" for="term-category">分類{{ C.tip("「業務マップの区分」と同じ分け方です。流れ図と業務マップで、この言葉を人（上司・職場の人・他部署・取引先）・システム・書類のどれとして扱うかが、ここで決まります。「渡し方・運び方」「その他」は、AI に説明を渡すだけです。") }}</label>
+        <select class="form-select form-select-sm" name="category" id="term-category">{% for key, label in categories %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select></div>
+      <div class="mb-2"><label class="form-label small mb-0" for="term-description">説明</label><textarea class="form-control form-control-sm" name="description" id="term-description" rows="3" maxlength="300"></textarea></div>
+      <div class="form-check"><input class="form-check-input" type="checkbox" name="checked" value="1" id="term-checked" checked><label class="form-check-label small" for="term-checked">確認済みにする</label></div>
+    </div>
+    <div class="modal-footer"><button type="button" class="btn btn-outline-secondary btn-sm" data-bs-dismiss="modal">やめる</button><button class="btn btn-primary btn-sm">保存する</button></div>
+  </form></div>
+</div>
+{% endif %}
+{% endblock %}
+{% block scripts %}
+<script>
+(function () {
+  var q = document.getElementById("term-q"), cat = document.getElementById("term-cat");
+  var rows = Array.prototype.slice.call(document.querySelectorAll("#term-rows tr[data-cat]"));
+  var none = document.getElementById("term-none"), count = document.getElementById("term-n");
+  function norm(s) { return String(s || "").normalize("NFKC").toLowerCase(); }
+  function filter() {
+    var word = norm(q.value).trim(), c = cat.value, n = 0;
+    rows.forEach(function (tr) {
+      var show = (!c || tr.getAttribute("data-cat") === c) && (!word || norm(tr.textContent).indexOf(word) >= 0);
+      tr.hidden = !show;
+      if (show) n += 1;
+    });
+    count.textContent = n;
+    none.hidden = n > 0;
+  }
+  q.addEventListener("input", filter);
+  cat.addEventListener("change", filter);
+  var modalEl = document.getElementById("term-modal");
+  if (!modalEl) return;
+  var modal = new bootstrap.Modal(modalEl);
+  function open(term) {
+    document.getElementById("term-modal-title").textContent = term ? "用語を直す" : "用語を足す";
+    document.getElementById("term-id").value = term ? term.id : "";
+    document.getElementById("term-word").value = term ? term.word : "";
+    document.getElementById("term-aliases").value = term ? term.aliases : "";
+    document.getElementById("term-category").value = term ? term.category : "system";
+    document.getElementById("term-description").value = term ? term.description : "";
+    document.getElementById("term-checked").checked = true;
+    modal.show();
+  }
+  document.getElementById("term-add").addEventListener("click", function () { open(null); });
+  Array.prototype.forEach.call(document.querySelectorAll(".term-edit"), function (b) {
+    b.addEventListener("click", function () { open(JSON.parse(b.getAttribute("data-term"))); });
+  });
+  modalEl.addEventListener("shown.bs.modal", function () { document.getElementById("term-word").focus(); });
+})();
+</script>
+{% endblock %}
+''',
     'survey/choose.html': r'''{% extends "base.html" %}
 {% block title %}{{ C.tab('survey') }}{% endblock %}
 {# 大きなボタン1つ分。off（使えない理由）があれば押せない形で出し、管理者には直す画面へのリンク（fix）を添える #}
@@ -17652,6 +18194,15 @@ body.flow-max-open { overflow: hidden; }
 @media (max-width: 575.98px) { .member-cols .dropdown-menu { min-width: 0; } .member-cols-list { column-count: 1; } }
 .member-cell { min-width: 2.4rem; }
 .member-yes { color: var(--ui-green-text); font-size: 1.05rem; }
+/* 用語集 */
+.term-search { max-width: 18rem; }
+.term-cat { max-width: 12rem; }
+.term-table { font-size: 0.88rem; }
+.term-table th, .term-table td { white-space: normal; }
+.term-table .term-word { font-weight: 600; min-width: 5.5em; word-break: keep-all; overflow-wrap: break-word; }
+.term-table .term-desc { width: 30%; }
+.term-table .term-task { width: 13%; }
+.term-unchecked { color: var(--ui-text-3); }
 .member-before { color: #d7d0c7; }
 .member-table tr.is-excluded td { color: #b7b0a7; background: #f9f7f3; }
 .member-table tr.is-excluded .member-yes { color: #b7b0a7; }
@@ -20037,7 +20588,7 @@ def create_app(test_config=None):
         return response
 
     public_blueprints = {"board", "survey", "auth"}
-    public_endpoints = {"static", "main.index", "main.purpose", "main.public_dashboard", "bizmap.task_panel", "bizmap.mine", "monthly.form", "monthly.submit", "monthly.done", "monthly.api_employee", "bizmap.index"}
+    public_endpoints = {"static", "main.index", "main.purpose", "main.public_dashboard", "bizmap.task_panel", "bizmap.mine", "monthly.form", "monthly.submit", "monthly.done", "monthly.api_employee", "bizmap.index", "main.terms"}
 
     @app.before_request
     def require_login():
