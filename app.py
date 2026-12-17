@@ -902,7 +902,7 @@ def kpis():
     saved = sum(t.saved_minutes for t in tasks)
 
     def share(ok):
-        return len([t for t in tasks if ok(t)]) / len(tasks) * 100.0 if tasks else 0.0
+        return len([t for t in tasks if ok(t)]) * 100.0 / len(tasks) if tasks else 0.0
 
     return {
         "task_count": len(tasks),
@@ -914,7 +914,7 @@ def kpis():
         "response_members": latest["members"] if latest else 0,
         "total_hours": total / 60.0,
         "saved_annual_hours": saved * 12 / 60.0,
-        "reduction_rate": (saved / total * 100.0) if total else 0.0,
+        "reduction_rate": (saved * 100.0 / total) if total else 0.0,
         "status_counts": status_counts,
         "completed_count": status_counts["完了"],
         "candidate_count": len([t for t in tasks if t.is_candidate]),
@@ -963,9 +963,9 @@ def dashboard_progress():
         "timeline": timeline, "stages": stages,
         "decisions": [{"name": d, "n": decided[d]} for d in C.DECISIONS if decided.get(d)],
         "done_decisions": [(d, done_decisions[d]) for d in C.DASH_DECISIONS if done_decisions.get(d)],
-        "completion_rate": len(completed) / len(tasks) * 100.0 if tasks else None,
+        "completion_rate": len(completed) * 100.0 / len(tasks) if tasks else None,
         "accompanied": len([t for t in tasks if _accompanied(t) and t.status != "完了"]), "self_done": len(self_done),
-        "independent_rate": len(self_done) / len(completed) * 100.0 if completed else None,
+        "independent_rate": len(self_done) * 100.0 / len(completed) if completed else None,
         "ai_analyzed": len([t for t in tasks if t.ai_source == "openai"]),
         "new_this_month": len([t for t in tasks if _period_of(t.created_at) == cur]),
         "survey_last": srows[-1] if srows else None, "survey_prev": srows[-2] if len(srows) > 1 else None,
@@ -1338,13 +1338,13 @@ def member_stats(rows, periods):
     for p in periods:
         marks = [member_status(r, p) for r in rows]
         members, answered = marks.count("yes") + marks.count("no"), marks.count("yes")
-        stats[p] = {"members": members, "answered": answered, "rate": (answered / members * 100.0) if members else None}
+        stats[p] = {"members": members, "answered": answered, "rate": (answered * 100.0 / members) if members else None}
     return stats
 
 def answer_rate(rs, key, positive, empty=None):
     """その設問に答えた人のうち、positive のどれかを選んだ人の割合（%）。答えた人がいなければ empty"""
     answered = [r for r in rs if r.answer(key)]
-    return len([r for r in answered if r.answer(key) in positive]) / len(answered) * 100.0 if answered else empty
+    return len([r for r in answered if r.answer(key) in positive]) * 100.0 / len(answered) if answered else empty
 
 def monthly_summary():
     """月度ごとの回答のまとめ（ダッシュボードの月次の指標と、アンケートの推移に使う）"""
@@ -1384,7 +1384,7 @@ def monthly_question_stats(survey, responses):
                     "options": options,
                     "labels": [label_of.get(o, o) for o in options],
                     "counts": [counts.get(o, 0) for o in options],
-                    "percents": [round_half_up(counts.get(o, 0) / n * 100) if n else 0 for o in options],
+                    "percents": [round_half_up(counts.get(o, 0) * 100.0 / n) if n else 0 for o in options],
                 }
             )
         else:
@@ -1521,13 +1521,15 @@ def survey_question_trends(periods, by_period=None):
                 old = questions.get(q["key"])
                 options = list(old["options"]) if old else []
                 questions[q["key"]] = dict(q, options=options + [o for o in q.get("options") or [] if o not in options])
+    choice_in = {p: {q.get("key") for q in s.questions if q.get("type") == "choice"} for p, s in surveys.items()}
     out = []
     for key, q in questions.items():
         group = C.MONTHLY_TREND_GROUPS.get(key)
         to_band = {label: band for band, labels in group.items() for label in labels} if group else None
         counters = []
         for p in periods:
-            values = [r.answer(key) for r in by_period.get(p, []) if r.answer(key)]
+            counted = key in C.MONTHLY_CORE_KEYS or key in choice_in.get(p, ())  # 追加した設問は、その月度で選択式のときだけ（種類を自由記述に変えた月度の答えは数えない）
+            values = [r.answer(key) for r in by_period.get(p, []) if r.answer(key)] if counted else []
             counters.append(Counter(to_band[v] for v in values if v in to_band) if to_band else Counter(values))
         n_list = [sum(c.values()) for c in counters]
         if not any(n_list):
@@ -1538,7 +1540,7 @@ def survey_question_trends(periods, by_period=None):
             "key": key, "q": q, "label": C.MONTHLY_KPI_LABELS.get(key, ""),
             "note": "30分・1時間・2時間・4時間の区切りにまとめて表示。細かい区分は月別分析で見られます" if group else "",
             "periods": list(periods), "labels": [period_label(p) for p in periods], "n": n_list,
-            "series": [{"option": o, "percents": [round_half_up(c.get(o, 0) / n * 100) if n else 0 for c, n in zip(counters, n_list)]} for o in options],
+            "series": [{"option": o, "percents": [round_half_up(c.get(o, 0) * 100.0 / n) if n else 0 for c, n in zip(counters, n_list)]} for o in options],
         })
     return out
 
@@ -9911,13 +9913,14 @@ def _update_task_info(task, f):
                 named = named if isinstance(named, str) and mask_person_names(named)[:500] == (getattr(task, "_" + key) or "") else ""
                 typed = _restore_names(typed, named)
             value = mask_person_names(typed)[:500]
-            if value != (getattr(task, key) or "").strip():
+            stored = (getattr(task, key) or "").strip()
+            if value != stored and value != stored.replace("\n", ""):  # 1行の欄は、ブラウザーが値の改行を取って送る（AI が改行つきで書いた値を、直したことにしない）
                 setattr(task, key, value)
                 if key in NAME_FIELDS:
                     task.set_names(fields={key: typed})
                 unmark_estimate(task, key)
                 changed = True
-            elif named is not None and typed[:500] != (named or value):  # 氏名だけを変えた（「山田さん」を「鈴木さん」に。置き換えたあとの文は同じ）
+            elif named is not None and value == stored and typed[:500] != (named or value) and mask_person_names(typed) != typed:  # 氏名だけを変えた（「山田さん」を「鈴木さん」に。置き換えたあとの文は同じ）
                 task.set_names(fields={key: typed})
                 changed = True
     for key, choices in (("output_users", C.OUTPUT_USERS), ("inputs", C.INPUT_SOURCES), ("tools", C.TOOLS), ("nature", C.NATURES), ("pains", C.PAINS)):
@@ -11624,7 +11627,7 @@ TEMPLATES = {
         if (tr.hidden || !td) return;
         if (td.dataset.st === "yes") { members++; answered++; } else if (td.dataset.st === "no") { members++; }
       });
-      c.innerHTML = answered + "／" + members + (members ? "<br>" + Math.round(answered / members * 100) + "%" : "");
+      c.innerHTML = answered + "／" + members + (members ? "<br>" + Math.round(answered * 100 / members) + "%" : "");
     });
     statNote.textContent = on ? "表示している人だけで数えています" : "";
   }
@@ -13534,7 +13537,7 @@ document.addEventListener("click", function (e) {
 {% block title %}{{ C.tab('admin_dashboard' if full else 'dashboard') }}{% endblock %}
 {% from "stats/_macros.html" import num, pct, delta, card, chart_card with context %}
 {% macro vs_prev(key, unit, better='up') -%}
-{% set sl, sp = pr.survey_last, pr.survey_prev %}{% if sl %}{{ sl.label }}{% if sp %} {{ delta(sl[key], sp[key], unit, better) }}<span class="text-muted"> 前の月度と比べて</span>{% endif %}{% else %}月次アンケートの回答はまだありません{% endif %}
+{% set sl, sp = pr.survey_last, pr.survey_prev %}{% if sl %}{{ sl.label }}{% if sp and sl[key] is not none and sp[key] is not none %} {{ delta(sl[key], sp[key], unit, better) }}<span class="text-muted"> 前の月度と比べて</span>{% endif %}{% else %}月次アンケートの回答はまだありません{% endif %}
 {%- endmacro %}
 {% block content %}
 {% if full and k.task_count == 0 %}
@@ -14196,7 +14199,7 @@ document.addEventListener("click", function (e) {
       var r = await fetch("{{ url_for('monthly.api_employee', emp_id='') }}" + encodeURIComponent(id) + "?period={{ period }}", { headers: { Accept: "application/json" } });
       j = r.ok ? await r.json() : {};
     } catch (e) { j = { message: "ユーザーIDを確認できませんでした。通信状態を確認してください" }; }
-    if (empInput.value.trim() !== id) return;
+    if (empInput.value.trim() !== id || form.classList.contains("d-none")) return;  // 送信が済んでフォームを隠したあとの返事は捨てる
     if (j.answered && !j.excluded) {
       setMsg("");
       clearPrefill();
@@ -14760,11 +14763,11 @@ document.addEventListener("click", function (e) {
       var head = "<thead><tr><th>" + esc(title) + "</th>" + cols.map(function (c) { return '<th class="text-end">' + esc(labelOf(q, c)) + "</th>"; }).join("") + '<th class="text-end">計</th></tr></thead>';
       var body = order.map(function (r) {
         return "<tr><td>" + esc(rq ? labelOf(rq, r) : r) + "</td>" + cols.map(function (c) {
-          var n = (counts[r] || {})[c] || 0, pct = totals[r] ? Math.round(n / totals[r] * 100) : 0;
+          var n = (counts[r] || {})[c] || 0, pct = totals[r] ? Math.round(n * 100 / totals[r]) : 0;
           return '<td class="text-end" style="' + (n ? heat(pct, 100) : "") + '">' + n + '<span class="text-muted small"> ・' + pct + "%</span></td>";
         }).join("") + '<td class="text-end fw-semibold">' + totals[r] + "</td></tr>";
       }).join("");
-      var foot = "<tfoot><tr><th>計</th>" + cols.map(function (c) { return '<th class="text-end">' + colTotals[c] + '<span class="text-muted small"> ・' + (grand ? Math.round(colTotals[c] / grand * 100) : 0) + "%</span></th>"; }).join("") + '<th class="text-end">' + grand + "</th></tr></tfoot>";
+      var foot = "<tfoot><tr><th>計</th>" + cols.map(function (c) { return '<th class="text-end">' + colTotals[c] + '<span class="text-muted small"> ・' + (grand ? Math.round(colTotals[c] * 100 / grand) : 0) + "%</span></th>"; }).join("") + '<th class="text-end">' + grand + "</th></tr></tfoot>";
       ctable.innerHTML = head + "<tbody>" + (body || '<tr><td class="text-muted" colspan="' + (cols.length + 2) + '">回答はありません</td></tr>') + "</tbody>" + foot;
     };
     if (rowSel && colSel && ctable && cx.questions.length) {
@@ -16017,6 +16020,9 @@ document.addEventListener("DOMContentLoaded", function () {
   }
 
   function startEdit(id) {
+    // 別の箱の名前を直している途中なら、先にそちらを確定する（確定の描き直しで、これから開く入力欄が消えて、editingId だけが残らないように）
+    var cur = editingId && editingId !== id ? nodeEl(editingId) : null, curText = cur && cur.querySelector(".fe-text.fe-editing");
+    if (curText) curText.blur();
     var n = nodeById(id), el = nodeEl(id);
     if (!n || !el) return;
     var text = el.querySelector(".fe-text");
@@ -20237,7 +20243,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       var mine = backBtn && backBtn.parentNode === bubble;
       hideBack();
       if (mine) return;
-      if (text == null && snap.last === msgBox.lastElementChild && snap.messages.length === conv.messages.length && snap.state === JSON.stringify(conv.state)) { toast("いまは、この質問のところです"); return; }
+      if (text == null && snap.last === msgBox.lastElementChild && snap.messages.length === conv.messages.length && snap.state === JSON.stringify(conv.state) && snap.done === !!conv.done) { toast("いまは、この質問のところです"); return; }
       backBtn = button("rq-back", null, function (ev) { ev.stopPropagation(); goBack(snap, text, from); });
       backBtn.appendChild(el("i", "bi bi-arrow-counterclockwise"));
       backBtn.appendChild(document.createTextNode(" ここまで戻る"));
@@ -20300,6 +20306,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     input.disabled = on;
     syncSend();
     $("rq-bulk-send").disabled = on;
+    chipBox.querySelectorAll(".rq-chip").forEach(function (b) { b.disabled = on; });  // 図の再生中・手直しの反映中は、選択肢も押せなくする（押しても送れず、入力欄の書きかけだけが消える）
     $("rq-photo").disabled = on;
     $("rq-photo").parentNode.classList.toggle("disabled", on);
     if (FE) FE.busy(on);  // 送っている間は、図も直せない
@@ -20329,14 +20336,15 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
         if (from === "bulk") { bulkText.value = bulkText.value || userText; bulkBox.classList.remove("d-none"); }
         else if (from !== "photo" && !input.value) input.value = userText;
       }
+      if (userText === null) { backToPick(true); titleInput.value = c.title; }  // 最初の質問を待つのをやめた・受け取れなかったら、業務名を入れるところへ戻る（質問のない会話を残さない）
       if (j._stopped) {
-        if (userText === null) { backToPick(true); titleInput.value = c.title; }  // 最初の質問を待つのをやめたら、業務名を入れるところへ戻る
-        else { toast("止めました。答えを直して、もう一度送れます"); input.focus(); }
+        if (userText !== null) { toast("止めました。答えを直して、もう一度送れます"); input.focus(); }
         return;
       }
       if (!respondentLost(j)) toast(j.message || "AI と通信できませんでした。もう一度送ってください");
       return;
     }
+    if (j.state && JSON.stringify(j.state.steps || []) !== JSON.stringify(conv.state.steps || [])) { conv.undo = []; $("rq-undo").classList.add("d-none"); }  // 会話で手順が変わったら、手直しの「元に戻す」は捨てる（押すと、会話で増えた手順ごと戻ってしまう）
     conv.state = j.state || conv.state;
     conv.view = j.view || conv.view;
     conv.messages.push({ role: "ai", text: j.reply });
@@ -20415,6 +20423,8 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       if (dupTask) { showDupNote(dupTask, origin, monthlyName); return; }
     }
     $("rq-dup-note").classList.add("d-none");
+    if (stopper) { var waiting = stopper; stopper = null; waiting.abort(); }  // 前の会話の返事を待っている途中なら、捨てる（busy のままだと、最初の質問を送れずに固まる）
+    setBusy(false);
     conv = { title: title, messages: [], state: { title: title, steps: [] }, view: { title: title, steps: [] }, graph: null, pinned: false, shownSteps: 0, allowDup: skipDup ? normName(title) : "", origin: origin || "", monthlyName: monthlyName || "" };
     renderMonthlyBanner();
     $("rq-replay").classList.add("d-none");
