@@ -2401,7 +2401,7 @@ def fill_method(na, nb):
         info, made = nb, True
     else:
         return "", False
-    found = method_of(info.get("text") or "")
+    found = "" if _thing_named(info.get("text") or "") else method_of(info.get("text") or "")  # 道具・書類の名前の中の語（「電話対応記録表」の電話）は、方法として読まない
     if found and (not made or place_kind(found)):
         return found, False
     guess = (vocab_row("media", info.get("medium") or "unknown") or {}).get("method") or ""
@@ -3842,6 +3842,20 @@ def _purpose(text):
 def _task_outputs(t, steps):
     return [m for m in [x.get("output") or "" for x in steps] + [t.output or ""] if m.strip()]
 
+def _thing_named(name):
+    """道具・書類・システムの名前に、渡し方の語が入っているだけのもの（「PowerPoint（会議資料）」「電話対応記録表（Excel）」「会議室予約システム」）。
+    かっこの外の名前で見る（「メール（添付の Excel）」は、いままでどおり渡し方）"""
+    if field_role(name)[0] != "line":
+        return False
+    row = vocab_row("media", medium_of(re.sub(r"[（(][^（()）]*[）)]", "", name).strip() or name))
+    return bool(row) and row["key"] != "unknown" and (row["shape"] != "stadium" or place_kind(row["method"]))
+
+def tool_role(text):
+    """「使うシステム・道具」の欄（、で並べた名前）の役割と方法（field_role と同じ形）。道具・書類の名前（_thing_named）の中の語は、渡し方として読まない"""
+    names = _names(text)
+    kept = [n for n in names if not _thing_named(n)]
+    return field_role(text) if len(kept) == len(names) else field_role("、".join(kept))
+
 def _step_sources(x, internal):
     """1つの手順の情報の出どころを (名前, 方法, 種類のヒント, 中身, 受け取り方) の順に返す。
     受け取り方は、取り出し元の名前に方法が書かれていないときに使う、その手順の「どう受け取るか」。"""
@@ -3859,16 +3873,16 @@ def _step_sources(x, internal):
         elif r["what"] and not internal(r["what"]):
             meth = r_m or method_of(r["how"])  # 媒体のヒントは、案件の流れ（build_steps_flow）と同じく「どう受け取るか」からも付ける
             yield r["what"], meth, _method_medium(meth), "", ""
-    role, m = field_role(system)
+    role, m = tool_role(system)
     if role == "line" and not recs and not to:
         if inp and not internal(inp):
             yield inp, m, _method_medium(m), "", ""
         return
     covered = _receive_covers(recs)
-    names = [n for n in _names(system) if normalize_text(n) not in covered and field_role(n)[0] != "line" and not internal(n) and not _is_destination(n, action)]
+    names = [n for n in _names(system) if normalize_text(n) not in covered and tool_role(n)[0] != "line" and not internal(n) and not _is_destination(n, action)]
     notes = {} if recs else source_infos(_names(system), inp, action)
     for n in names:
-        yield n, field_role(n)[1], None, notes.get(n, ""), recv
+        yield n, tool_role(n)[1], None, notes.get(n, ""), recv
     if not recs and not names and inp and not to and not internal(inp):
         yield inp, recv, _method_medium(recv), "", ""
 
@@ -3960,7 +3974,7 @@ def task_destinations(t):
         for name in _names(x.get("system")):
             if not _is_destination(name, x.get("action")):
                 continue
-            role, m = field_role(name)
+            role, m = tool_role(name)
             if role == "line" or any(same_thing(name, v) for v in made) or any(same_name(name, v["name"], 2) for v in out):
                 continue
             out.append({"name": name, "method": m})
@@ -3987,7 +4001,7 @@ def task_recipients(t):
         to, system = (x.get("to") or "").strip(), (x.get("system") or "").strip()
         if not to:
             continue
-        line = field_role(system)
+        line = tool_role(system)
         how = method_of(x.get("how") or "") or (line[1] if line[0] == "line" else "")
         for n in _names(to):
             add(n, how, (x.get("use") or "").strip() or tell_use(x.get("action")), step=True)
@@ -4423,7 +4437,7 @@ def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
         system, inp, to, how, out = [(x.get(k) or "").strip() for k in ("system", "input", "to", "how", "output")]
         carried = []  # 前の手順でできたもの・受け取ったもののうち、この手順で使うものの箱
         recv = method_of(x.get("how_from") or "")
-        role, m = field_role(system)
+        role, m = tool_role(system)
         recs = step_receives(x)
         src = None if recs else find(inp)
         how_from = (x.get("how_from") or "").strip()
@@ -4438,7 +4452,7 @@ def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
             named = [(k, n) for k, n in enumerate(all_names) if normalize_text(n) not in covered]  # (system の何番目か, 名前)。方法の語（メール・Outlook）は、下で1つずつ飛ばす
             names = [n for _k, n in named]
             notes = {} if recs else source_infos(names, inp, action)
-            sources = [n for n in names if field_role(n)[0] != "line" and not (_is_destination(n, action) or same_info_box(out, n))]
+            sources = [n for n in names if tool_role(n)[0] != "line" and not (_is_destination(n, action) or same_info_box(out, n))]
             sys_nodes, dests, taken = [], [], []
             for r_i, r in enumerate(recs):
                 d.src = (x["no"], "receive", r_i)
@@ -4467,7 +4481,7 @@ def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
                 taken.append(node)
             for sys_i, name in named:
                 d.src = (x["no"], "system", sys_i)  # 同じ名前を2回書いていても、それぞれの番目を控える（index() だと最初の1つだけになり、線を消しても戻ってくる）
-                n_role, n_m = field_role(name)
+                n_role, n_m = tool_role(name)
                 if n_role == "line":
                     continue
                 dest = _is_destination(name, action) or same_info_box(out, name)
@@ -4962,6 +4976,8 @@ def flow_edit(steps, vsteps, ops, d, limit=20):
                 if idx >= len(rows):
                     continue
                 r = rows[idx]
+                if r["from"] and not r["what"] and not (is_people_name(r["from"]) or medium_of(r["from"]) == "system"):
+                    r = {"from": "", "what": r["from"], "how": r["how"]}  # 置き場所・ファイルそのものから取っていた → この手順でできるもの（渡す相手にすると、人の箱になる）
                 gives = bool(r["from"]) and (not r["what"] or is_people_name(r["from"]))
                 if r["what"] and gives:  # 人から受け取っていた → 作って、その人へ渡す（会話に残す文は1つにまとめる）
                     adds.append(lambda x=x, r=r: (set_output(x, r["what"], ""), add_to(x, r["from"], r["how"], lambda: f"線の向きを逆にしました（{name(x)}で「{r['what']}」ができ、{r['from']}へ渡す）")))
@@ -5080,7 +5096,7 @@ def flow_edit(steps, vsteps, ops, d, limit=20):
                     x["receive"], x["how_from"], hit = rows, "", True
             elif field == "input":
                 x["how_from"], hit = how, True
-            elif field == "to":
+            elif field == "to" and ((d.nodes.get(b) or {}).get("type") != "info" or place_kind(method)):  # システムへ入れる線に書けるのは、置き場所の方法だけ（ほかは図に出ないまま、同じ手順のほかの相手の線だけが変わる）
                 x["how"], hit = how, True
         if not hit:
             refuse("この線には、渡し方を書けません")
@@ -5154,7 +5170,7 @@ def _task_ref(name, t, hit=None):
 def _category_step(d, medium, steps):
     for x in steps:
         sid, system, to = f"st{x['no']}", (x.get("system") or "").strip(), (x.get("to") or "").strip()
-        role, m = field_role(system)
+        role, m = tool_role(system)
         recv = method_of(x.get("how_from") or "") or (m if role == "line" and not to else "")
         row = vocab_row("methods", recv) if recv else None
         if row and row["medium"] == medium:
@@ -6558,7 +6574,7 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
     if not plain:
         if fast is None and not image:
             _fold_twin_steps(steps, len(state["steps"]))
-            _drop_guessed_hows(state["steps"], steps, answer, {_int_or(a.split(":")[0], 0) for a in state["asking"] if a.endswith(":how")})
+            _drop_guessed_hows(state["steps"], steps, answer, {_int_or(a.split(":")[0], 0) for a in state["asking"] if a.endswith(":how_to")})
             _drop_guessed_receives(state["steps"], steps, answer, topic == "term")
             said_by = _approvers_in(answer)  # 今回の答えにある、承認する人（「課長、部長、工場長の順に承認をもらう稟議書を起票します」）
             for k, x in enumerate(steps[len(state["steps"]):], len(state["steps"])):
@@ -6723,7 +6739,7 @@ def _fast_turn(state, answer, cfg, topic, none, closing):
     if none and state["asking"] and topic == "gap":
         unknown = []
         if _UNKNOWN_ANSWER_RX.search(t):  # 「分からない」と答えた要素は、分からないこととして残す
-            bare = [dict(x, na=[]) for x in state["steps"]]
+            bare = [dict(x, na=["how_in"] if f"{x['no']}:how_to" in state["asking"] else []) for x in state["steps"]]  # 渡し方を聞いたときは、受け取り方は済んだものとして見る（渡し方が出てくる）
             unknown = [_gap_label(g) for g in step_gaps(bare, cfg, True) if _gap_key(g) in state["asking"]]
         return out("分かりました。", unknowns=list(dict.fromkeys(state["unknowns"] + unknown))[:10])
     if topic == "gap" and len(state["asking"]) == 1 and state["asking"][0].endswith(":to_use") and not none:
@@ -7569,15 +7585,19 @@ def _step_moves(old_steps, new_steps, fill=False):
     """手順の番号が変わったとき（途中に足した・消した・入れ替えた・最初からやり直した）の、前の番号（文字）→ 同じ手順の新しい番号。
     番号が変わっていなければ None。なくなった手順は入らない。
     fill: 文が大きく変わって見つからなかった手順どうしは、数が同じなら並びの順に同じ手順とみる（受け取り元の「手順3」の付け替えに使う）"""
-    if len(new_steps) >= len(old_steps) and all(_same_step(o, n) for o, n in zip(old_steps, new_steps)):
-        return None  # 番号は変わっていない（後ろに足した・中身を直しただけ）
     to, left = {}, list(new_steps)
-    for same in (lambda o, n: normalize_text(o["action"]) == normalize_text(n["action"]), _same_step):  # まず同じ文の手順、次に、書き直された手順
-        for o in old_steps:
-            hit = None if str(o["no"]) in to else next((n for n in left if same(o, n)), None)
-            if hit is not None:
-                left = [n for n in left if n is not hit]
-                to[str(o["no"])] = hit["no"]
+    # まず同じ文の手順、次に、書き直された手順。どちらも、同じ番号にあるものを先に組にする
+    # （似た文の手順を入れ替えたときは同じ文のほうを追い、同じ文の手順が2つあるときは取り違えない）
+    for same in (lambda o, n: normalize_text(o["action"]) == normalize_text(n["action"]), _same_step):
+        for here in (True, False):
+            for i, o in enumerate(old_steps):
+                pool = [] if str(o["no"]) in to else [n for n in left if n is new_steps[i]] if here and i < len(new_steps) else [] if here else left
+                hit = next((n for n in pool if same(o, n)), None)
+                if hit is not None:
+                    left = [n for n in left if n is not hit]
+                    to[str(o["no"])] = hit["no"]
+    if len(new_steps) >= len(old_steps) and all(to.get(str(o["no"])) == o["no"] for o in old_steps):
+        return None  # 番号は変わっていない（後ろに足した・中身を直しただけ）
     rest = [o for o in old_steps if str(o["no"]) not in to]
     if fill and len(rest) == len(left):
         to.update((str(o["no"]), n["no"]) for o, n in zip(rest, left))
@@ -7620,7 +7640,7 @@ def _settle_gaps(steps, keys):
             continue
         if key == "how_to":
             key = "how"
-        elif key == "how" and x.get("to") and _how_unknown(x.get("how")) and _open_givers(x):
+        elif key == "how" and x.get("to") and _how_unknown(x.get("how")):
             key = "how_in"
         x["na"] = [e for e in STEP_NA_KEYS if e == key or e in (x.get("na") or [])]
 
@@ -8615,7 +8635,7 @@ def logout():
 # 作りは AIワークハブのメール設定と同じ: config.py の値が初期値で、管理 → メール設定 で保存した値を上に重ねる。
 # 社内リレー（ポート25・暗号化なし・認証なし）が前提。暗号化と認証は config.py だけで決める（画面には出さない）。
 # テスト送信モード（既定）のあいだは送らず、instance/mail_outbox に本文だけを .eml で残す。手順書（添付）はサーバーに保存しない。
-EMAIL_RE = re.compile(r"^[^@\s,;:<>\"]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+EMAIL_RE = re.compile(r"^(?=[!-~]+$)[^@\s,;:<>\"]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")  # 半角の英数字・記号だけ（全角が混じると、メールを組み立てるところで落ちる）
 MAIL_SECURITY_LABELS = {"none": "暗号化なし", "starttls": "STARTTLS", "ssl": "SSL"}
 MAIL_SETTING_KEYS = ("host", "port", "timeout", "sender", "sender_name", "body_header", "show_sender", "request_to", "dry_run")
 DOC_MAX_FILES = 10
@@ -10030,7 +10050,7 @@ def _update_task_info(task, f):
                 typed = _restore_names(typed, named)
             value = mask_person_names(typed)[:500]
             stored = (getattr(task, key) or "").strip()
-            if value != stored and value != stored.replace("\n", ""):  # 1行の欄は、ブラウザーが値の改行を取って送る（AI が改行つきで書いた値を、直したことにしない）
+            if value != stored and (key == "purpose" or value != stored.replace("\n", "")):  # 目的は複数行の欄。1行の欄は、ブラウザーが値の改行を取って送る（AI が改行つきで書いた値を、直したことにしない）
                 setattr(task, key, value)
                 if key in NAME_FIELDS:
                     task.set_names(fields={key: typed})
@@ -19982,7 +20002,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     now.nodes.forEach(function (n) {
       var old = was[n.id];
       if (old && n.text !== old.text) ops.push({ kind: "rename", id: n.id, text: n.text });
-      else if (!old && n.source === "manual" && n.type === "work" && !n.fresh && !n.told) manual(n.id);  // 線でつないでいない新しい作業の箱 = 新しい手順（送れたら applySteps が told を付ける）
+      else if (!old && n.source === "manual" && n.type === "work" && !n.fresh && n.told !== n.text) manual(n.id);  // 線でつないでいない新しい作業の箱 = 新しい手順（届いたら applySteps が、そのときの名前を told に控える）
     });
     return ops;
   }
@@ -20109,6 +20129,10 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     var j = await api("POST", CFG.api.flow, { emp_id: empNow(), state: state, ops: ops || null, prev: c.state.steps || [], undo: !!undo });
     if (conv !== c) return;
     setBusy(false);
+    if (j._ok) (ops || []).forEach(function (o) {  // サーバーに届いた手で足した箱: 手順に入らなかったもの（人の名前の箱など）・断られたものを、直すたびに送り直さない（届かなかったときは、次に送り直す）
+      var n = o.kind === "node" && FE ? FE.graph().nodes.filter(function (m) { return m.id === o.id; })[0] : null;
+      if (n) n.told = o.text;  // 届いたときの名前（名前を直したら、flowOps が送り直す）
+    });
     if (!j._ok || j.refused) {  // 反映できなかった・手順に書けない直し方だった: 図を元に戻して、理由を出す
       redrawSteps();
       drawFlow(c.graph);
@@ -20124,10 +20148,6 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     c.view = j.view;
     c.graph = j.graph || null;
     c.shownSteps = c.view.steps.length;
-    (ops || []).forEach(function (o) {  // 送れた手で足した箱: 手順に入らなかったもの（人の名前の箱など）を、直すたびに送り直さない
-      var n = o.kind === "node" && FE ? FE.graph().nodes.filter(function (m) { return m.id === o.id; })[0] : null;
-      if (n) n.told = true;
-    });
     if (note) {
       c.messages.push({ role: "user", text: "（流れ図を手で直しました）" + note + "。いまの手順が正しい内容です。" });
       addNote("✎ " + note);
