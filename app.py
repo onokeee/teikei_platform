@@ -246,8 +246,8 @@ def _json_body():
 
 
 def _script_json(value):
-    """<script type="application/json"> に埋め込む JSON（途中の「</」でタグが閉じないように逃がす）"""
-    return json.dumps(value, ensure_ascii=False).replace("</", "<\\/")
+    """<script type="application/json"> に埋め込む JSON（途中の「</」でタグが閉じない・「<!--」で閉じなくならないように逃がす）"""
+    return json.dumps(value, ensure_ascii=False).replace("</", "<\\/").replace("<!--", "<\\u0021--")
 
 def _list_field(column):
     """複数選択を1つの文字列で持つ列を、リストで読むプロパティ"""
@@ -2427,6 +2427,18 @@ PLACE_FRAME_STYLE = "fill:#faf7f2,stroke:#cfc6ba,stroke-width:1.2px,stroke-dasha
 STEP_REF_RE = re.compile(r"^(?:(?:手順|ステップ|step)\s*[0-9０-９①-⑳]+|[①-⑳]|[0-9０-９]+\s*番目?(?:の手順)?|(?:前|上|直前|一つ前|ひとつ前)の(?:手順|作業|ステップ))(?:の(?:結果|内容|成果物|もの))?$", re.I)
 
 
+_STEP_LIST_RE = re.compile(r"^(?:(?:手順|ステップ|step)\s*(?:[0-9０-９]+|[①-⑳])(?:\s*(?:[・、，,と&＆]|および)\s*(?:(?:手順|ステップ|step)\s*)?(?:[0-9０-９]+|[①-⑳]))+"
+                           r"|[①-⑳](?:\s*[・、，,と]?\s*[①-⑳])+)(?:の(?:結果|内容|成果物|もの))?$", re.I)
+
+
+def step_list_refs(text):
+    """受け取り元の「手順1・2」「手順1と手順3」「①②」の、手順の番号の並び（前の手順をいくつも指す言葉でなければ空）"""
+    s = str(text or "").strip()
+    if not _STEP_LIST_RE.match(s):
+        return []
+    return list(dict.fromkeys(int(unicodedata.normalize("NFKC", v)) for v in re.findall(r"[0-9０-９]+|[①-⑳]", s)))
+
+
 def is_step_ref(text):
     """受け取り元に書かれた「手順1」「①」「前の手順」（その業務の中の、前の手順を指す言葉）"""
     return bool(STEP_REF_RE.match(str(text or "").strip()))
@@ -4530,8 +4542,9 @@ def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
                 if to_who["state"] == "unconfirmed" and to_who["label"] and not _system_recipient(name, to_who):
                     to_who = dict(to_who, state="ok")  # 手順に書いてある渡す相手は、区分の語（上司・他部署…）に無い言い方でも、そのまま箱に出す
                 target, typ = recipient_node(d, name, own_wp, (x.get("use") or "").strip() or tell_use(action) or (purpose if total == 1 else "") or RECEIVE_ONLY, who=to_who)
-                if typ == "info":
-                    d.edge(sid, target, "info", method=meth or "system")
+                if typ == "info":  # システム・置き場所へは、そこに入れる・置く（ほかの相手への渡し方「メール」などは、この線に出さない）
+                    put_in = meth if not meth or place_kind(meth) else (method_of(name) if place_kind(method_of(name)) else "")
+                    d.edge(sid, target, "info", method=put_in or "system")
                     continue
                 if deliver is None:
                     deliver = oid or src
@@ -4604,7 +4617,7 @@ def cut_steps(steps, cuts):
         gone = ([] if not cut_here & {"receive", "input"} or step_receives(x) else ["receive"]) + (
             [] if not cut_here & {"system", "output", "to"} or x.get("system") or x.get("output") or x.get("to") else ["to_use"])
         if gone:  # 消して空になった要素は、本人が「ない」とした要素（聞き取りで聞き直さない）
-            x["na"] = [k for k in STEP_GAP_KEYS if k in gone or k in (x.get("na") or [])]
+            x["na"] = [k for k in STEP_NA_KEYS if k in gone or k in (x.get("na") or [])]
     return steps
 
 class FlowEditRefused(Exception):
@@ -6204,7 +6217,10 @@ def _clean_state(data, mask=True):
                 if _NO_NAME_RX.match(item["from"].strip()):
                     continue  # AI が受け取り元に「不明」と書いた行は捨てる（「③の『不明』は、どこにありますか？」と聞いてしまう）
                 item["how"] = "" if _NO_NAME_RX.match(item["how"].strip()) else item["how"]
-                if item["from"] or item["what"]:
+                refs = step_list_refs(item["from"])
+                if refs:  # 「手順1・2」: 手順ごとの行にする
+                    receive.extend(dict(item, **{"from": f"手順{n}"}) for n in refs)
+                elif item["from"] or item["what"]:
                     receive.append(item)
         receive = receive[:6]
         named = {normalize_text(r["what"]) for r in receive if r["what"] and r["from"] and not is_step_ref(r["from"])}
@@ -6216,7 +6232,7 @@ def _clean_state(data, mask=True):
             "input": field("input", 200) or "、".join(r["what"] for r in receive if r["what"])[:200],
             "output": field("output", 200), "to": field("to", 100), "how": field("how", 60), "use": field("use", 120),
             "how_from": field("how_from", 60) or (hows[0] if len(hows) == 1 else ""),
-            "na": [k for k in STEP_GAP_KEYS if k in _as_list(x.get("na"))],  # 本人が「ない」「分からない」と答えた要素（もう聞かない）
+            "na": [k for k in STEP_NA_KEYS if k in _as_list(x.get("na"))],  # 本人が「ない」「分からない」と答えた要素（もう聞かない）
         })
         if len(steps) >= limit:
             break
@@ -6528,7 +6544,7 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
             if len(state2["steps"]) > len(state["steps"]) or _truthy(data2.get("unsure")) or _truthy(data2.get("supplement")):
                 data2.setdefault("terms", data.get("terms"))  # 入れ直しで用語を落としても、最初の答えの用語を使う
                 data, new_state = data2, state2
-                new_state["title"] = state["title"] if state["title"] and not _RENAME_RX.search(answer) else (new_state["title"] or state["title"])
+                new_state["title"] = state["title"] if state["title"] and state["steps"] and not _RENAME_RX.search(answer) else (new_state["title"] or state["title"])
                 new_state["steps"] = _keep_steps(state["steps"], new_state["steps"], answer)
                 _keep_filled(state["steps"], new_state["steps"], answer)
     outline = ""
@@ -6615,7 +6631,7 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
         # 確かめ済みの印（na）は、その要素がそろったら外す（「ない・分からない」と答えた要素・決めた回数だけ聞いた要素にだけ残す）
         still = {(no, key) for no, key, _kind, _name in step_gaps([dict(x, na=[]) for x in steps], cfg, True)}
         for x in steps:
-            x["na"] = [k for k in (x.get("na") or []) if (x["no"], k) in still]
+            x["na"] = [k for k in (x.get("na") or []) if (x["no"], "how" if k == "how_in" else k) in still]
         _settle_gaps(steps, _moved_keys(settled, state["steps"], steps))  # AI が na を書き落としても、確かめ済みの要素は聞き直さない
         ai_done, asks = _truthy(data.get("done")), bool(re.search(r"[？?]", reply))
         full = bool(steps) and not closed and not closing and len(steps) >= cfg["step_limit"]  # 手順が上限になった
@@ -6624,7 +6640,7 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
         closed = bool(steps) and (closed or closing or full or tail_done
                                   or (ai_done and (bool(image) or len(answer) >= INTAKE_BULK_CHARS)))  # まとめて書いた・写真を送った答えで全部そろったら、言い終えたものとする
         gaps = step_gaps(steps, cfg, closed)
-        over = [f"{g[0]}:{g[1]}" for g in gaps if asked.count(f"{g[0]}:{g[1]}") >= GAP_ASK_LIMIT]
+        over = [_gap_key(g) for g in gaps if asked.count(_gap_key(g)) >= GAP_ASK_LIMIT]
         if over:  # もう決めた回数だけ聞いた要素は、分からないものとして先へ進む（同じ質問を繰り返さない）
             _settle_gaps(steps, over)
             gaps = step_gaps(steps, cfg, closed)
@@ -6648,6 +6664,8 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
         elif gaps:
             question, chips, asking = _gap_questions(gaps, steps, cfg)
             reply, new_topic = lead + question, "gap"
+            if closed:  # あと何問: 足りない要素のある手順の数と、このあと聞く項目の数（AI の数は、サーバーが聞く質問を知らないので 0 になりがち）
+                remaining = len({g[0] for g in gaps}) + len(_pending_items(new_state, items_asked, cfg, work_pattern))
             if not (_FIX_RX.search(answer) and set(asking) <= set(state["asking"])):  # 直しを伝えた答えのあとで同じことを聞き直すときは、数えない
                 asked += asking  # 本人に確かめた回数（同じ要素を聞くのは GAP_ASK_LIMIT 回まで）
         elif not closed:
@@ -6711,7 +6729,7 @@ def _fast_turn(state, answer, cfg, topic, none, closing):
         unknown = []
         if _UNKNOWN_ANSWER_RX.search(t):  # 「分からない」と答えた要素は、分からないこととして残す
             bare = [dict(x, na=[]) for x in state["steps"]]
-            unknown = [_gap_label(g) for g in step_gaps(bare, cfg, True) if f"{g[0]}:{g[1]}" in state["asking"]]
+            unknown = [_gap_label(g) for g in step_gaps(bare, cfg, True) if _gap_key(g) in state["asking"]]
         return out("分かりました。", unknowns=list(dict.fromkeys(state["unknowns"] + unknown))[:10])
     if topic == "gap" and len(state["asking"]) == 1 and state["asking"][0].endswith(":to_use") and not none:
         no = _int_or(state["asking"][0].split(":")[0], 0)
@@ -6834,9 +6852,9 @@ def _fold_twin_steps(steps, keep):
         for at, y in enumerate(steps, 1):
             y["no"] = at
             for r in y.get("receive") or []:
-                m = re.match(r"^手順\s*([0-9]+)$", str(r.get("from") or "").strip())
-                if m and int(m.group(1)) > k:
-                    r["from"] = f"手順{int(m.group(1)) - 1}"  # まとめた手順より後ろの番号を、1つずつ詰める（まとめた2つめを指していたものは、1つめを指す）
+                ref = step_ref_no(r.get("from"))
+                if ref > k:
+                    r["from"] = f"手順{ref - 1}"  # まとめた手順より後ろの番号を、1つずつ詰める（まとめた2つめを指していたものは、1つめを指す。「③」「手順３」も）
 
 
 _APPROVER_RX = re.compile(r"([^\s、。，,（(]{1,12}(?:(?:[、，,・と→]|および)[^\s、。，,（(]{1,12}){0,4})(?:の|に|から)(?:承認|決裁|押印|はんこ|ハンコ|判子|了承|許可|OK|ＯＫ)")
@@ -7003,7 +7021,7 @@ def _keep_filled(old_steps, new_steps, answer):
                 src = next((x for x in o["receive"] if x["from"] and r["from"] and same_name(x["from"], r["from"], 2)), None)
                 if src:
                     r["how"], r["what"] = r["how"] or src["how"], r["what"] or src["what"]
-        n["na"] = [k for k in STEP_GAP_KEYS if k in (o.get("na") or []) or k in (n.get("na") or [])]
+        n["na"] = [k for k in STEP_NA_KEYS if k in (o.get("na") or []) or k in (n.get("na") or [])]
 
 
 def _pending_items(state, asked, cfg, work_pattern):
@@ -7151,7 +7169,13 @@ def _limit_chips(chips, cfg):
 
 
 STEP_GAP_KEYS = ("receive", "how", "to_use")  # 手順に入っているかをサーバーが確かめる要素（「だれが」は、書いていなければ本人）
-_ASKED_RE = re.compile(r"^[0-9]{1,2}:(?:" + "|".join(STEP_GAP_KEYS) + r")$")
+STEP_NA_KEYS = STEP_GAP_KEYS + ("how_in",)  # na に入るもの。how_in: 受け取り方だけ確かめ済み（渡し方は、まだ聞く）
+_ASKED_RE = re.compile(r"^[0-9]{1,2}:(?:" + "|".join(STEP_GAP_KEYS + ("how_to",)) + r")$")  # how_to: 渡し方を聞いた回数（受け取り方の how とは別に数える）
+
+
+def _gap_key(g):
+    """step_gaps の1件の、聞いた回数を数えるときの名前（「手順の番号:要素」。渡し方は how_to）"""
+    return f"{g[0]}:how_to" if (g[1], g[2]) == ("how", "to") else f"{g[0]}:{g[1]}"
 
 
 _VAGUE_HEAD = r"(?:(?:社内|会社|うち|自社|専用|業務|管理|所定|既存|該当|例|いつも|あの|その|何か|なにか|別)の?)?"
@@ -7177,7 +7201,7 @@ _BINDER_RX = re.compile(r"綴じ|とじ[るて]|ファイリング|バインダ"
 
 def _unknown_givers(steps):
     """受け取り方を「分からない」と答えた受け取り元（同じものを、ほかの手順で聞き直さない）"""
-    return {normalize_text(r["from"]) for y in steps if "how" in (y.get("na") or ()) for r in step_receives(y) if r["from"] and not is_step_ref(r["from"]) and _how_unknown(r["how"])}
+    return {normalize_text(r["from"]) for y in steps if {"how", "how_in"} & set(y.get("na") or ()) for r in step_receives(y) if r["from"] and not is_step_ref(r["from"]) and _how_unknown(r["how"])}
 
 
 def _split_into_later(steps, i):
@@ -7220,7 +7244,7 @@ def step_gaps(steps, cfg, closing=False):
             elif bad:
                 gaps.append((no, "receive", "from", bad["what"]))
         if on.get("how", True) and "how" not in na:
-            row = next((r for r in recs if r["from"] and not is_step_ref(r["from"]) and _how_unknown(r["how"]) and normalize_text(r["from"]) not in unknown_from), None)
+            row = None if "how_in" in na else next((r for r in recs if r["from"] and not is_step_ref(r["from"]) and _how_unknown(r["how"]) and normalize_text(r["from"]) not in unknown_from), None)
             if row:
                 gaps.append((no, "how", "from", row["from"]))
             elif x.get("to") and _how_unknown(x.get("how")) and not _split_into_later(steps, i):
@@ -7319,7 +7343,7 @@ def infer_hows(steps):
         for r in x.get("receive") or []:
             if r.get("from") and _how_unknown(r.get("how")) and _LOCAL_RX.search(r["from"]):
                 r["how"] = "自分のPCで見る"  # 「自分のPCにあるテンプレート」: どこにあるかは、もう言ってある
-            elif r.get("from") and _how_unknown(r.get("how")) and _SITE_RX.search(r["from"]) and (r["from"] + "で") in (x.get("action") or "") and "how" not in (x.get("na") or []):
+            elif r.get("from") and _how_unknown(r.get("how")) and _SITE_RX.search(r["from"]) and (r["from"] + "で") in (x.get("action") or "") and not {"how", "how_in"} & set(x.get("na") or []):
                 r["how"] = "見に行く"  # 「現場でエフを見てロットを控える」: その場所に行って見る、と言ってある（「現場は、どこにありますか？」と聞かない）
     for x in steps:
         act = x.get("action") or ""
@@ -7484,11 +7508,11 @@ def _gap_questions(gaps, steps, cfg):
             extra = _item_choices(cfg, "sources")
         keys = ["how"]
     elif ("how", "to") in kinds and ("to_use", "what") in kinds:
-        q, keys = f"{n}{act}で、{kinds[('how', 'to')]}には何を、どうやって{give}ますか？", ["how", "to_use"]
+        q, keys = f"{n}{act}で、{kinds[('how', 'to')]}には何を、どうやって{give}ますか？", ["how_to", "to_use"]
     elif ("how", "to") in kinds and ("to_use", "use") in kinds:
-        q, keys = f"{n}{act}で、{kinds[('how', 'to')]}にはどうやって渡しますか？ {kinds[('how', 'to')]}は、{thing}を何に使いますか？", ["how", "to_use"]
+        q, keys = f"{n}{act}で、{kinds[('how', 'to')]}にはどうやって渡しますか？ {kinds[('how', 'to')]}は、{thing}を何に使いますか？", ["how_to", "to_use"]
     elif ("how", "to") in kinds:
-        q, extra, keys = f"{n}{act}で、{kinds[('how', 'to')]}にはどうやって{give}ますか？", _hand_chips(), ["how"]
+        q, extra, keys = f"{n}{act}で、{kinds[('how', 'to')]}にはどうやって{give}ますか？", _hand_chips(), ["how_to"]
     elif ("to_use", "whom") in kinds:
         q, keys = f"{n}{act}は、だれが承認しますか？", ["to_use"]
     elif ("to_use", "what") in kinds:
@@ -7537,11 +7561,12 @@ def _is_done_answer(text, cfg):
     return t == cfg["chip_done"] or bool(re.fullmatch(re.escape(_done_word(cfg["chip_done"])) + _DONE_TAIL, t)) or bool(_DONE_ANSWER_RX.fullmatch(t))
 
 
-def _moved_keys(keys, old_steps, new_steps):
-    """手順の番号が変わったとき（途中に足した・消した・入れ替えた・最初からやり直した）に、「手順の番号:要素」を、同じ手順の新しい番号に付け替える。
-    なくなった手順のものは捨てる（番号のままだと、別の手順が「もう聞いた」ことになり、足りない要素を聞かずに先へ進む）"""
+def _step_moves(old_steps, new_steps, fill=False):
+    """手順の番号が変わったとき（途中に足した・消した・入れ替えた・最初からやり直した）の、前の番号（文字）→ 同じ手順の新しい番号。
+    番号が変わっていなければ None。なくなった手順は入らない。
+    fill: 文が大きく変わって見つからなかった手順どうしは、数が同じなら並びの順に同じ手順とみる（受け取り元の「手順3」の付け替えに使う）"""
     if len(new_steps) >= len(old_steps) and all(_same_step(o, n) for o, n in zip(old_steps, new_steps)):
-        return list(keys)  # 番号は変わっていない（後ろに足した・中身を直しただけ）
+        return None  # 番号は変わっていない（後ろに足した・中身を直しただけ）
     to, left = {}, list(new_steps)
     for same in (lambda o, n: normalize_text(o["action"]) == normalize_text(n["action"]), _same_step):  # まず同じ文の手順、次に、書き直された手順
         for o in old_steps:
@@ -7549,17 +7574,51 @@ def _moved_keys(keys, old_steps, new_steps):
             if hit is not None:
                 left = [n for n in left if n is not hit]
                 to[str(o["no"])] = hit["no"]
+    rest = [o for o in old_steps if str(o["no"]) not in to]
+    if fill and len(rest) == len(left):
+        to.update((str(o["no"]), n["no"]) for o, n in zip(rest, left))
+    return to
+
+
+def _moved_keys(keys, old_steps, new_steps):
+    """手順の番号が変わったときに、「手順の番号:要素」を、同じ手順の新しい番号に付け替える。
+    なくなった手順のものは捨てる（番号のままだと、別の手順が「もう聞いた」ことになり、足りない要素を聞かずに先へ進む）"""
+    to = _step_moves(old_steps, new_steps)
+    if to is None:
+        return list(keys)
     return [f"{to[no]}:{key}" for no, _sep, key in (k.partition(":") for k in keys) if no in to]
 
 
+def _move_step_refs(steps, moves):
+    """受け取り元の「手順3」「③」を、手順の新しい番号に付け替える（moves は _step_moves の結果）。
+    消えた手順を指していたものは、受け取り元を空にする（番号のままだと、別の手順・自分自身を指してしまう）"""
+    if moves is None:
+        return
+    for x in steps:
+        rows = []
+        for r in x.get("receive") or []:
+            no = step_ref_no(r.get("from")) if isinstance(r, dict) else 0
+            if no and moves.get(str(no)) != no:
+                r["from"] = f"手順{moves[str(no)]}" if str(no) in moves else ""
+            if not isinstance(r, dict) or r.get("from") or r.get("what"):
+                rows.append(r)
+        x["receive"] = rows
+
+
 def _settle_gaps(steps, keys):
-    """確かめ済みにする必須要素（「手順の番号:要素」）を、その手順の na に入れる"""
+    """確かめ済みにする必須要素（「手順の番号:要素」）を、その手順の na に入れる。
+    受け取り方（how）を確かめ済みにするとき、渡し方もまだ分からない手順は how_in（受け取り方だけ）にする（渡し方は、このあと聞く）。how_to（渡し方）は how にする"""
     by_no = {x["no"]: x for x in steps}
     for k in keys:
         no, _sep, key = k.partition(":")
         x = by_no.get(int(no)) if no.isdigit() else None
-        if x is not None:
-            x["na"] = [e for e in STEP_GAP_KEYS if e == key or e in (x.get("na") or [])]
+        if x is None:
+            continue
+        if key == "how_to":
+            key = "how"
+        elif key == "how" and x.get("to") and _how_unknown(x.get("how")) and any(r["from"] and not is_step_ref(r["from"]) and _how_unknown(r["how"]) for r in step_receives(x)):
+            key = "how_in"
+        x["na"] = [e for e in STEP_NA_KEYS if e == key or e in (x.get("na") or [])]
 
 
 def _lead_sentence(reply):
@@ -9551,7 +9610,8 @@ def api_flow():
         return err
     state = _clean_state(data.get("state") or {}, mask=False)
     notes, refused, used = [], "", []
-    before = state["steps"]
+    prev = data.get("prev")  # 直す前の手順（手順の一覧で消した・入れ替えたときは、送られた手順の番号がもう新しい）
+    before = _clean_state({"steps": prev}, mask=False)["steps"] if isinstance(prev, list) else state["steps"]
     if data.get("cut"):
         state["steps"] = cut_steps(state["steps"], data.get("cut"))
         state = _clean_state(state, mask=False)
@@ -9562,6 +9622,8 @@ def api_flow():
             state = _clean_state(dict(state, steps=steps), mask=False)
         except FlowEditRefused as e:
             refused = str(e)
+    if not data.get("undo"):  # 「元に戻す」で送る手順は、その時の番号のまま（付け替えない）
+        _move_step_refs(state["steps"], _step_moves(before, state["steps"], fill=True))  # 受け取り元の「手順3」も、同じ手順の新しい番号に
     for key in ("asked", "asking"):  # 図の上で手順を足した・消した・入れ替えたら、聞いた回数（「手順の番号:要素」）を、同じ手順の新しい番号に付け替える
         state[key] = _moved_keys(state[key], before, state["steps"])
     return jsonify({"success": True, "state": state, "notes": notes, "refused": refused, "used": used, **_flow_views(state, r)})
@@ -11237,8 +11299,10 @@ def survey_admin_active():
     period = parse_period(data.get("period"))
     if period < current_period() and period not in answerable_periods():
         return _json_error("この月度はもう回答を受け付けられません（回答できるのは今月と前月だけです）")
+    if not isinstance(data.get("is_active"), bool):
+        return _json_error("受け付けるか止めるかを選んでください")
     survey = get_or_create_survey(period)
-    survey.is_active = bool(data.get("is_active"))
+    survey.is_active = data["is_active"]
     db.session.commit()
     return jsonify({"success": True, "is_active": survey.is_active, "message": f"{period_label(period)}の回答を" + ("受け付けるようにしました。" if survey.is_active else "止めました。")})
 
@@ -14768,7 +14832,7 @@ document.addEventListener("click", function (e) {
           return '<td class="text-end" style="' + heat(c[m.key], max) + '">' + fmt(c[m.key], m) + sub + "</td>";
         }).join("") + "</tr>";
       }).join("");
-      mtable.innerHTML = head + "<tbody>" + (body || '<tr><td class="text-muted">回答はありません</td></tr>') + "</tbody>";
+      mtable.innerHTML = head + "<tbody>" + (body || '<tr><td class="text-muted" colspan="' + (L.length + 1) + '">回答はありません</td></tr>') + "</tbody>";
     };
     if (dimSel && metSel && mtable) {
       dimSel.addEventListener("change", renderMatrix);
@@ -15696,6 +15760,7 @@ document.addEventListener("DOMContentLoaded", function () {
   function applyView() {
     els.canvas.style.transform = "translate(" + view.x + "px, " + view.y + "px) scale(" + view.zoom + ")";
     if (els.zoomLabel) els.zoomLabel.textContent = Math.round(view.zoom * 100) + "%";
+    if (host) host.moved();  // 聞き取りの画面: 図を動かした・拡大縮小したら、手順の入力欄を箱のとなりに付け直す
   }
   function setMode(text) { els.mode.textContent = text || ""; els.mode.style.display = text ? "block" : "none"; }
   // 少しのあいだだけ出す案内
@@ -16912,6 +16977,10 @@ document.addEventListener("DOMContentLoaded", function () {
   async function applyWriteback() {
     var ids = Array.prototype.map.call(wbList.querySelectorAll("input:checked"), function (cb) { return cb.value; });
     if (!ids.length) { setMode("反映する変更を選んでください"); return; }
+    if (dirty) {  // 一覧を出したあとに図を直した: 反映のあとに図を読み込み直すと消えるので、先に保存する
+      if (!confirm("未保存の変更があります。先に保存してから反映します。よろしいですか？")) return;
+      if (!(await save())) return;
+    }
     try {
       var data = await postJson(wbApi, { kind: cfg.kind, workplace_id: cfg.workplace || null, ids: ids });
       wbPop.classList.remove("fe-show");
@@ -17009,7 +17078,6 @@ document.addEventListener("DOMContentLoaded", function () {
     view.y = (els.container.clientHeight - ext.h * z) / 2 - ext.y * z;
     mapFitted = true;
     applyView();
-    if (host) host.moved();
   }
   // ---------- 業務マップの閲覧: 拡大・縮小しても、欄の中にスクロールバーは出さない（欄の高さを図に合わせ、縦はページのスクロール。横にはみ出たぶんは、図を引っぱって見る） ----------
   var mapFitted = true;  // 欄の幅に合わせたままか（手で拡大・縮小したら外す。そのあとは、画面の幅が変わっても合わせ直さない）
@@ -17144,6 +17212,7 @@ document.addEventListener("DOMContentLoaded", function () {
     if (!nodes.length) laneGeo = null;  // 箱のない図: 前の図の列の帯を残さない
     revealUpto = opts.upto === undefined ? Infinity : opts.upto;
     renderAll();
+    nodes.forEach(function (n) { delete n.isNew; });  // 出てくる動き（fe-new）は、いま描いた1回だけ
     laneButton();
     if (!nodes.length) return fresh;
     if (!opts.pinned || !had || fresh.length === nodes.length) hostLayout();
@@ -19532,7 +19601,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   }
   empInput.addEventListener("input", function () { if (AI) $("rq-done").classList.add("d-none"); debounce("lookup", lookupEmp, 500); });
   empInput.addEventListener("change", lookupEmp);
-  var personSaving = null, personSent = "", personAgain = false;
+  var personSaving = null, personSent = "", personAgain = false, personNote = "";  // personNote: 入力が足りないほかの、保存できなかった理由（通信など）
   function savePerson(showErr) {
     var v = getValues(personBox);
     if (personSaving) {
@@ -19546,6 +19615,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     if (!v.workplace_id) errors.workplace_id = "選んでください";
     if (!v.work_pattern) errors.work_pattern = "選んでください";
     else if (v.work_pattern === O.shift_pattern && !v.shift_team) errors.shift_team = "選んでください";
+    personNote = "";
     if (Object.keys(errors).length) {
       if (showErr || (found && !errors.emp_id)) showErrors(personBox, errors);
       return Promise.resolve(false);
@@ -19557,6 +19627,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       if (!j._ok) {
         if (j.errors && j.errors.emp_id) idRejected(j.errors.emp_id);
         showErrors(personBox, j.errors || {});
+        if (!Object.keys(j.errors || {}).length) personNote = j.message || "「基本情報」を保存できませんでした。通信状態を確認して、もう一度お試しください";
         return false;
       }
       if (normId(empInput.value) !== normId(j.respondent.emp_id)) { api("POST", CFG.api.reset); return false; }
@@ -19648,7 +19719,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       var box = $("rq-doc-error");
       box.classList.add("d-none");
       // 基本情報を、いま選んでいる値で保存してから送る（勤務形態を変えた直後でも、その形態で「いつやりますか」を確かめる）
-      if (!(await savePerson(true))) { toast("先に「基本情報」を入力してください"); return; }
+      if (!(await savePerson(true))) { toast(personNote || "先に「基本情報」を入力してください"); return; }
       var v = {
         title: $("rq-doc-title").value.trim(), workers: $("rq-doc-workers").value.trim(), frequency: pillValue($("rq-doc-frequency")),
         duration: pillValue($("rq-doc-duration")), shift: shiftWork() ? pillValue($("rq-doc-shift")) : "", wish: pillValue($("rq-doc-wish")), note: $("rq-doc-note").value.trim()
@@ -19780,7 +19851,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     fillSelects(CFG.monthly.workplace_id, CFG.monthly.work_pattern, CFG.monthly.shift_team);
     await lookupEmp();
     var ok = await savePerson(false);
-    if (!ok) { toast("「基本情報」の空欄を選ぶと始められます"); return; }
+    if (!ok) { toast(personNote || "「基本情報」の空欄を選ぶと始められます"); return; }
     var next = nextMonthlyTask();
     titleInput.value = next;
     renderMonthlyBanner();
@@ -19908,7 +19979,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     now.nodes.forEach(function (n) {
       var old = was[n.id];
       if (old && n.text !== old.text) ops.push({ kind: "rename", id: n.id, text: n.text });
-      else if (!old && n.source === "manual" && n.type === "work" && !n.fresh && !n.told) { n.told = true; manual(n.id); }  // 線でつないでいない新しい作業の箱 = 新しい手順
+      else if (!old && n.source === "manual" && n.type === "work" && !n.fresh && !n.told) manual(n.id);  // 線でつないでいない新しい作業の箱 = 新しい手順（送れたら applySteps が told を付ける）
     });
     return ops;
   }
@@ -20032,7 +20103,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     setBusy(true);
     var before = JSON.stringify(c.state.steps || []);
     var state = Object.assign({}, c.state, { steps: steps.map(function (x, k) { return Object.assign({}, x, { no: k + 1 }); }) });
-    var j = await api("POST", CFG.api.flow, { emp_id: empNow(), state: state, ops: ops || null });
+    var j = await api("POST", CFG.api.flow, { emp_id: empNow(), state: state, ops: ops || null, prev: c.state.steps || [], undo: !!undo });
     if (conv !== c) return;
     setBusy(false);
     if (!j._ok || j.refused) {  // 反映できなかった・手順に書けない直し方だった: 図を元に戻して、理由を出す
@@ -20050,6 +20121,10 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     c.view = j.view;
     c.graph = j.graph || null;
     c.shownSteps = c.view.steps.length;
+    (ops || []).forEach(function (o) {  // 送れた手で足した箱: 手順に入らなかったもの（人の名前の箱など）を、直すたびに送り直さない
+      var n = o.kind === "node" && FE ? FE.graph().nodes.filter(function (m) { return m.id === o.id; })[0] : null;
+      if (n) n.told = true;
+    });
     if (note) {
       c.messages.push({ role: "user", text: "（流れ図を手で直しました）" + note + "。いまの手順が正しい内容です。" });
       addNote("✎ " + note);
@@ -20464,7 +20539,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       starting = true;
       var ok = await savePerson(true);
       starting = false;
-      if (!ok) { toast("先に「基本情報」を入力してください"); return; }
+      if (!ok) { toast(personNote || "先に「基本情報」を入力してください"); return; }
     }
     var title = titleInput.value.trim();
     if (!skipDup) {
@@ -20529,13 +20604,15 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     if (!file || !conv) return;
     try {
       var data = await shrinkImage(file);
+      if (!conv) return;
+      if (busy) { toast("AI の返事を待っています。返事が来てから、もう一度画像を送ってください"); return; }
       turn("手順書（画像）を送りました。読み取ってください", data, "photo");
     } catch (e) {
       toast("画像を読み込めませんでした");
     }
   });
   $("rq-confirm-no").addEventListener("click", function () {
-    if (!conv) return;
+    if (!conv || registering) return;
     finalBox.classList.add("d-none");
     $("rq-confirm-yes").disabled = false;
     $("rq-dup").classList.add("d-none");  // 直したあとは、直す前の内容で登録しない
@@ -20576,10 +20653,11 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   $("rq-save-task").addEventListener("click", async function () {
     if (!conv) return;
     if (busy) { toast("流れ図を更新している途中です。終わってからもう一度押してください"); return; }  // 手で直した手順を反映する前に登録しないように
+    var name = conv.state.title || conv.title || $("rq-name").value.trim();
     var body = {
-      name: conv.state.title || conv.title || $("rq-name").value.trim(), state: conv.state, messages: conv.messages,
+      name: name, state: conv.state, messages: conv.messages,
       frequency: pillValue($("rq-frequency")), duration: pillValue($("rq-duration")), wish: pillValue($("rq-wish")),
-      force: !!(conv.allowDup && normName(conv.state.title || conv.title) === conv.allowDup),
+      force: !!(conv.allowDup && normName(name) === conv.allowDup),
       self_improve: $("rq-self").checked,
       shift: pillValue($("rq-shift")), monthly_name: conv.monthlyName || ""
     };
@@ -20593,20 +20671,26 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   });
   var registering = false;
   async function registerTask(body, btn) {
-    if (registering) return;  // 確認の「別の業務として登録」を続けて押しても、1件だけ登録する
+    if (registering || busy) return;  // 確認の「別の業務として登録」を続けて押しても、1件だけ登録する
     registering = true;
     var box = $("rq-dup"), c = conv;
     box.classList.add("d-none");
     btn.disabled = true;
     btn.textContent = "登録中…";
+    setBusy(true);  // 登録を待つ間は、答えを送る・図を直すを止める（登録した手順と画面がずれないように）
     var j = await api("POST", CFG.api.tasks, Object.assign({}, body, { emp_id: empNow() }));
     registering = false;
+    if (conv === c) setBusy(false);
     btn.disabled = false;
     btn.innerHTML = '<i class="bi bi-plus-lg"></i> この業務を登録';
     var same = conv === c;  // 登録を待つ間に会話が変わったら、結果の画面は出さない
     if (!j._ok && !same) { respondentLost(j); return; }
     if (!j._ok && j.duplicate) {
-      showDup(box, "同じ名前の業務「" + j.duplicate.name + "」を " + j.duplicate.created_at + " に登録済みです（月 " + j.duplicate.hours + " h）。別の業務として登録しますか？前の登録を取り消したいときは、改善チームに連絡してください。", "別の業務として登録", function () { registerTask(Object.assign({}, body, { force: true }), btn); });
+      showDup(box, "同じ名前の業務「" + j.duplicate.name + "」を " + j.duplicate.created_at + " に登録済みです（月 " + j.duplicate.hours + " h）。別の業務として登録しますか？前の登録を取り消したいときは、改善チームに連絡してください。", "別の業務として登録", function () {
+        if (conv !== c || !conv) return;
+        conv.allowDup = normName(body.name);  // 同じ名前でも登録する。中身は、いまの図と欄から作り直す
+        btn.click();
+      });
       box.scrollIntoView({ behavior: "smooth", block: "center" });
       return;
     }
@@ -20663,7 +20747,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     if (conv === c && j._ok && j.graph) {
       closePop();
       await playFlow(j.graph, c.view, 0, { replay: true });
-    }
+    } else if (conv === c && !j._ok && !respondentLost(j)) toast(j.message || "流れ図を読み込めませんでした。もう一度お試しください");
     btn.disabled = false;
     if (conv === c) setBusy(false);
   });
