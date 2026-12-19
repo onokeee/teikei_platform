@@ -1432,12 +1432,8 @@ def _member_groups(dim, row):
         return [row["workplace"] or "未設定"]
     return survey_pattern_groups(row["work_pattern"], row["shift_team"])
 
-def _survey_group_names(dim, responses, member):
-    if dim != "wp":
-        return list(C.SURVEY_PATTERN_ORDER)
-    names = [w.name for w in _workplaces()]
-    extra = sorted({g for r in responses for g in _survey_groups(dim, r)} | {g for row in member for g in _member_groups(dim, row)})
-    return names + [x for x in extra if x not in names and x != "未設定"] + ["未設定"]
+def _survey_group_names(dim):
+    return [w.name for w in _workplaces()] + ["未設定"] if dim == "wp" else list(C.SURVEY_PATTERN_ORDER)
 
 def survey_metrics(rs):
     """回答の集まりの指標（割合は、その設問に答えた人が分母。答えた人がいなければ None）"""
@@ -1552,9 +1548,8 @@ def _prev_period(all_periods, by_period, period):
 def _group_rows(dim, member, periods, by_period):
     """区分（Gr・役割／勤務形態・班）ごとの、月度ごとの指標。回答も対象者もない区分は出さない"""
     rr = survey_response_rates(member, periods, dim)
-    responses = [r for p in periods for r in by_period.get(p, [])]
     rows = []
-    for name in _survey_group_names(dim, responses, member):
+    for name in _survey_group_names(dim):
         cells = [_with_rate(survey_metrics([r for r in by_period.get(p, []) if name in _survey_groups(dim, r)]), rr.get(name, {}).get(p)) for p in periods]
         if any(c["n"] or c["members"] for c in cells):
             rows.append({"name": name, "cells": cells})
@@ -6510,17 +6505,20 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
             got = dict(got, steps=_merge_steps(state["steps"], got.get("steps"), _truthy(d.get("steps_all")), answer))
         return _clean_state(got, mask=False)
 
-    new_state = cleaned(data)
-    if not new_state["title"]:
-        new_state["title"] = state["title"]
-    if state["steps"] and not plain:
-        # 手順が入ったあとは、AI に業務名を変えさせない・手順をまとめて消させない（本人の答えを業務名と読み違えたり、最初から聞き直したりして、会話と流れ図が食い違うのを防ぐ）
-        if state["title"] and not _RENAME_RX.search(answer):
-            new_state["title"] = state["title"]
-        if not new_state["steps"] and not _RESTART_RX.search(answer):
-            new_state["steps"] = [dict(x) for x in state["steps"]]
-        new_state["steps"] = _keep_steps(state["steps"], new_state["steps"], answer)  # 手順が減っていたら、消えた手順を戻す
-        _keep_filled(state["steps"], new_state["steps"], answer)  # 本人に言われずに消した要素（受け取り方・渡す相手など）も戻す
+    def kept(new):
+        """手順が入ったあとは、AI に業務名を変えさせない・手順をまとめて消させない（本人の答えを業務名と読み違えたり、最初から聞き直したりして、会話と流れ図が食い違うのを防ぐ）"""
+        if not new["title"]:
+            new["title"] = state["title"]
+        if state["steps"] and not plain:
+            if state["title"] and not _RENAME_RX.search(answer):
+                new["title"] = state["title"]
+            if not new["steps"] and not _RESTART_RX.search(answer):
+                new["steps"] = [dict(x) for x in state["steps"]]
+            new["steps"] = _keep_steps(state["steps"], new["steps"], answer)  # 手順が減っていたら、消えた手順を戻す
+            _keep_filled(state["steps"], new["steps"], answer)  # 本人に言われずに消した要素（受け取り方・渡す相手など）も戻す
+        return new
+
+    new_state = kept(cleaned(data))
     # 最初の質問への答えなのに、手順が1つも入っていない（AI が「大まかな説明」とみて、何も入れずに聞き直した）ときも、入れ直してもらう
     first_try = topic == "start" and not state["steps"] and len(answer.strip()) >= 8
     if (((topic == "next" and state["steps"]) or first_try) and not state["asking"] and not plain and not image and len(answer.strip()) >= 3 and not none and not closing and not reopened
@@ -6543,10 +6541,7 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
                 data2["unsure"] = False  # 前の手順の補足: 聞き返さずに、次の手順を聞く
             if len(state2["steps"]) > len(state["steps"]) or _truthy(data2.get("unsure")) or _truthy(data2.get("supplement")):
                 data2.setdefault("terms", data.get("terms"))  # 入れ直しで用語を落としても、最初の答えの用語を使う
-                data, new_state = data2, state2
-                new_state["title"] = state["title"] if state["title"] and state["steps"] and not _RENAME_RX.search(answer) else (new_state["title"] or state["title"])
-                new_state["steps"] = _keep_steps(state["steps"], new_state["steps"], answer)
-                _keep_filled(state["steps"], new_state["steps"], answer)
+                data, new_state = data2, kept(state2)
     outline = ""
     if not state["steps"] and not plain and not image and _is_outline(new_state["steps"]) and not any(str(n).startswith(_OUTLINE_NOTE) for n in new_state["notes"]):
         # 最初の答えが、業務全体の大まかな流れだけ（「手配をして、書類を作って送る」）: 手順にすると、あとで聞く具体的な手順と二重になる。手順にはせず、順番にくわしく聞く
@@ -6918,6 +6913,12 @@ def _kana(text):
     return normalize_text(str(text or "")).translate(_HIRAGANA)
 
 
+def _method_said(how, row, text):
+    """渡し方・受け取り方の言葉（how）か、その方法を表す語（区分「方法」の行 row の語と名前）が、本人の答え（_kana をかけた text）にある"""
+    words = [how] + ([w.lstrip("~").strip() for w in _split_words(row["words"])] + [_PAREN_TAIL_RX.sub("", row["label"])] if row else [])
+    return any(w.strip() and _kana(w) in text for w in words)
+
+
 def _drop_guessed_hows(old_steps, new_steps, said, asked=()):
     """AI が、本人の言っていない渡し方（「課長にハンコをもらう」に「手渡し」）を入れたら外す（サーバーが本人に聞く）。
     渡し方は、本人の今回の答えに、その言葉か、その方法を表す語（業務マップの区分「方法」の語）があるときだけ残す（ひらがな・カタカナの違いは見ない）。
@@ -6931,10 +6932,9 @@ def _drop_guessed_hows(old_steps, new_steps, said, asked=()):
         if not (how and x.get("to")) or (normalize_text(x["to"]), normalize_text(how)) in had or normalize_text(how) in same or x.get("no") in asked:
             continue
         row = vocab_row("methods", method_of(how)) if method_of(how) else None
-        words = [how] + ([w.lstrip("~").strip() for w in _split_words(row["words"])] + [re.sub(r"[（(][^（()）]*[）)]$", "", row["label"])] if row else [])
         if row and row["key"] == "hand" and _HAND_SAID_RX.search(said or "") and _PAPER_RX.search(said or ""):
             continue  # 「集計表を課長に渡して、はんこをもらう」: 紙・はんこを渡すと言っているので、手渡し
-        if not any(w.strip() and _kana(w) in text for w in words):
+        if not _method_said(how, row, text):
             x["how"] = ""
 
 
@@ -6961,10 +6961,9 @@ def _drop_guessed_receives(old_steps, new_steps, answer, term=False):
             row = vocab_row("methods", method_of(how)) if method_of(how) else None
             if row is None:
                 continue
-            words = [how] + [w.lstrip("~").strip() for w in _split_words(row["words"])] + [re.sub(r"[（(][^（()）]*[）)]$", "", row["label"])]
             if row["key"] == "hand" and _PAPER_RX.search(answer or ""):
                 continue  # 「紙の伝票を見て」: 紙で受け取ると言っている
-            if not any(w.strip() and _kana(w) in text for w in words):
+            if not _method_said(how, row, text):
                 r["how"] = ""
 
 
@@ -7199,9 +7198,14 @@ _ALSO_RX = re.compile(r"にも(?:同じ|同様|共有|送|渡|知らせ|連絡|�
 _BINDER_RX = re.compile(r"綴じ|とじ[るて]|ファイリング|バインダ")
 
 
+def _open_givers(x, skip=()):
+    """受け取り方がまだ分からない受け取り元の行（前の手順を指すもの・skip にある受け取り元は除く）"""
+    return [r for r in step_receives(x) if r["from"] and not is_step_ref(r["from"]) and _how_unknown(r["how"]) and normalize_text(r["from"]) not in skip]
+
+
 def _unknown_givers(steps):
     """受け取り方を「分からない」と答えた受け取り元（同じものを、ほかの手順で聞き直さない）"""
-    return {normalize_text(r["from"]) for y in steps if {"how", "how_in"} & set(y.get("na") or ()) for r in step_receives(y) if r["from"] and not is_step_ref(r["from"]) and _how_unknown(r["how"])}
+    return {normalize_text(r["from"]) for y in steps if {"how", "how_in"} & set(y.get("na") or ()) for r in _open_givers(y)}
 
 
 def _split_into_later(steps, i):
@@ -7244,7 +7248,7 @@ def step_gaps(steps, cfg, closing=False):
             elif bad:
                 gaps.append((no, "receive", "from", bad["what"]))
         if on.get("how", True) and "how" not in na:
-            row = None if "how_in" in na else next((r for r in recs if r["from"] and not is_step_ref(r["from"]) and _how_unknown(r["how"]) and normalize_text(r["from"]) not in unknown_from), None)
+            row = None if "how_in" in na else next(iter(_open_givers(x, unknown_from)), None)
             if row:
                 gaps.append((no, "how", "from", row["from"]))
             elif x.get("to") and _how_unknown(x.get("how")) and not _split_into_later(steps, i):
@@ -7309,10 +7313,10 @@ def infer_hows(steps):
                     continue
                 r["how"] = known.get(key) or held.get(key) or r.get("how") or ""
     for x in steps:
-        if not x.get("to") and "to_use" not in (x.get("na") or []) and (x.get("who") or "").strip() in _SELF_WHO | {""} and _APPLY_RX.search(_APPROVED_RX.sub("", x.get("action") or "")):
-            x["to"] = "、".join(_approvers_in(x.get("action")))  # 「課長、部長、工場長の承認をもらう」: 承認する人は、もう言ってある
         if not x.get("to") and "to_use" not in (x.get("na") or []) and (x.get("who") or "").strip() in _SELF_WHO | {""}:
-            x["to"] = _told_in(x.get("action"))  # 「翌朝の朝会で製造課長に報告する」: 知らせる相手は、もう言ってある（「どこかに入力したり、誰かに渡したりしますか？」と聞かない）
+            # 「課長、部長、工場長の承認をもらう」: 承認する人は、もう言ってある。「翌朝の朝会で製造課長に報告する」: 知らせる相手は、もう言ってある（「どこかに入力したり、誰かに渡したりしますか？」と聞かない）
+            by = _approvers_in(x.get("action")) if _APPLY_RX.search(_APPROVED_RX.sub("", x.get("action") or "")) else []
+            x["to"] = "、".join(by) or _told_in(x.get("action"))
     open_to = lambda x: x.get("to") and _how_unknown(x.get("how")) and "how" not in (x.get("na") or [])  # 渡す相手がいて、渡し方がまだ分からない（「分からない」とも答えていない）
     for x in steps:
         act, tool = x.get("action") or "", (x.get("system") or "").strip()
@@ -7482,7 +7486,7 @@ def _gap_questions(gaps, steps, cfg):
         q, keys = f"{n}の「{kinds[('receive', 'from')]}」は、どこから（だれから）、どうやって受け取りますか？", ["receive"]
     elif ("how", "from") in kinds:
         skip = _unknown_givers(steps)  # もう「分からない」と答えた相手は、質問に入れない
-        names = list(dict.fromkeys(r["from"] for r in step_receives(x) if r["from"] and not is_step_ref(r["from"]) and _how_unknown(r["how"]) and normalize_text(r["from"]) not in skip))
+        names = list(dict.fromkeys(r["from"] for r in _open_givers(x, skip)))
         # 人・部署・置き場所（「設計から依頼を受ける」の設計のように、手順の文で「〜から」と言っているものも）。それ以外は、ファイル・帳票
         # 名前から書類・ファイルと分かるもの（「部品在庫表から在庫を減らす」の部品在庫表）は、「〜から」と言っていても、ファイル・帳票
         # 「PMKとライン管理から状況を聞く」の PMK のように、並べて書いた受け取り元も、「〜から」と言っているものに数える
@@ -7616,7 +7620,7 @@ def _settle_gaps(steps, keys):
             continue
         if key == "how_to":
             key = "how"
-        elif key == "how" and x.get("to") and _how_unknown(x.get("how")) and any(r["from"] and not is_step_ref(r["from"]) and _how_unknown(r["how"]) for r in step_receives(x)):
+        elif key == "how" and x.get("to") and _how_unknown(x.get("how")) and _open_givers(x):
             key = "how_in"
         x["na"] = [e for e in STEP_NA_KEYS if e == key or e in (x.get("na") or [])]
 
@@ -18578,8 +18582,7 @@ body.flow-max-open { overflow: hidden; }
   --bs-primary-border-subtle: #cbd6f5;
   --bs-primary-text-emphasis: var(--ui-accent-text);
 }
-.progress, .progress-stacked { --bs-progress-bar-bg: var(--ui-accent); --bs-progress-bg: var(--ui-fill); }
-.nav-pills { --bs-nav-pills-link-active-bg: var(--ui-accent); }
+.progress { --bs-progress-bar-bg: var(--ui-accent); --bs-progress-bg: var(--ui-fill); }
 .dropdown-menu { --bs-dropdown-link-active-bg: var(--ui-accent); }
 .list-group { --bs-list-group-active-bg: var(--ui-accent); --bs-list-group-active-border-color: var(--ui-accent); }
 body {
@@ -20414,7 +20417,6 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   function syncSend() {
     var b = $("rq-send"), stop = !!stopper;
     b.disabled = busy && !stop;
-    b.classList.toggle("is-stop", stop);
     b.setAttribute("aria-label", stop ? "止める" : "送る");
     b.title = stop ? "AI の返事を待つのをやめます" : "";
     b.firstElementChild.className = stop ? "bi bi-stop-fill" : "bi bi-send";
@@ -20671,7 +20673,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   });
   var registering = false;
   async function registerTask(body, btn) {
-    if (registering || busy) return;  // 確認の「別の業務として登録」を続けて押しても、1件だけ登録する
+    if (registering) return;  // 確認の「別の業務として登録」を続けて押しても、1件だけ登録する（busy は、呼ぶ側のボタンで確かめてある）
     registering = true;
     var box = $("rq-dup"), c = conv;
     box.classList.add("d-none");
@@ -20680,10 +20682,10 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     setBusy(true);  // 登録を待つ間は、答えを送る・図を直すを止める（登録した手順と画面がずれないように）
     var j = await api("POST", CFG.api.tasks, Object.assign({}, body, { emp_id: empNow() }));
     registering = false;
-    if (conv === c) setBusy(false);
+    var same = conv === c;  // 登録を待つ間に会話が変わったら、結果の画面は出さない
+    if (same) setBusy(false);
     btn.disabled = false;
     btn.innerHTML = '<i class="bi bi-plus-lg"></i> この業務を登録';
-    var same = conv === c;  // 登録を待つ間に会話が変わったら、結果の画面は出さない
     if (!j._ok && !same) { respondentLost(j); return; }
     if (!j._ok && j.duplicate) {
       showDup(box, "同じ名前の業務「" + j.duplicate.name + "」を " + j.duplicate.created_at + " に登録済みです（月 " + j.duplicate.hours + " h）。別の業務として登録しますか？前の登録を取り消したいときは、改善チームに連絡してください。", "別の業務として登録", function () {
@@ -20701,12 +20703,9 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       return;
     }
     if (j.respondent) S.respondent = j.respondent;
-    S.stance = j.stance || null;
-    S.tasks = j.tasks || S.tasks;
-    if (j.task && j.task.id && addedIds.indexOf(j.task.id) < 0) addedIds.push(j.task.id);
-    S.suggested = j.suggested || []; S.suggested_wants = j.suggested_wants || [];
-    renderRegistered();
-    if (!same) { renderSuggest(); updateActions(); toast("「" + j.task.name + "」を登録しました"); return; }  // 登録はできたので、一覧と下のボタンだけ新しくする
+    if (j.task && j.task.id && addedIds.indexOf(j.task.id) < 0) addedIds.push(j.task.id);  // takeTasks が描く一覧の「今回」の印に使うので、先に足す
+    takeTasks(j);
+    if (!same) { updateActions(); toast("「" + j.task.name + "」を登録しました"); return; }  // 登録はできたので、一覧と下のボタンだけ新しくする
     intakeBox.classList.add("d-none");
     finalBox.classList.add("d-none");
     $("rq-result-title").textContent = "「" + j.task.name + "」を登録しました（月 約 " + j.task.hours + " 時間）";
