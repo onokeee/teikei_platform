@@ -1863,10 +1863,12 @@ def _row_search(row, text):
     return row["_rx"].search(_masked(text, row)) if row and row["_rx"] else None
 
 # ----- 用語集（この職場・業界の言葉） -----
-# 分類: キー → (名前, 業務マップの区分のグループ, その区分のキー)。業務マップの区分と同じ分け方なので、用語に入れた言葉は、そのまま人・システム・書類の見分けに効く
+# 分類: キー → (名前, 業務マップの区分のグループ, その区分のキー)。業務マップの区分に合わせた分け方なので、用語に入れた言葉は、そのまま人・システム・書類の見分けに効く。
+# 人・部署は、本人から見た近さで分ける（自分と同じGrの人 → 同じ部・課の他Gr → 他の部・課）。「同じ部・課の他Gr」も「他の部・課」も、業務マップの区分では「他部署」
 TERM_CATEGORIES = OrderedDict([
     ("system", ("システム", "media", "system")), ("doc", ("書類・ファイル", "media", "doc")),
-    ("boss", ("上司・役職", "actors", "boss")), ("team", ("職場の人", "actors", "team")), ("dept", ("他部署", "actors", "dept")), ("external", ("取引先・社外", "actors", "external")),
+    ("boss", ("上司・役職", "actors", "boss")), ("team", ("自分と同じGrの人", "actors", "team")), ("gr", ("同じ部・課の他Gr", "actors", "dept")), ("dept", ("他の部・課", "actors", "dept")),
+    ("external", ("取引先・社外", "actors", "external")),
     ("method", ("渡し方・運び方", "", "")), ("other", ("その他", "", "")),
 ])
 TERM_SOURCES = OrderedDict([("asked", "本人に聞いた"), ("ai", "AI が推定"), ("manual", "手動")])
@@ -4695,16 +4697,18 @@ def graph_lanes(g, d, own_wp="", me="", wp_keys=None):
     """流れ図をスイムレーン（縦の列）で出すための列分け。箱に lane（列の key）を付け、列の一覧（左から: システム・ファイル → 本人 → 人・部署を出てきた順）を返す。
     wp_keys（Gr・役割の名前 → 業務マップのその列の key）を渡すと、本人の列と Gr・役割の名前の列に order を付ける（列の並びを、業務マップと同じにするため）。
     本人の手順は本人の列（見出しは、本人が選んだ Gr・役割の名前。「自分」とは書かない）、ほかの人の手順・渡す相手・受け取り元の人や部署はその人の列、
-    システム・ファイル・帳票・置き場所は「システム・ファイル」の列"""
+    システム・ファイル・帳票・置き場所は「システム・ファイル」の列。
+    人・部署の列のうち、管理者が登録した Gr・役割の名前でないものには rename を付ける（見出しをダブルクリックして、名前を直せる）。blank は、相手の名前が分からない列"""
     people = OrderedDict()
     own = str(own_wp or "").strip()
 
     def person(label, actor=""):
+        blank = not label
         label = label or "相手が分からない"
         if own and normalize_text(label) == normalize_text(own):
             return "me"  # 本人の Gr・役割の名前そのものは、本人の列（同じ見出しの列を2つ作らない）
         key = "w:" + normalize_text(label)
-        row = people.setdefault(key, {"key": key, "title": label, "icon": "", "kind": "people"})
+        row = people.setdefault(key, {"key": key, "title": label, "icon": "", "kind": "people", "blank": blank})
         row["icon"] = row["icon"] or (vocab_row("actors", actor) or {}).get("icon") or ""
         return key
 
@@ -4717,6 +4721,11 @@ def graph_lanes(g, d, own_wp="", me="", wp_keys=None):
         else:
             w = who_of(n["text"], own_wp)
             n["lane"] = person(w["label"] or n["text"], w["actor"])
+    for n in g["nodes"]:
+        # 受け取り元の箱の名前が、人・部署の名前と見分けられなくても、同じ名前の人・部署の列（手順をやる人・渡す相手）があれば、その列（同じ名前を、列と「システム・ファイル」に分けない）
+        key = "w:" + normalize_text(n["text"])
+        if n["lane"] == "things" and n["type"] != "work" and n["cls"] == "source" and not n.get("group") and n["id"] not in d.place_boxes and key in people and not people[key]["blank"]:
+            n["lane"] = key
     things, named = _lane_columns(g, people, LANE_PEOPLE_MAX)
     # 本人の列の見出しは、選んだ Gr・役割（その下に、勤務形態・班）。Gr・役割が分からないときだけ「自分」
     sub = me[len(own):].lstrip("・") if own and str(me or "").startswith(own) else (me or "")
@@ -4725,6 +4734,7 @@ def graph_lanes(g, d, own_wp="", me="", wp_keys=None):
         name = normalize_text(own) if row["key"] == "me" else row["key"][2:] if row["key"].startswith("w:") else ""
         if name and name in (wp_keys or {}):
             row["order"] = wp_keys[name]
+        row["rename"] = wp_keys is not None and row["kind"] == "people" and "order" not in row
     return lanes
 
 
@@ -4874,13 +4884,14 @@ def map_lane_graph(d):
     return g
 
 
-def flow_edit(steps, vsteps, ops, d, limit=20):
-    """流れ図の上の手直し（線を引く・向きを逆にする・消す、箱を足す・消す・名前を直す、渡し方を直す）を、手順に書き戻す。
+def flow_edit(steps, vsteps, ops, d, limit=20, renamed=None):
+    """流れ図の上の手直し（線を引く・向きを逆にする・消す、箱を足す・消す・名前を直す、渡し方を直す、箱をほかの列へ動かす・列の名前を直す）を、手順に書き戻す。
     steps: 手順（氏名を置き換える前）。vsteps: 画面に見せている手順（図 d のもと）。ops: 画面から来た手直し。
-    戻り値は (手順, 会話に残す文, 手順に入った「手で足した箱」の id)。手順に書けない直し方は FlowEditRefused（理由つき）"""
+    戻り値は (手順, 会話に残す文, 手順に入った「手で足した箱」の id)。手順に書けない直し方は FlowEditRefused（理由つき）。
+    renamed（リスト）を渡すと、列の名前を直して名前が変わった受け取り元を、(新しい名前, 前の名前) で足す"""
     orig = {x["no"]: x for x in steps}
     shown = {x["no"]: x for x in vsteps}
-    notes, cuts, adds, order, drops, manual, fresh, used = [], [], [], [], [], OrderedDict(), OrderedDict(), []
+    notes, cuts, adds, order, drops, manual, fresh, used, moved_to = [], [], [], [], [], OrderedDict(), OrderedDict(), [], []
 
     def refuse(msg):
         raise FlowEditRefused(msg)
@@ -5102,6 +5113,50 @@ def flow_edit(steps, vsteps, ops, d, limit=20):
             refuse("この箱の名前は、ここでは直せません")
         notes.append(f"「{_short(old)}」を「{_short(text)}」に直しました")
 
+    def party(i, who, mine, lane):
+        """箱をほかの列へ動かした・列の名前を直した（lane: 直す前の列の名前。名前を直したときだけ）。手順の箱は「だれが」、渡す相手の箱は渡す相手、
+        受け取り元の人・部署の箱は受け取り元を、その名前（who）にする。mine: 本人の列へ動かした（手順の箱だけ。「だれが」を空にする）"""
+        who = " ".join(_SPLIT_NAMES_RX.sub("・", str(who or "")).split())[:30]
+        if not mine and not who:
+            refuse("名前を入れてください")
+        if not mine and method_of(who) and not is_actor_name(who):  # 「TEL」「メール」: 受け取り元・渡す相手に入れると、渡し方として読まれて、名前が消える
+            refuse(f"「{_short(who)}」は、渡し方（{vocab_label('methods', method_of(who))}）の言葉です。人・部署の名前を入れてください")
+        said = (lambda: f"「{_short(lane)}」を「{_short(who)}」に直しました") if lane else None
+        x = step_at(i)
+        if x is not None:
+            x["who"] = "" if mine else who
+            notes.append(said or (lambda: f"手順{name(x)}を、{'本人' if mine else who}がやることにしました"))
+            return
+        n = d.nodes.get(i)
+        if n is None:
+            refuse("図が変わっていました。もう一度お試しください")
+        if mine:
+            refuse("相手の箱は、自分の列には置けません（ほかの人・部署の列へ動かしてください）")
+        if n["type"] != "work":
+            if not is_actor_name(n["text"]):
+                refuse("ファイル・システムの箱は、「システム・ファイル」の列に置きます（人・部署の列には置けません）")
+            rename(i, who)  # 受け取り元の人・部署の名前を直す
+            if said:
+                notes[-1] = said
+                if renamed is not None:
+                    renamed.append((who, n["text"]))
+            return
+        hit = []
+        for (a, b), its in list(d.origins.items()):
+            if i not in (a, b):
+                continue
+            for no, field, idx in its:
+                x = orig.get(no)
+                names = _names(x.get("to")) if x is not None and field == "to" else []
+                if idx < len(names):
+                    names[idx] = who
+                    x["to"] = "、".join(names)
+                    hit.append(x)
+        if not hit:
+            refuse("この箱は、ほかの列へ動かせません")
+        moved_to.extend(hit)
+        notes.append(said or (lambda: f"{name(hit[0])}の渡す相手を、{who}にしました"))
+
     def set_method(a, b, method):
         how = (vocab_label("methods", method) if method and method != "-" else "") or ""
         hit = False
@@ -5136,6 +5191,8 @@ def flow_edit(steps, vsteps, ops, d, limit=20):
             rename(text_of(op, "id"), op.get("text"))
         elif kind == "method":
             set_method(text_of(op, "a"), text_of(op, "b"), text_of(op, "method"))
+        elif kind == "party":
+            party(text_of(op, "id"), text_of(op, "name"), bool(op.get("me")), text_of(op, "lane"))
     for op in ops:
         kind = op.get("kind")
         if kind == "reverse":
@@ -5152,6 +5209,12 @@ def flow_edit(steps, vsteps, ops, d, limit=20):
     cut_steps(steps, cuts)
     for add in adds:
         add()
+    for x in moved_to:  # 箱を動かして・列の名前を直して、同じ相手が2つになったら、1つにする
+        kept = []
+        for v in _names(x.get("to")):
+            if not any(normalize_text(v) == normalize_text(k) for k in kept):
+                kept.append(v)
+        x["to"] = "、".join(kept)
     at = lambda seq, x: next((k for k, y in enumerate(seq) if y is x), -1)
     seq = [x for x in steps if at(drops, x) < 0]
     for xa, xb in order:  # xb を xa のすぐ後ろへ（新しい手順 xa から引いた線なら、xa を xb のすぐ前へ）
@@ -6304,7 +6367,8 @@ _TERM_ORG_TAIL_RX = re.compile(r"(?:[部課係室班組]|グループ|チーム|
 # 本人の説明から分類を決める語（AI が分類を返さなかったとき。上から順に見る）
 _TERM_GUESS = (("system", r"システム|ソフト|アプリ|ツール|画面|サイト|データベース|DB|クラウド|サーバ"),
                ("doc", r"[表票帳紙札]|書(?![かきくけこい])|図面|ファイル|シート|資料|伝票|リスト|ノート|一覧|ラベル|カード"),
-               ("external", r"会社|(?<!作)業者|メーカー|取引先|お客|客先|仕入|外注|社外|商社|運送"), ("dept", r"部署|部門|[課係]|グループ|チーム|センター|工場"),
+               ("external", r"会社|(?<!作)業者|メーカー|取引先|お客|客先|仕入|外注|社外|商社|運送"),
+               ("gr", r"(?:同じ|うちの)(?:部|課)|(?:他|別|ほか|となり|隣)の?(?:Gr|グループ)"), ("dept", r"部署|部門|[課係]|グループ|チーム|センター|工場"),
                ("boss", r"[班係課部組職直工社店所]長|リーダー|上司|役職|責任者|監督|マネージャ|主任"), ("team", r"人|担当|作業者|メンバー|オペレーター|係員"),
                ("method", r"便|運[ぶび搬]|配送|渡し方|届け|送り方|方式|やり方|手段"))
 
@@ -6321,7 +6385,8 @@ def _term_category(value):
     for key, (label, _g, _k) in TERM_CATEGORIES.items():
         if v == label or (v and v in label.split("・")):
             return key
-    return {"部署": "dept", "人": "team", "書類": "doc", "役職": "boss", "取引先": "external", "社外": "external", "渡し方": "method"}.get(v, "")
+    return {"部署": "dept", "他部署": "dept", "他の部署": "dept", "人": "team", "職場の人": "team", "職場内": "team", "同じGr": "team", "他Gr": "gr", "他のGr": "gr",
+            "書類": "doc", "役職": "boss", "取引先": "external", "社外": "external", "渡し方": "method"}.get(v, "")
 
 
 def _vocab_word(word):
@@ -6425,6 +6490,17 @@ def save_term(word, category, description="", source="manual", emp_id="", workpl
         term = None
     _terms_changed()
     return term
+
+
+def _learn_party(word, old, r, title=""):
+    """流れ図の上で、人・部署の列の名前を直したとき: 新しい名前（word）が、人・部署の名前と見分けられない言葉（「TEL」）なら、用語集に入れる
+    （分類は、前の名前 old と同じ。本人が図の上で言い直した言葉なので、聞いて分かった言葉と同じ扱い）。入れないと、受け取り元の箱が「システム・ファイル」の列へ移り、列が消える。
+    次からは、流れ図でも業務マップでも、人・部署として扱う。足した Term（足さなければ None）"""
+    own = r.workplace.name if r.workplace else ""
+    actor = who_of(old, own)["actor"]
+    if actor not in ("external", "dept", "boss", "team") or is_actor_name(word) or mask_person_names(word) != word:
+        return None
+    return save_term(word, actor, "", "asked", r.emp_id or "", own, task_name=title)
 
 
 def _values_text(value):
@@ -9770,7 +9846,7 @@ def _steps_diagram(view, r):
 @bp_survey.post("/api/flow")
 def api_flow():
     """流れ図を手で直したとき: 送られた手順を整えて、図を描き直す（AI は呼ばない）。cut があれば、図で消した線・箱のもとになった項目を手順から外す。
-    ops があれば、図の上の手直し（線を引く・向きを逆にする・消す、箱を足す・消す・名前を直す）を手順に書き戻す。
+    ops があれば、図の上の手直し（線を引く・向きを逆にする・消す、箱を足す・消す・名前を直す、箱をほかの列へ動かす・列の名前を直す）を手順に書き戻す。
     手順に書けない直し方は、手順を変えずに refused に理由を入れて返す"""
     data = _json_body()
     r, err = _need_respondent(data.get("emp_id"))
@@ -9785,11 +9861,19 @@ def api_flow():
         state = _clean_state(state, mask=False)
     if data.get("ops"):
         view = _clean_state(state)
+        renamed = []
         try:
-            steps, notes, used = flow_edit(json.loads(json.dumps(state["steps"])), view["steps"], data.get("ops"), _steps_diagram(view, r), _intake_config()["step_limit"])
+            steps, notes, used = flow_edit(json.loads(json.dumps(state["steps"])), view["steps"], data.get("ops"), _steps_diagram(view, r), _intake_config()["step_limit"], renamed)
             state = _clean_state(dict(state, steps=steps), mask=False)
         except FlowEditRefused as e:
             refused = str(e)
+        else:
+            if [t for t in [_learn_party(word, old, r, state["title"]) for word, old in renamed] if t]:  # 列の名前を直した: 人・部署と見分けられない名前は、用語集に入れる
+                try:
+                    db.session.commit()
+                except Exception:  # 同じ言葉を、同時に別の人が登録した
+                    db.session.rollback()
+                    _terms_changed()
     if not data.get("undo"):  # 「元に戻す」で送る手順は、その時の番号のまま（付け替えない）
         _move_step_refs(state["steps"], _step_moves(before, state["steps"], fill=True))  # 受け取り元の「手順3」も、同じ手順の新しい番号に
     for key in ("asked", "asking"):  # 図の上で手順を足した・消した・入れ替えたら、聞いた回数（「手順の番号:要素」）を、同じ手順の新しい番号に付け替える
@@ -15173,7 +15257,7 @@ document.addEventListener("click", function (e) {
       <div id="rq-intake" class="rq-intake d-none">
         <div class="rq-flowpane" id="rq-flowpane">
           <div class="rq-flowhead">
-            <span class="rq-flowtitle"><span id="rq-flow-title">流れ図</span>{{ C.tip("流れ図は、人・部署ごとの列（レーン）に分けて、手順を上から下へ並べます。左の列がシステム・ファイル、そのとなりが自分の Gr・役割、右が相手です。太い線は仕事の流れ、青い線は情報の流れです（「レーン」を押すと、自由な並びと切り替わります。列が多いときは、会話との境目を右へ動かすと列が増えます）。" ~ ("列の見出しをつまんで左右に動かすと、列を並べ替えられます（並びは業務マップと同じで、全員の画面に同じに出ます。見出しをダブルクリックすると、もとの並びに戻ります）。" if current_user else "") ~ "\n流れ図は、図の上で自由に直せます（直した内容は、手順と会話にも入ります）。\n箱をつまんで動かす（何もない所をつまむと図が動く。Ctrl を押しながらホイールで拡大・縮小）\n箱のふちの ● から引っぱると線を引く（相手の箱の上で離す。何もない所で離すと、そこに新しい箱ができる）\n線を押すと、向きを反転・渡し方を直す・消す。線の端の ● をつまむと、つなぎ替える\n番号つきの箱を押すと、図の上に入力欄が出る（だれが・受け取るもの・渡す相手まで直せる）\n情報の箱はダブルクリックで名前を直す。箱を選んで ✕（か Delete）で消す\n何もない所をダブルクリックすると、箱を足す。「＋ 手順」「＋ 情報」でも足せる\n「整える」で、箱を並べ直す。「元に戻す」で、ひとつ前の流れに戻す\n手順の左の ⋮⋮ をつまんで上下に動かしても、順番を入れ替えられます。\n流れ図と会話の境目を左右に動かすと、幅を変えられます。") }}</span>
+            <span class="rq-flowtitle"><span id="rq-flow-title">流れ図</span>{{ C.tip("流れ図は、人・部署ごとの列（レーン）に分けて、手順を上から下へ並べます。左の列がシステム・ファイル、そのとなりが自分の Gr・役割、右が相手です。太い線は仕事の流れ、青い線は情報の流れです（「レーン」を押すと、自由な並びと切り替わります。列が多いときは、会話との境目を右へ動かすと列が増えます）。" ~ ("列の見出しをつまんで左右に動かすと、列を並べ替えられます（並びは業務マップと同じで、全員の画面に同じに出ます。「システム・ファイル」か Gr・役割の列の見出しをダブルクリックすると、もとの並びに戻ります）。" if current_user else "") ~ "\n流れ図は、図の上で自由に直せます（直した内容は、手順と会話にも入ります）。\n箱をつまんで動かす（何もない所をつまむと図が動く。Ctrl を押しながらホイールで拡大・縮小）\n箱をほかの列の上で離すと、その列へ動かす（手順の箱は、その人・部署がやる手順に。相手の箱は、渡す相手・受け取り元がその人・部署に）\n人・部署の列の見出しをダブルクリックすると、列の名前を直す（登録してある Gr・役割の列と「システム・ファイル」は直せません）\n箱のふちの ● から引っぱると線を引く（相手の箱の上で離す。何もない所で離すと、そこに新しい箱ができる）\n線を押すと、向きを反転・渡し方を直す・消す。線の端の ● をつまむと、つなぎ替える\n番号つきの箱を押すと、図の上に入力欄が出る（だれが・受け取るもの・渡す相手まで直せる）\n情報の箱はダブルクリックで名前を直す。箱を選んで ✕（か Delete）で消す\n何もない所をダブルクリックすると、箱を足す。「＋ 手順」「＋ 情報」でも足せる\n「整える」で、箱を並べ直す。「元に戻す」で、ひとつ前の流れに戻す\n手順の左の ⋮⋮ をつまんで上下に動かしても、順番を入れ替えられます。\n流れ図と会話の境目を左右に動かすと、幅を変えられます。") }}</span>
             <span class="rq-flowhead-right"><button type="button" class="btn btn-sm rq-step-add d-none" id="rq-step-add" title="手順を足す（図の上に入力欄が出ます）"><i class="bi bi-plus-lg"></i> 手順</button><button type="button" class="btn btn-sm rq-step-add rq-fe-tool d-none" id="fe-add-info" title="情報（ファイル・帳票・相手など）の箱を足す"><i class="bi bi-plus-lg"></i> 情報</button><button type="button" class="btn btn-link btn-sm rq-undo rq-lane rq-fe-tool d-none" id="fe-lane" aria-pressed="true" title="人・部署ごとの列（スイムレーン）に並べる。もう一度押すと、自由な並びに戻す"><i class="bi bi-layout-three-columns"></i> レーン</button><button type="button" class="btn btn-link btn-sm rq-undo rq-fe-tool d-none" id="fe-layout" title="箱を並べ直して、全体を出す"><i class="bi bi-grid-3x2-gap"></i> 整える</button><button type="button" class="btn btn-link btn-sm rq-undo d-none" id="rq-undo"><i class="bi bi-arrow-counterclockwise"></i> 元に戻す</button><button type="button" class="btn btn-link btn-sm rq-replay d-none" id="rq-replay"><i class="bi bi-play-fill"></i> 最初から見る</button><span class="rq-stepcount" id="rq-stepcount">手順 0</span></span>
           </div>
           <div class="rq-flowwrap">
@@ -15387,7 +15471,7 @@ document.addEventListener("click", function (e) {
       <input type="hidden" name="id" id="term-id">
       <div class="mb-2"><label class="form-label small mb-0" for="term-word">単語</label><input type="text" class="form-control form-control-sm" name="word" id="term-word" maxlength="60" required></div>
       <div class="mb-2"><label class="form-label small mb-0" for="term-aliases">別の呼び方（「、」区切り）{{ C.tip("同じものを指す別の言い方・表記ゆれ（例: トレサビ、トレーサビリティシステム）。ここに入れた言葉も、同じ用語として見分けます。ほかの用語の単語を入れて保存すると、その用語をこの用語にまとめます。") }}</label><input type="text" class="form-control form-control-sm" name="aliases" id="term-aliases" maxlength="300"></div>
-      <div class="mb-2"><label class="form-label small mb-0" for="term-category">分類{{ C.tip("「業務マップの区分」と同じ分け方です。流れ図と業務マップで、この言葉を人（上司・職場の人・他部署・取引先）・システム・書類のどれとして扱うかが、ここで決まります。「渡し方・運び方」「その他」は、AI に説明を渡すだけです。") }}</label>
+      <div class="mb-2"><label class="form-label small mb-0" for="term-category">分類{{ C.tip("「業務マップの区分」と同じ分け方です。流れ図と業務マップで、この言葉を人（上司・自分と同じGrの人・ほかのGrや部・課・取引先）・システム・書類のどれとして扱うかが、ここで決まります。「渡し方・運び方」「その他」は、AI に説明を渡すだけです。") }}</label>
         <select class="form-select form-select-sm" name="category" id="term-category">{% for key, label in categories %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select></div>
       <div class="mb-2"><label class="form-label small mb-0" for="term-description">説明</label><textarea class="form-control form-control-sm" name="description" id="term-description" rows="3" maxlength="300"></textarea></div>
       <div class="form-check"><input class="form-check-input" type="checkbox" name="checked" value="1" id="term-checked" checked><label class="form-check-label small" for="term-checked">確認済みにする</label></div>
@@ -16500,6 +16584,7 @@ document.addEventListener("DOMContentLoaded", function () {
     els.container.classList.remove("fe-panning", "fe-moving", "fe-lane-moving");
     els.selection.style.display = "none";
     if (g && g.kind === "lane" && g.moved) drawLanes();  // 列を動かしていた: 列の写しと、入る場所の印を消す
+    if (laneAim) { laneAim = null; drawLanes(); }  // 箱を動かしていた: 入る列の印を消す
     if (g && g.kind === "reattach") {
       els.canvas.classList.remove("fe-linking");
       els.temp.innerHTML = "";
@@ -16865,6 +16950,7 @@ document.addEventListener("DOMContentLoaded", function () {
         var n = nodeById(id);
         if (n) { n.x = Math.round(g.origin[id].x + dx); n.y = Math.round(g.origin[id].y + dy); }
       });
+      laneAim = g.moved ? laneAimOf(g) : null;  // 聞き取りの図: いま離すと入る、ほかの列（drawEdges が列を描き直すときに、印を付ける）
       updateNodePositions(Object.keys(g.origin));
       drawEdges();
     } else if (g && g.kind === "pan") {
@@ -16903,7 +16989,7 @@ document.addEventListener("DOMContentLoaded", function () {
     if (!g) return;
     if (g.kind === "move") {
       endGesture();
-      if (g.moved) { if (HOSTED) { if (host) host.dragged(); } else pushHistory(); }  // 聞き取りの図: 動かしただけなら、位置を覚えるだけ
+      if (g.moved) { if (HOSTED) { if (!laneShift(g) && host) host.dragged(); } else pushHistory(); }  // 聞き取りの図: ほかの列の上で離したら、その列へ動かす。動かしただけなら、位置を覚えるだけ
       else if (HOSTED && host && !e.shiftKey) host.nodeClick(g.id);  // 動かさずに離した = 箱を押した
       return;
     }
@@ -17354,7 +17440,7 @@ document.addEventListener("DOMContentLoaded", function () {
     opts = opts || {};
     var had = G.nodes.length > 0, old = {}, spare = { work: [], info: [] }, used = opts.used || [], taken = [];
     G.nodes.forEach(function (n) { if (!n.fresh) (old[keyOf(n)] = old[keyOf(n)] || []).push(n); });
-    endGesture(); cancelLink(); closePopovers();
+    endGesture(); cancelLink(); closePopovers(); laneNameEnd();
     selected = []; selectedEdge = null; editingId = null;
     var nodes = (graph ? graph.nodes || [] : []).map(function (n) { return Object.assign({}, n); }), fresh = [];
     nodes.forEach(function (n) {
@@ -17432,9 +17518,9 @@ document.addEventListener("DOMContentLoaded", function () {
     if (MAPVIEW && !mapFitted) { laneLayout(); mapZoom(1); } else hostLayout();
     if (host) host.arranged();
   }
-  function laneGrab(head, key) {
+  function laneGrab(head, key, named) {
     head.classList.add("fe-lane-grab");
-    head.appendChild(svgEl("title")).textContent = "つまんで左右に動かすと、列を並べ替えます（全員の画面に、同じ並びで出ます）";
+    head.appendChild(svgEl("title")).textContent = (named ? LANE_NAME_TIP + "。" : "") + "つまんで左右に動かすと、列を並べ替えます（全員の画面に、同じ並びで出ます）";
     head.addEventListener("pointerdown", function (e) {
       if (e.button !== 0 || editingId || linkSource) return;
       e.preventDefault();
@@ -17442,7 +17528,7 @@ document.addEventListener("DOMContentLoaded", function () {
       closePopovers();
       gesture = { kind: "lane", key: key, startX: e.clientX, moved: false };
     });
-    head.addEventListener("dblclick", function (e) {
+    if (!named) head.addEventListener("dblclick", function (e) {  // 名前を直せる列の見出しのダブルクリックは、名前を直す（laneNamed）
       e.stopPropagation();
       if (!laneOrder.length || !confirm("列の並びを、もとに戻しますか？（全員の画面で、もとの並びに戻ります）")) return;
       laneSave({ reset: true }, "列の並びを、もとに戻しました");
@@ -17484,6 +17570,110 @@ document.addEventListener("DOMContentLoaded", function () {
     if (d.keys) mx = d.at === 0 ? rest[0].x - LG.side - 7 : d.at === rest.length ? last.x + last.w + LG.side + 1 : (rest[d.at - 1].x + rest[d.at - 1].w + rest[d.at].x) / 2 - 3;
     g.mark.style.display = mx === null ? "none" : "";
     if (mx !== null) g.mark.setAttribute("x", mx);
+  }
+  // ---------- 箱をほかの列へ動かす（聞き取りの流れ図）: 離した所の列の人・部署を、その箱の「だれが」（手順の箱）・渡す相手（相手の箱）・受け取り元（人・部署の箱）にする ----------
+  var laneAim = null;  // 箱を動かしているあいだ: いま離すと入る、ほかの列の key
+  function laneCanShift() { return HOSTED && !MAPVIEW && laneMode() && !!laneGeo && !!(host && host.party); }
+  // 箱のまん中が乗っている列（列と列のあいだ・列の外なら、いちばん近い列）
+  function laneUnder(n) {
+    var s = bounds(n.id), cx = n.x + (s ? s.w : n.w || 0) / 2, best = null, far = Infinity;
+    laneGeo.cols.forEach(function (c) {
+      var d = Math.max(c.x - LG.side - cx, cx - (c.x + c.w + LG.side), 0);
+      if (d < far) { far = d; best = c; }
+    });
+    return best;
+  }
+  // その列へ動かせない理由（動かせるなら ""）
+  function laneShiftError(n, col) {
+    var lane = col.lane;
+    if (lane.kind === "others") return "「そのほか」の列には動かせません（会話との境目を右へ動かして列を増やすと、その人・部署の列へ動かせます）";
+    if (lane.blank) return "「" + lane.title + "」の列には動かせません";
+    if (rowNo(n)) return lane.kind === "things" ? "手順の箱は、人・部署の列に置きます（「システム・ファイル」の列には置けません）" : "";
+    if (laneKey(n) === "things") return "ファイル・システムの箱は、「システム・ファイル」の列に置きます（人・部署の列には置けません）";
+    return lane.kind === "people" ? "" : "相手の箱は、ほかの人・部署の列にだけ動かせます";
+  }
+  // 動かしている箱の、ほかの列への動かし先（手で足して、まだ手順に入っていない箱は、どの列にも入らない）
+  function laneTarget(n) {
+    if (!n || n.source === "manual" || n.ghost_on || hiddenNode(n)) return null;
+    var col = laneUnder(n);
+    return col && col.key !== laneKey(n) ? col : null;
+  }
+  function laneAimOf(g) {
+    if (!laneCanShift()) return null;
+    var n = nodeById(g.id), col = laneTarget(n);
+    return col && !laneShiftError(n, col) ? col.key : null;
+  }
+  // 箱を離した: ほかの列の上なら、その列へ動かす（サーバーが手順に書き戻して、図を並べ直す）。動かせない列なら、元の位置に戻して理由を出す。戻り値: 列を動かす操作だったか
+  function laneShift(g) {
+    if (!laneCanShift()) return false;
+    var ops = [], bad = "", ids = Object.keys(g.origin);
+    ids.forEach(function (id) {
+      var n = nodeById(id), col = laneTarget(n);
+      if (!col) return;
+      bad = bad || laneShiftError(n, col);
+      ops.push({ kind: "party", id: id, name: col.lane.title, me: col.key === "me" });
+    });
+    if (!ops.length) return false;
+    function back() {
+      ids.forEach(function (id) { var n = nodeById(id); if (n) { n.x = g.origin[id].x; n.y = g.origin[id].y; } });
+      updateNodePositions(ids);
+      drawEdges();
+    }
+    if (bad) { back(); flash(bad, 6000); return true; }
+    host.party(ops, back);
+    return true;
+  }
+  // ---------- 列の名前を直す（聞き取りの流れ図）: 人・部署の列の見出しをダブルクリックすると、名前を直せる（管理者が登録した Gr・役割の列と「システム・ファイル」は直せない） ----------
+  var LANE_NAME_TIP = "ダブルクリックすると、名前を直せます", laneEdit = null;  // laneEdit: 名前を直している列 { key, input, close }
+  function laneCanName(c) { return HOSTED && !MAPVIEW && !!c.lane.rename && !!(host && host.party); }
+  function laneNameEnd() {
+    var cur = laneEdit;
+    laneEdit = null;
+    if (cur) { cur.close(); cur.input.remove(); }
+  }
+  // 入力欄を、その列の見出しに重ねる（列がなくなっていたら、やめる）
+  function laneNamePlace() {
+    if (!laneEdit) return;
+    var c = laneGeo ? laneGeo.cols.filter(function (k) { return k.key === laneEdit.key; })[0] : null;
+    if (!c) { laneNameEnd(); return; }
+    var s = laneEdit.input.style;
+    s.left = (c.x - LG.side + 5) + "px"; s.top = (laneGeo.top + 5) + "px"; s.width = (c.w + LG.side * 2 - 10) + "px"; s.height = (LG.head - 10) + "px";
+  }
+  function laneNameStart(c) {
+    if (laneEdit || editingId || linkSource || gesture || app.classList.contains("fe-busy")) return;
+    closePopovers();
+    var input = uiEl("input", "fe-lane-input"), key = c.key, title = c.lane.title, old = c.lane.blank ? "" : title, done = false;
+    input.type = "text";
+    input.maxLength = 30;
+    input.value = old;
+    input.setAttribute("aria-label", "列の名前");
+    els.canvas.appendChild(input);
+    laneEdit = { key: key, input: input, close: function () { done = true; } };
+    laneNamePlace();
+    input.focus();
+    input.select();
+    function finish(cancel) {
+      if (done) return;
+      var text = input.value.trim();
+      laneNameEnd();
+      if (cancel || !text || text === old) return;
+      // その列の箱すべて（手順の「だれが」・渡す相手・受け取り元）を、新しい名前にする
+      var ops = G.nodes.filter(function (n) { return laneKey(n) === key && n.source !== "manual"; }).map(function (n) { return { kind: "party", id: n.id, name: text, lane: title }; });
+      if (ops.length) host.party(ops, function () {});
+    }
+    input.addEventListener("pointerdown", function (e) { e.stopPropagation(); });
+    input.addEventListener("dblclick", function (e) { e.stopPropagation(); });
+    input.addEventListener("keydown", function (e) {
+      if (e.isComposing || e.keyCode === 229) return;  // 日本語の変換を確定する Enter は、名前の確定にしない
+      if (e.key === "Enter") { e.preventDefault(); finish(false); }
+      else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); finish(true); }
+    });
+    input.addEventListener("blur", function () { finish(false); });
+  }
+  function laneNamed(head, c) {
+    head.classList.add("fe-lane-name");
+    if (!head.querySelector("title")) head.appendChild(svgEl("title")).textContent = LANE_NAME_TIP;
+    head.addEventListener("dblclick", function (e) { e.stopPropagation(); laneNameStart(c); });
   }
   function laneMode() { return HOSTED && (MAPVIEW || laneOn) && !!(G.lanes && G.lanes.length); }
   function rowNo(n) { return n.step || n.band || 0; }  // 1段になる箱の順番（聞き取りは手順の番号、業務マップは業務を流れの順に並べた番号）
@@ -17659,7 +17849,7 @@ document.addEventListener("DOMContentLoaded", function () {
     layer.innerHTML = "";
     var on = laneMode() && !!laneGeo;
     app.classList.toggle("fe-lane-on", on);
-    if (!on) return;
+    if (!on) { laneNameEnd(); return; }
     var bottom = laneGeo.bottom;
     G.nodes.forEach(function (n) { var s = bounds(n.id); if (s) bottom = Math.max(bottom, n.y + s.h + LG.pad); });
     function clip(text, n) { text = String(text || ""); return text.length > n ? text.slice(0, Math.max(1, n - 1)) + "…" : text; }
@@ -17667,9 +17857,11 @@ document.addEventListener("DOMContentLoaded", function () {
     laneGeo.cols.forEach(function (c) {
       var x = c.x - LG.side, w = c.w + LG.side * 2, kind = c.lane.kind, tone = kind === "people" || kind === "others" ? (people++ % 2 ? " fe-lane-b" : " fe-lane-a") : "";  // kind: things / me / group（業務マップの Gr・役割） / people / others
       var col = layer.appendChild(svgEl("g", { "class": "fe-lane-col", "data-key": c.key }));  // 列の帯・見出し・名前（つまんで動かすときに、まとめて写す）
-      col.appendChild(svgEl("rect", { x: x, y: laneGeo.top, width: w, height: bottom - laneGeo.top, rx: 12, "class": "fe-lane fe-lane-" + kind + tone }));
+      col.appendChild(svgEl("rect", { x: x, y: laneGeo.top, width: w, height: bottom - laneGeo.top, rx: 12, "class": "fe-lane fe-lane-" + kind + tone + (c.key === laneAim ? " fe-lane-aim" : "") }));
       var head = col.appendChild(svgEl("rect", { x: x, y: laneGeo.top, width: w, height: LG.head, rx: 12, "class": "fe-lane-head fe-lane-" + kind + tone }));
-      if (LANE_SAVE && laneGeo.cols.length > 1) laneGrab(head, c.key);  // 動かせるのは、ログイン中の人だけ
+      var named = laneCanName(c);
+      if (LANE_SAVE && laneGeo.cols.length > 1) laneGrab(head, c.key, named);  // 動かせるのは、ログイン中の人だけ
+      if (named) laneNamed(head, c);
       var mark = iconGlyph(c.lane.icon), sub = c.lane.sub || "";
       var title = svgEl("text", { x: x + w / 2, y: laneGeo.top + (sub ? 18 : 26), "class": "fe-lane-title", "text-anchor": "middle" });
       if (mark) tspan(title, { "class": "fe-frame-icon" }, mark);
@@ -17677,6 +17869,7 @@ document.addEventListener("DOMContentLoaded", function () {
       col.appendChild(title);
       if (sub) col.appendChild(svgEl("text", { x: x + w / 2, y: laneGeo.top + 33, "class": "fe-lane-sub", "text-anchor": "middle" })).textContent = clip(sub, Math.floor((w - 10) / 10.5));
     });
+    laneNamePlace();
   }
   // 「手順 → できるもの → 相手」の渡す線は、手順から相手へじかに引く（できるものは左の列にあるので、手順をまたぐ遠回りの線にしない）。
   // 同じ手順から同じ相手への仕事の線は、それに重なるので描かない
@@ -19447,6 +19640,10 @@ body.rq-resizing { cursor: col-resize; user-select: none; }
 .fe-lane-col.fe-lane-ghost .fe-lane-head { stroke: var(--ui-accent); stroke-width: 2px; }
 .fe-lane-col.fe-lane-ghost .fe-lane-head.fe-lane-grab { pointer-events: none; }
 .fe-lane-drop { fill: var(--ui-accent); }
+.fe-lane.fe-lane-aim { stroke: var(--ui-accent); stroke-width: 2px; stroke-dasharray: 7 5; }  /* 箱を動かしているあいだ: いま離すと入る列 */
+.fe-lane-head.fe-lane-name { pointer-events: auto; cursor: pointer; }  /* ダブルクリックで名前を直せる列の見出し */
+.fe-lane-head.fe-lane-grab.fe-lane-name { cursor: grab; }
+.fe-lane-input { position: absolute; z-index: 30; box-sizing: border-box; padding: 0 6px; border: 2px solid var(--ui-accent); border-radius: 9px; background: var(--ui-surface); color: var(--ui-text); font-size: 12.5px; font-weight: 700; text-align: center; outline: none; }
 .fe-lane-on .fe-frame { fill: rgba(255, 255, 255, 0.55); }
 .fe-node.fe-who-off .fe-who { display: none; }
 .fe-edge-pill rect { fill: #fff; stroke: var(--ui-line); stroke-width: 1px; }
@@ -20157,6 +20354,8 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       applySteps(conv.state.steps, "", false, ops);
     },
     dragged: function () { if (conv) conv.pinned = true; placePop(); },  // 箱を手で動かした: このあとは、箱の位置をそのままにする（「整える」で並べ直せる）
+    // 箱をほかの列へ動かした・列の名前を直した（ops: 箱ごとの「この人・部署にする」）: 手順に書き戻す。書けなかったら、箱を元の位置に戻す（back）
+    party: async function (ops, back) { if (!conv || !(await applySteps(conv.state.steps, "", false, flowOps().concat(ops)))) back(); },
     moved: function () { placePop(); },
     arranged: function () { if (conv) conv.pinned = false; },
     undo: function () { $("rq-undo").click(); },
@@ -20255,7 +20454,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
   // いまの手順を描き直す（開いている手直しの欄は閉じる）
   function redrawSteps() { var s = conv.view.steps || []; renderSteps(s, s.length); }
   // 直した手順をサーバーで整えてもらい、図を描き直す。会話の記録にも「手で直した」と残す（このあとの AI にも伝わる）
-  // undo: 「元に戻す」で呼んだとき（戻す前の手順を覚え直さない）。
+  // undo: 「元に戻す」で呼んだとき（戻す前の手順を覚え直さない）。戻り値: 反映できたら true。
   // ops: 図の上で直した内容（線を引いた・向きを逆にした・消した、箱を足した・消した・名前を直した）。会話に残す文は、サーバーが返す
   async function applySteps(steps, note, undo, ops) {
     if (!conv) return;
@@ -20296,8 +20495,10 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       addNote("✎ " + note);
     }
     redrawSteps();
+    if ((ops || []).some(function (o) { return o.kind === "party"; })) c.pinned = false;  // 箱をほかの列へ動かした・列の名前を直した: 列が変わるので、全体を並べ直す
     drawFlow(c.graph, { used: j.used || [] });
     $("rq-replay").classList.toggle("d-none", !c.view.steps.length);
+    return true;  // 反映できた（できなかったときは、何も返さない）
   }
   function sameRows(a, b) {
     var key = function (rows) { return JSON.stringify((rows || []).map(function (r) { return [r.from || "", r.what || "", r.how || ""]; })); };
