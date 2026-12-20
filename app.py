@@ -2499,6 +2499,15 @@ _ACTOR_TAIL_RX = re.compile(r"(?:[^全一内外上下各細残]部|課|係|室|�
 _THING_TAIL_RX = re.compile(r"(?:テンプレート|ひな形|雛形|ファイル|フォルダ|データ|[表票帳書図]|リスト|一覧|資料|ノート|メモ|システム|PC|パソコン|マクロ|ツール|Excel|エクセル|メール|様式|フォーム|カード|明細|記録|履歴|実績|予定|計画|結果|連絡|依頼|指示|申請|報告|回答|見積|注文|ポータル|サイト|EDI|便|書庫|保管庫|金庫|キャビネット|ロッカー|棚|掲示板|ボード)(?:（[^）]*）)?$")
 
 
+_DOC_TAIL_RX = re.compile(r"(?:[表票帳書図簿]|リスト|一覧|資料|ノート|メモ|ファイル|記録|履歴|実績|予定|計画|結果|明細|カード|様式|フォーム|テンプレート|ひな形|雛形|マニュアル)(?:（[^）]*）)?$")  # 名前の終わりで、書類・帳票・ファイルと分かるもの
+
+
+def _is_place_name(name, method):
+    """置き場所の語のない名前（「PMK」）を、置き場所（システム）そのものの名前とみるか。フォルダに置いてあるのはファイルなので、受け取り方がフォルダのもの
+    （「引き継ぎ帳」は「共有フォルダ」にある）と、名前の終わりで書類・帳票と分かるものは、置き場所の名前にしない（その置き場所の枠の中に置く）"""
+    return (vocab_row("methods", method) or {}).get("medium") == "system" and not _DOC_TAIL_RX.search(str(name or ""))
+
+
 def is_actor_name(text):
     """人・役職・部署・取引先の名前か（is_people_name に加えて、「技術部」「乙仲さん」「部長の秘書」「申請した人」のように、語尾で分かるもの）"""
     text = str(text or "").strip()
@@ -4114,6 +4123,12 @@ def _wp_frame(name):
     w = Workplace.query.filter_by(name=name).first() if name else None
     return _frame(w.id, w.name) if w else None
 
+def _own_person(w, own_wp):
+    """登録した人の Gr・役割の中の人を指す名前か（「メンバー各位」「チーム」「上長」「次の勤務」。登録する人によって、指す相手が変わる）。
+    ほかの Gr・役割の名前が入っているものは、その Gr・役割の人"""
+    return w["state"] == "ok" and w["actor"] in ("team", "boss") and not any(vnorm(wp) != vnorm(own_wp) for _found, wp in _workplaces_in(vnorm(w["label"])))
+
+
 def recipient_node(d, name, own_wp="", use="", frame=None, who=None, task_id=None):
     w = who or recipient_who(name, own_wp)
     if _system_recipient(name, w):
@@ -4122,8 +4137,8 @@ def recipient_node(d, name, own_wp="", use="", frame=None, who=None, task_id=Non
         return d.node(nid("p", f"{task_id}:unknown") if task_id is not None else "p_unknown", "使う人が分からない", "warn", who=dict(w, label="")), "work"
     content = use or "使いみち未確認"
     inside = None
-    if frame and own_wp and w["actor"] in ("team", "boss") and vnorm(w["label"]).startswith(vnorm(own_wp)):
-        inside = frame
+    if frame and own_wp and _own_person(w, own_wp):
+        inside = frame  # 「製造1課 上長」も「メンバー各位」も、登録した人の Gr・役割の枠・列に入れる
     elif frame and w["actor"] == "dept":
         inside = next((_wp_frame(wp) for _found, wp in _workplaces_in(w["label"])), None)
     key = f"{w['label']}|{content}" if task_id is None else f"{task_id}:{name}"
@@ -4142,6 +4157,7 @@ def task_user_nodes(d, t, frame=None):
     return out
 
 def _add_task_info(d, t, tid, outs=None, frame=None):
+    own = _own_wp(t)
     for s in task_sources(t):
         name, prev = canon_info(s["name"]), None
         if outs and s["shared"] and medium_of(name, s["hint"]) != "system":
@@ -4149,8 +4165,10 @@ def _add_task_info(d, t, tid, outs=None, frame=None):
         if prev:
             d.info_edge(prev, tid, s["method"], inferred=True)
             continue
-        sid = nid("s", name) if s["shared"] else nid("s", f"{t.id}:{name}")
-        node = d.node(sid, name, "source", hint=s["hint"])
+        # 登録した人の Gr・役割の中の人から受け取る（「メンバー各位」）: その Gr・役割の枠・列に入れ、Gr・役割ごとに別の箱にする（ほかの Gr・役割の「メンバー各位」と1つにまとめない）
+        mine = frame if frame and own and medium_of(name, s["hint"]) == "unknown" and _own_person(who_of(name, own), own) else None
+        sid = nid("s", f"{mine[0]}:{name}") if mine else nid("s", name) if s["shared"] else nid("s", f"{t.id}:{name}")
+        node = d.node(sid, name, "source", hint=s["hint"], subgraph=mine)
         d.info_edge(node, tid, s["method"], note=s.get("info", ""))
     for dst in task_destinations(t):
         name = canon_info(dst["name"])
@@ -4383,10 +4401,11 @@ def build_steps_flow(steps, own_wp="", purpose="", me_label=""):
         d.edge(a, b, "info", method_edited=True)  # 方法を書かない線（置き場所の箱との間）
 
     def spot_of(name, method, tool=False):
-        """受け取り元の名前が置き場所そのものなら、その置き場所の名前。名前に置き場所の語がなくても、受け取り方がシステム・フォルダで、
-        名前が人でもファイルでもなければ、そのシステム・フォルダの名前とみる（「PMK」を「システムで見る」）。tool: 「使うシステム・道具」の名前（人ではない）"""
+        """受け取り元の名前が置き場所そのものなら、その置き場所の名前。名前に置き場所の語がなくても、受け取り方がシステムで、
+        名前が人でもファイルでもなければ、そのシステムの名前とみる（「PMK」を「システムで見る」）。受け取り方がフォルダのもの（「引き継ぎ帳」は「共有フォルダ」にある）は、
+        フォルダの中のファイルなので、置き場所にしない。tool: 「使うシステム・道具」の名前（人ではない）"""
         spot = place_box_name(name)
-        if not spot and place_kind(method) and medium_of(name) == "unknown" and (tool or not is_people_name(name)):
+        if not spot and place_kind(method) and medium_of(name) == "unknown" and (tool or not is_people_name(name)) and _is_place_name(name, method):
             spot = name
         return spot
 
@@ -4829,7 +4848,8 @@ def map_lane_graph(d):
                 n["who"] = re.sub(rf"^{re.escape(title)}(?:[・ 　]+|(?=\n)|$)", "", n.get("who") or "").strip()
         else:
             w = person_source_who(n)
-            n["lane"] = person(w["label"] or n["text"], w["actor"]) if w else "things"
+            # Gr・役割の枠の中の受け取り元（登録した人の Gr・役割の「メンバー各位」）は、その Gr・役割の列に置く
+            n["lane"] = (group(n["group"]) if n.get("group") in d.subgraphs else person(w["label"] or n["text"], w["actor"])) if w else "things"
             n["person"] = w["actor"] if w else ""  # 受け取り元の人・部署（いままでの図と同じ、角の丸い箱と「だれ」のアイコンで出す）
         n["group"] = n["group_title"] = None  # Gr・役割は列で表す（枠・箱の下の名前は出さない）
     things, named = _lane_columns(g, people, MAP_LANE_PEOPLE_MAX)
@@ -5871,7 +5891,8 @@ INTAKE_ELEMENTS = (
     ("to_use", "どこへ・だれに", "入力・書き込みをするシステムやファイル（system）、渡す相手（to）、渡したものが何に使われるか（use）。本人が言ったときだけ入れる（できたものを自分の手元に置くだけの手順は、to も use も空でよい）。"),
 )
 INTAKE_TOOL_LINES = (
-    ("person_history", "本人の履歴（登録済みの業務・月次アンケートの答え）", "聞き取りの最初に1回だけ呼び、本人の登録済み業務・月次アンケートの答え・勤務形態を見てから質問を始める。"),
+    ("person_history", "本人の履歴（登録済みの業務・月次アンケートの答え）", "聞き取りの最初に1回だけ呼び、本人の登録済み業務・月次アンケートの答え・勤務形態を見てから質問を始める。"
+     "登録済みの業務と名前が似ているだけで、同じ業務と決めつけない（「登録済みの『〇〇』について」と言わない。同じ名前かどうかは check_duplicate で確かめる）。"),
     ("list_known_systems", "既存の呼び方にそろえる（名寄せ）", "手順にシステム・ファイル・帳票・できるものの名前が出たら1回呼び、既存の呼び方があればそれにそろえる（名寄せ）。できるもの（outputs と steps の output）も、同じものが登録済みならその呼び方にそろえる。"),
     ("check_duplicate", "二重登録の確認", "業務名が決まったら1回呼ぶ。本人が同じ名前を登録済みなら、そのことを伝えて「別の業務として続けるか」を聞く。二重登録でなければ、そのことには触れない（「二重登録ではありません」などと書かない）。本人は登録を取り消せないので取り消しは勧めず、取り消したいと言われたら改善チームに連絡するよう伝える。"),
     ("search_similar_tasks", "似た業務（同じ成果物を作っている人）", "手順が2つそろったら1回呼ぶ。結果の「本人に確かめる似た業務」に業務があるときだけ（別の人が同じ成果物を作っている）、本人のいまの答えを state に入れたうえで、その業務名を添えて「『週報の作成』という似た業務が登録されています。流れ図の下に出した手順と同じ流れですか？」と確かめ、出力の similar を true にする（画面の流れ図の下に、その業務の手順と流れ図が出る。reply に手順は書き写さない）。"
@@ -5880,11 +5901,12 @@ INTAKE_TOOL_LINES = (
 # 聞く項目の既定（key, 項目名, 聞き方, 選択肢, 対象, 回数に数える, 任意, 使う）。聞き方・選択肢の {methods} は業務マップの区分の方法、{done} は手順の終わりの語、{step_limit} は手順の上限に置き換わる
 INTAKE_ITEMS = (
     ("steps", "手順", "最初に何をするか → 次に何をするか（相手が「{done}」と言うか、手順が {step_limit} 個になるまで繰り返す）", "", "all", False, False, True),
-    ("shift", "いつやるか", "この業務をいつやるか。手順が2つ以上そろったら一度だけ聞き、答えを state.shift に入れる", "", "shift", True, False, True),
     ("sources", "情報の取り出し元と受け取り方", "情報の取り出し元（システム・ファイル・紙・人）と受け取り方", "システムで見る、共有フォルダ、メールで届く、紙で届く、人に聞く", "all", True, False, True),
     ("outputs", "できるものと渡す相手・使いみち", "できるものと、それを誰にどうやって渡し、何に使われるか（渡す相手・渡し方・使いみちを1つの質問で聞く。例:「できた『日次実績集計表』は、誰にどうやって渡し、何に使われますか？」）", "{methods}", "all", True, False, True),
     ("purpose", "この業務をする理由", "できたものの使いみち・この業務をする理由（本人の言葉で）。答えは state.purpose に入れる", "", "all", True, False, False),
     ("frequency", "頻度", "頻度", "", "all", True, False, True),
+    # 交代勤務の人にだけ聞く。選ぶだけの質問（頻度・いつやるか・1回の時間）は、続けて聞く
+    ("shift", "いつやるか", "この業務をいつやるか（昼勤／夜勤／昼勤・夜勤の両方）。答えを state.shift に入れる", "", "shift", True, False, True),
     ("duration", "1回の時間", "1回にかかる時間", "", "all", True, False, True),
     # 既定では聞かない（自動化したい業務を登録しているのに「困っていることはありますか？」と聞くのは不自然。本人が自分から言った困りごとは、聞かなくても state.pains に入れる）
     ("pains", "困っていること", "この業務で特に手間がかかっているところ（流れを確かめる前に1問だけ。「困っていることはありますか？」とは聞かない）", "", "all", True, True, False),
@@ -6228,6 +6250,8 @@ def _clean_state(data, mask=True):
                 if _NO_NAME_RX.match(item["from"].strip()):
                     continue  # AI が受け取り元に「不明」と書いた行は捨てる（「③の『不明』は、どこにありますか？」と聞いてしまう）
                 item["how"] = "" if _NO_NAME_RX.match(item["how"].strip()) else item["how"]
+                if item["what"] and normalize_text(item["what"]) == normalize_text(item["from"]):
+                    item["what"] = ""  # AI が、受け取り元と同じ名前を「受け取るもの」にも書いた（図で、「保全システム」の枠の中に「保全システム」の箱が出る）
                 refs = step_list_refs(item["from"])
                 if refs:  # 「手順1・2」: 手順ごとの行にする
                     receive.extend(dict(item, **{"from": f"手順{n}"}) for n in refs)
@@ -6537,12 +6561,17 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
     new_state = kept(cleaned(data))
     # 最初の質問への答えなのに、手順が1つも入っていない（AI が「大まかな説明」とみて、何も入れずに聞き直した）ときも、入れ直してもらう
     first_try = topic == "start" and not state["steps"] and len(answer.strip()) >= 8
-    if (((topic == "next" and state["steps"]) or first_try) and not state["asking"] and not plain and not image and len(answer.strip()) >= 3 and not none and not closing and not reopened
+    # 必須要素を確かめる質問（「どうやって受け取りますか？」）に、次の作業を答えた（「カルテに書く」）: AI が「次に何をしますか？」と返したのに、手順が増えず、聞いた要素も埋まっていないときも、入れ直してもらう
+    drift = (topic == "gap" and bool(state["asking"]) and bool(state["steps"]) and fast is None and isinstance(data, dict) and _NEXT_QUESTION[:-1] in str(data.get("reply") or "")
+             and _gaps_open(state["asking"], new_state["steps"], cfg, state["closed"]))
+    if ((((topic == "next" and state["steps"]) or first_try) and not state["asking"] or drift) and not plain and not image and len(answer.strip()) >= 3 and not none and not closing and not reopened
             and len(new_state["steps"]) <= len(state["steps"]) and not _truthy(data.get("unsure")) and not _truthy(data.get("similar"))
             and not _FIX_RX.search(answer) and not _RESTART_RX.search(answer) and not _RENAME_RX.search(answer)):
         # 「次に何をしますか？」への答えなのに、手順が増えていない（AI が、前の手順の受け取るものなどに混ぜた）
         log.warning("ChatGPT API: 次の手順の答えが手順になりませんでした。入れ直してもらいます: %r", answer[:80])
         again = items + ([{"role": "assistant", "content": raw}] if raw and len(raw) <= INTAKE_RAW_LIMIT else []) + [
+            {"role": "user", "content": "本人の今回の答えが、聞いたことへの答えではなく、次の作業なら、前の手順の要素（receive・system・output など）に入れず、新しい手順として steps の最後に足して、"
+                                        "JSON オブジェクトを返し直してください。次の作業でなければ、state は変えずにそのまま返してください。"} if drift else
             {"role": "user", "content": ("本人の今回の答えは「最初に何をしますか？」への答えです。答えに書いてある作業を、大まかでもよいので、作業ごとに手順として steps に入れて、" if first_try else
                                          "本人の今回の答えは「次に何をしますか？」への答えです。前の手順の要素（receive・system・output など）に入れず、新しい手順として steps の最後に足して、") +
                                         "JSON オブジェクトを返し直してください（見る・調べる・確かめる・待つ・受け取るだけの作業も、1つの手順です）。" +
@@ -6555,7 +6584,8 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
             state2 = cleaned(data2)
             if _truthy(data2.get("supplement")) and len(state2["steps"]) == len(state["steps"]):
                 data2["unsure"] = False  # 前の手順の補足: 聞き返さずに、次の手順を聞く
-            if len(state2["steps"]) > len(state["steps"]) or _truthy(data2.get("unsure")) or _truthy(data2.get("supplement")):
+            # 確かめる質問に次の作業を答えたかもしれないとき（drift）は、手順が増えたときだけ、入れ直した答えを使う（増えなければ、最初の答えのまま、同じ質問をもう一度だけ聞く）
+            if len(state2["steps"]) > len(state["steps"]) or (not drift and (_truthy(data2.get("unsure")) or _truthy(data2.get("supplement")))):
                 data2.setdefault("terms", data.get("terms"))  # 入れ直しで用語を落としても、最初の答えの用語を使う
                 data, new_state = data2, kept(state2)
     outline = ""
@@ -6583,6 +6613,8 @@ def ai_intake(messages, state, image=None, work_pattern="", handlers=None, tools
                     x["to"] = "、".join(said_by)  # AI が手順の文から承認する人を落としても、本人に聞き直さない
         if fast is None:
             _drop_empty_hows(state["steps"], steps)
+            _keep_place_things(state["steps"], steps)
+        _fold_place_rows(steps)
         infer_hows(steps)
     # 用語集: AI が返した言葉を登録し、AI も分からなかった言葉は本人に聞く（聞くのは、設定の数まで）。term は、今回の返事で意味を聞く言葉
     term, term_lead = "", ""
@@ -6843,6 +6875,14 @@ def _keep_steps(old_steps, new_steps, answer):
     for i, x in enumerate(out, 1):
         x["no"] = i
     return out
+
+
+def _gaps_open(asking, steps, cfg, closed=False):
+    """直前の質問で確かめた必須要素（asking）が、まだ埋まっていないか"""
+    probe = [dict(x, receive=[dict(r) for r in x.get("receive") or [] if isinstance(r, dict)], na=list(x.get("na") or [])) for x in steps]
+    infer_hows(probe)
+    gaps = step_gaps(probe, cfg, bool(closed))
+    return bool(gaps) and bool(set(asking) & set(_gap_questions(gaps, probe, cfg)[2]))
 
 
 def _fold_twin_steps(steps, keep):
@@ -7246,6 +7286,8 @@ def step_gaps(steps, cfg, closing=False):
     on, gaps = cfg["elements"], []
     use_ok = [k for k, y in enumerate(steps) if y.get("to") and not tell_use(y.get("action")) and use_matters(y, steps[k - 1] if k else None)][:USE_ASK_MAX]
     unknown_from = _unknown_givers(steps)
+    # 受け取るものを確かめる手順: 最初の手順。道具を開くだけの手順（「Excelを開く」「PCを立ち上げる」）は、まだ何も使っていないので、その次の手順で確かめる
+    lead = next((k for k, y in enumerate(steps) if step_receives(y) or not _opens_only(y)), None)
     for i, x in enumerate(steps):
         no, na, recs = x["no"], set(x.get("na") or ()), step_receives(x)
         binder = bool(_BINDER_RX.search(x.get("action") or ""))  # 「ファイルに綴じて保管する」のファイルは、紙を綴じるファイル（名前を聞かない）
@@ -7257,7 +7299,7 @@ def step_gaps(steps, cfg, closing=False):
             bad = next((r for r in recs if not r["from"]), None)  # 受け取り元が分かっていて「何を」だけ空のものは、手順の文に書いてあるので止めない
             vague = next((r["from"] for r in recs if is_vague(r["from"], who=True)), "")
             if not recs:
-                if i == 0:  # 2番目からの手順は、受け取るものを言わなければ、前の手順の結果を使うものとする（聞かない）
+                if i == lead:  # そのあとの手順は、受け取るものを言わなければ、前の手順の結果を使うものとする（聞かない）
                     gaps.append((no, "receive", "none", ""))
             elif vague:
                 gaps.append((no, "receive", "name", vague))  # 「システムから出す」「関係者から届く」: どれのことか分からない
@@ -7298,13 +7340,98 @@ _FACE_RX = re.compile(r"立ち会|同席|その場で|対面|声をかけ|呼ん
 _LOCAL_RX = re.compile(r"自分の(?:PC|パソコン|机|手元)|^(?:PC|パソコン)$|デスクトップ|ローカル|マイドキュメント|手元")  # 自分の手元にあるもの
 
 
+# その手順でやること: 道具を開く（open）／そこにあるものを見る・取り出す（look）／書き込む・作る・渡す（write）。「確認結果」「登録内容」「チェックシート」のような、ものの名前の一部は数えない
+_DOES = r"(?=を?(?:[すしさ]|行|おこな)|$|[、。・\s）)])"
+_TOOL_VERB_RX = re.compile(
+    r"(?P<open>開[くいきけ]|立ち?上げ|電源を?入れ|(?:起動|ログイン|ログオン|サインイン|アクセス|接続)" + _DOES + ")"
+    r"|(?P<look>見[るてにな]|調べ|取り出|眺め|(?:確認|チェック|検索|照会|参照|閲覧|表示|ダウンロード|出力|抽出|エクスポート|印刷)" + _DOES + ")"
+    r"|(?P<write>書[くきいけ]|打ち込|作[るりっ]|直[すし]|送[るりっ]|貼り?付|入れ[るて]|まとめ"
+    r"|(?:入力|登録|記入|記載|記録|更新|作成|修正|変更|申請|転記|反映|起票|発行|保存|送信|送付|アップロード|提出|報告|連絡|依頼)" + _DOES + ")")
+
+
+def _opens_only(x):
+    """道具・システムを開くだけの手順（「Excelを開く」「PCを立ち上げる」）。まだ何も見ても、書いても、渡してもいない"""
+    kinds = {m.lastgroup for m in _TOOL_VERB_RX.finditer(x.get("action") or "")}
+    return kinds == {"open"} and not (x.get("input") or x.get("output") or x.get("to"))
+
+
+def _reads_tool(action, name):
+    """その手順で、道具・システム（name）を開く・そこにあるものを見るか。手順の文の、名前のあとの最初の動きで見る（「…システムで実績を入力する」は、書き込む）"""
+    action = action or ""
+    k = action.find(name) if name else -1
+    m = _TOOL_VERB_RX.search(action, k + len(name) if k >= 0 else 0)
+    return bool(m) and m.lastgroup != "write"
+
+
+def _holds_info(name):
+    """情報の置いてあるもの（システム・Web・共有フォルダ・名前のあるファイル）か。渡し方の語（メール）、道具の名前だけのもの（「Excel」「PC」）、どれのことか分からない呼び方（「システム」）は入らない"""
+    if tool_role(name)[0] == "line" or _LOCAL_RX.search(name) or vague_name(name):
+        return False
+    return bool(place_box_name(name)) or not _bare_medium(normalize_text(name))
+
+
+def _seen_how(name):
+    """開けば見られる取り出し元（システム・Web・共有フォルダ）の受け取り方。どこにあるか分からないファイル・帳票は空（どこにあるかを本人に聞く）"""
+    if (vocab_row("media", medium_of(name)) or {}).get("method") == "system":
+        return "システムで見る"
+    return name if place_box_name(name) else ""
+
+
+def _keep_place_things(old_steps, new_steps):
+    """フォルダの中のもの（「共有フォルダ」の「引き継ぎ帳」）を、AI がその中身（「前の勤務の引き継ぎ内容」）に書き換えたら、ものの名前を残す:
+    受け取り元を「引き継ぎ帳」、受け取るものを「前の勤務の引き継ぎ内容」、受け取り方を「共有フォルダ」にする（図では、共有フォルダの枠の中の引き継ぎ帳から、中身を受け取る）。
+    手順の文から元の名前が消えているとき（本人が言い直した）は、AI の書いたまま"""
+    for old, new in zip(old_steps, new_steps):
+        rows = [r for r in new.get("receive") or [] if isinstance(r, dict)]
+        names = {normalize_text(v) for r in rows for v in (r.get("from"), r.get("what")) if v}
+        for r in rows:
+            if not (r.get("from") and r.get("what") and place_box_name(r["from"])) or (vocab_row("methods", method_of(r["from"])) or {}).get("medium") == "system":
+                continue
+            was = next((o for o in step_receives(old) if o.get("from") and o.get("what") and normalize_text(o["from"]) == normalize_text(r["from"])
+                        and normalize_text(o["what"]) not in names), None)
+            if was is not None and normalize_text(was["what"]) in normalize_text(new.get("action") or ""):
+                r["from"], r["how"] = was["what"], r["from"]
+                hows = list(dict.fromkeys(o["how"] for o in rows if o.get("how")))
+                new["how_from"] = hows[0] if len(hows) == 1 else ""
+
+
+def _fold_place_rows(steps):
+    """同じものを2行に分けて書いた受け取り（「引き継ぎ帳／引き継ぎ内容」と「共有フォルダ／引き継ぎ帳」）を、1行にまとめる。
+    AI は「引き継ぎ帳は、どこにありますか？」への答え（共有フォルダ）を、新しい行にして返すことがある。2行のままだと、業務マップに同じものが2つ出る"""
+    for x in steps:
+        rows, changed = x.get("receive") or [], False
+        for r in [r for r in rows if isinstance(r, dict) and r.get("from") and r.get("what") and place_box_name(r["from"])]:
+            twin = next((o for o in rows if o is not r and isinstance(o, dict) and o.get("from") and normalize_text(o["from"]) == normalize_text(r["what"])), None)
+            if twin is None or not (_how_unknown(twin.get("how")) or method_of(twin["how"]) == method_of(r["from"])):
+                continue  # ほかの受け取り方（メールで届く）が分かっている行は、別のこととして残す
+            if not twin.get("what"):
+                rows.remove(twin)  # 置き場所の行（共有フォルダ／引き継ぎ帳）に、全部書いてある
+                if _how_unknown(r.get("how")):
+                    r["how"] = r["from"]
+            elif (vocab_row("methods", method_of(r["from"])) or {}).get("medium") != "system":
+                twin["how"] = r["from"]  # フォルダにあるファイルから受け取る中身（「引き継ぎ内容」）は、ファイルの行に残す。置き場所は、その行の受け取り方
+                rows.remove(r)
+            else:
+                continue  # システムにあるものと、その中身: まとめると、システムの名前か中身のどちらかが消えるので、2行のまま
+            changed = True
+        if changed:
+            hows = list(dict.fromkeys(o["how"] for o in rows if isinstance(o, dict) and o.get("how")))
+            x["how_from"] = hows[0] if len(hows) == 1 else ""
+
+
 def infer_hows(steps):
     """受け取り方・渡し方が空で、手順の文に書いてあるものを入れる（「営業からメールで届く依頼書を受け取る」のメール、「書庫から検査記録を借りる」の取りに行く）。
     手順の文に書いてあることを、本人に聞き直さない"""
     first = steps[0] if steps else None
-    if first and not first.get("receive") and first.get("system") and (first["system"] + "から") in (first.get("action") or "") and "receive" not in (first.get("na") or []):
-        # 「販売管理システムから出荷実績を出す」: 取り出し元は、そのシステム（もう言ってあることを聞き直さない）
-        first["receive"] = [{"from": first["system"], "what": first.get("output") or "", "how": "システムで見る" if medium_of(first["system"]) == "system" else ""}]
+    if first and not first.get("receive") and first.get("system") and "receive" not in (first.get("na") or []):
+        tool, act = first["system"], first.get("action") or ""
+        if (tool + "から") in act:
+            # 「販売管理システムから出荷実績を出す」: 取り出し元は、そのシステム（もう言ってあることを聞き直さない）
+            first["receive"] = [{"from": tool, "what": first.get("output") or "", "how": "システムで見る" if medium_of(tool) == "system" else ""}]
+        else:
+            # 「保全システムを開く」「保全システムで故障履歴を確認する」: 見るものは、そのシステム・ファイルにある（流れ図にも、そこからの線が出ている。
+            # 「使う情報は、どこから受け取りますか？」と聞かない）。どこにあるか分からないファイルは、受け取り方を空にして「どこにありますか？」と聞く
+            first["receive"] = [{"from": n, "what": "", "how": _seen_how(n)} for n in _names(tool) if _holds_info(n) and _reads_tool(act, n)]
     for x in steps:
         for r in x.get("receive") or []:
             # 「基幹システムの販売管理から前月の出荷実績をCSVで出す」: そのシステムから出す、と言ってある（AI が受け取り方を空で返しても「どうやって受け取りますか？」と聞かない）
@@ -7750,9 +7877,9 @@ def _search_similar_tasks(args, owner_id, exclude_id=None, about=""):
                     "「同じ成果物」が false の業務は、手順の言葉が似ているだけなので、同じものを作っているとは言わない。"}
 
 
-def intake_handlers(r, used=None, found=None, about=""):
+def intake_handlers(r, used=None, found=None, about="", title=""):
     """聞き取りで AI が呼ぶ道具。used には呼んだ道具、found には search_similar_tasks で見つかった、同じものを作っている別の人の業務の id（画面に手順と流れを出すため）を控える。
-    about は、いま聞き取っている業務の業務名・できるもの"""
+    about は、いま聞き取っている業務の業務名・できるもの。title は、いま聞き取っている業務名（二重登録は、この名前で調べる）"""
     used = used if used is not None else set()
     found = found if found is not None else []
     def person_history(args):
@@ -7788,7 +7915,8 @@ def intake_handlers(r, used=None, found=None, about=""):
         return {"候補": rows[:C.AI_TOOL_ROWS], "分類の選択肢": C.INPUT_SOURCES}
 
     def check_duplicate(args):
-        name = normalize_text(args.get("name") or "")
+        # 調べるのは、いま聞き取っている業務名。AI が、本人の履歴にあった名前の似た業務（「カルテ作成」）の名前で呼ぶと、「カルテを作成する」を二重登録と取り違える
+        name = normalize_text(title or args.get("name") or "")
         if not name:
             raise ValueError("name を指定してください")
         own = [t for t in r.tasks if normalize_text(t.name) == name]
@@ -7812,7 +7940,7 @@ def intake_handlers(r, used=None, found=None, about=""):
     def record(name, fn):
         def run(args):
             result = fn(args)
-            used.add(name if name != "check_duplicate" else _duplicate_check_key(args.get("name")))
+            used.add(name if name != "check_duplicate" else _duplicate_check_key(title or args.get("name")))
             return result
         return run
 
@@ -9559,6 +9687,18 @@ def _need_respondent(emp_id=None):
     return r, None
 
 
+_REGISTERED_TALK_RX = re.compile(r"登録済|登録され|登録して(?:い|あ)|登録があ|二重登録|(?:すでに|既に|もう|以前に?|前に)登録")
+
+
+def _first_question(reply, title, r, origin=""):
+    """聞き取りの最初の質問。AI が、名前の似た登録済みの業務と取り違えて「登録済みの『カルテ作成』について、まず何をしますか？」と聞いたら、決まった質問にする。
+    本人が同じ名前の業務を登録済みのときは、AI の返事（そのことを伝えて、別の業務として続けるかを聞く）のまま"""
+    if not _REGISTERED_TALK_RX.search(reply) or any(normalize_text(t.name) == normalize_text(title) for t in r.tasks):
+        return reply
+    lead = "月次アンケートで挙げてくださった業務ですね。" if origin == "monthly" else ""
+    return lead + (f"「{mask_person_names(title)}」について、最初に何をしますか？" if title else "最初に何をしますか？")
+
+
 @bp_survey.post("/api/intake")
 def api_intake():
     data = _json_body()
@@ -9578,7 +9718,7 @@ def api_intake():
     origin = "monthly" if data.get("origin") == "monthly" else ""
     about = " ".join(x for x in [state["title"], *state["outputs"]] if x)
     seen = lambda: list(dict.fromkeys(found + state["found"]))[:10]  # AI は次のターンで道具の結果を見られないので、見つかった業務はここで覚えておく
-    result = ai_intake(messages, state, image, r.work_pattern or "", handlers=intake_handlers(r, used, found, about), tools=intake_tools_for(state), origin=origin,
+    result = ai_intake(messages, state, image, r.work_pattern or "", handlers=intake_handlers(r, used, found, about, title=state["title"]), tools=intake_tools_for(state), origin=origin,
                        similar_for=lambda asked, st, reply: _similar_to_show(asked, seen(), st, reply, r),
                        registrant=(r.emp_id or "", r.workplace.name if r.workplace else ""))
     if result is None:
@@ -9590,6 +9730,10 @@ def api_intake():
         db.session.rollback()
         _terms_changed()
         result["reply"] = result["reply"].replace(f"{tab('terms')}に登録しました。", "")  # 登録できていないので、そう言わない
+    if not messages and not result["state"]["steps"]:
+        first = _first_question(result["reply"], result["state"]["title"], r, origin)
+        if first != result["reply"]:
+            result["reply"], result["chips"] = first, []
     result["state"]["checked"] = sorted(set(state["checked"]) | used)[:20]
     result["state"]["found"] = seen()
     result["similar"] = _similar_cards(result["similar"])
@@ -15098,7 +15242,6 @@ document.addEventListener("click", function (e) {
         <div class="small text-muted mt-1">改善チームが内容を確認して連絡します。案件進捗にも載ります。</div>
         <div class="d-flex flex-wrap justify-content-center gap-2 mt-3">
           <button type="button" class="btn btn-primary d-none" id="rq-next-monthly"></button>
-          <button type="button" class="btn btn-outline-primary" id="rq-another"><i class="bi bi-plus-lg"></i> 続けて別の業務を登録する</button>
         </div>
       </div>
 
@@ -20482,7 +20625,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
         if (from === "bulk") { bulkText.value = bulkText.value || userText; bulkBox.classList.remove("d-none"); }
         else if (from !== "photo" && !input.value) input.value = userText;
       }
-      if (userText === null) { backToPick(true); titleInput.value = c.title; }  // 最初の質問を待つのをやめた・受け取れなかったら、業務名を入れるところへ戻る（質問のない会話を残さない）
+      if (userText === null) { backToPick(); titleInput.value = c.title; }  // 最初の質問を待つのをやめた・受け取れなかったら、業務名を入れるところへ戻る（質問のない会話を残さない）
       if (j._stopped) {
         if (userText !== null) { toast("止めました。答えを直して、もう一度送れます"); input.focus(); }
         return;
@@ -20591,7 +20734,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     intakeBox.scrollIntoView({ behavior: "smooth", block: "start" });
     await turn(null, null);
   }
-  function backToPick(quiet) {
+  function backToPick() {
     conv = null;
     if (stopper) { var waiting = stopper; stopper = null; waiting.abort(); }  // 待っている返事は捨てる
     $("rq-dup").classList.add("d-none");  // 前の会話の二重登録の確認を残さない（「別の業務として登録」が前の会話を登録しないように）
@@ -20600,7 +20743,6 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     showOnly(pickBox);
     titleInput.value = "";
     renderSuggest();
-    if (!quiet) pickBox.scrollIntoView({ behavior: "smooth", block: "start" });
   }
   function monthlySource(title) {
     var k = normName(title);
@@ -20751,7 +20893,6 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       nb.dataset.task = nextTask;
     }
   }
-  $("rq-another").addEventListener("click", function () { backToPick(); });
   $("rq-next-monthly").addEventListener("click", function () { titleInput.value = this.dataset.task; startIntake(false, "monthly", this.dataset.task); });
   $("rq-undo").addEventListener("click", function () {
     if (!conv || busy || !(conv.undo || []).length) return;
@@ -20800,7 +20941,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
     from.innerHTML = "";
     from.classList.add("d-none");
     $("rq-dup-note").classList.add("d-none");
-    backToPick(true);
+    backToPick();
     updateActions();
     if (window.history && history.replaceState) history.replaceState(null, "", location.pathname);
   }
