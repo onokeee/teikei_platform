@@ -16511,13 +16511,15 @@ document.addEventListener("DOMContentLoaded", function () {
     els.edges.innerHTML = "";
     drawnEnds = {};
     var topLayer = document.getElementById("fe-top"), lanes = laneMode() && !!laneGeo, merged = lanes ? laneMerged() : null, rects = lanes ? laneRects() : null, seq = 0;
+    var routes = lanes && MAPVIEW ? mapPlan().routes : null, pills = [];  // 業務マップ: 線は、列と列のあいだ・段と段のあいだの通り道に通す
     if (topLayer) topLayer.innerHTML = "";
-    G.edges.forEach(function (e) {
+    // 印（点滅）の付いた線は、あとに描く（同じ通り道に重なっている、ほかの線の下に隠れないように）
+    G.edges.slice().sort(function (p, q) { return (edgeMarks[p.id] ? 1 : 0) - (edgeMarks[q.id] ? 1 : 0); }).forEach(function (e) {
       if (hiddenEdge(e) || (merged && merged.hide[e.id])) return;
       var tail = (merged && merged.tail[e.id]) || tailOf(e), head = headOf(e);
       var p = endpoints(tail, head);
       if (!p) return;
-      var plain = curve(p), c = (lanes && laneRoute(tail, head, plain, rects, seq++)) || plain;
+      var plain = curve(p), c = routes ? routes[e.id] || plain : (lanes && laneRoute(tail, head, plain, rects, seq++)) || plain;
       drawnEnds[e.id] = c.ends;
       var type = e.type === "work" ? "work" : "info";
       var g = svgEl("g", { "class": edgeClass(e.id), "data-id": e.id });
@@ -16527,7 +16529,8 @@ document.addEventListener("DOMContentLoaded", function () {
       g.appendChild(hit);
       g.appendChild(path);
       var lab = lanes && type === "work" ? "" : edgeLabel(e);  // スイムレーンでは、仕事の線に「前が伝えに行く」などを書かない
-      if (lab) {
+      if (lab && c.lab && topLayer) mapLabel(e, c.lab, lab, topLayer, pills);
+      else if (lab) {
         var lx = c.mx, ly = c.my - 4;
         if (lanes && c.at && Math.abs(c.ends[3] - c.ends[1]) > 150) {
           // 縦に長い線は、まん中ではなく矢印の先のそばに名前を出す（ななめに長い線は、線の上の、先に近い所）
@@ -17968,26 +17971,42 @@ document.addEventListener("DOMContentLoaded", function () {
     n.y = made ? made.y : LG.edge + LG.head + LG.gap;
   }
   function laneLayout() {
-    laneAlias = {};
-    var lanes = laneList(), at = {}, room = hostRoom();
-    function total(t) { return lanes.reduce(function (s, l) { var w = LANE_W[l.kind] || LANE_W.people; return s + w[0] + (w[1] - w[0]) * t; }, 0) + LG.gut * (lanes.length - 1) + (LG.side + LG.edge) * 2; }
-    // 列が多くて、欄の幅に収めると字が小さくなりすぎるとき: 線の少ない人・部署から「そのほか」の列にまとめる（会話との境目を動かして欄を広げれば、列は増える）
-    var named = lanes.filter(function (l) { return l.kind === "people"; });
-    named.sort(function (p, q) { return (p.links || 0) - (q.links || 0) || lanes.indexOf(q) - lanes.indexOf(p); });
-    while (named.length > 1 && total(0) > room.w / LANE_MIN_ZOOM) {
-      var drop = named.shift();
-      laneAlias[drop.key] = "others";
-      lanes = lanes.filter(function (l) { return l !== drop; });
-      if (!lanes.some(function (l) { return l.key === "others"; })) lanes.push(LANE_DEFS.others);
+    lanePlace(null);
+    if (MAPVIEW) {
+      // 業務マップ: 線の通り道（列と列のあいだ・段と段のあいだ）を、通す線の数に合わせて広げてから、置き直す
+      var need = mapPlan().need;
+      if (need.grow) lanePlace(need);
     }
-    lanes = laneOrdered(lanes);
+    hostDir = "TB";
+    updateNodePositions();
+    drawEdges();
+  }
+  // 箱を列と段に置く。wide: 通り道の広さ（gut[i]: i 番目と i+1 番目の列のあいだ / gap[i]: i 番目の段の上）。渡したときは、列の組み合わせはいまのまま
+  function lanePlace(wide) {
+    if (!wide) laneAlias = {};
+    var lanes = wide ? laneGeo.cols.map(function (c) { return c.lane; }) : laneList(), at = {}, room = hostRoom();
+    function gutW(i) { return Math.max(LG.gut, (wide && wide.gut[i]) || 0); }
+    function gapH(i) { return Math.max(LG.gap, (wide && wide.gap[i]) || 0); }
+    function total(t) { return lanes.reduce(function (s, l, i) { var w = LANE_W[l.kind] || LANE_W.people; return s + w[0] + (w[1] - w[0]) * t + (i ? gutW(i - 1) : 0); }, 0) + (LG.side + LG.edge) * 2; }
+    if (!wide) {
+      // 列が多くて、欄の幅に収めると字が小さくなりすぎるとき: 線の少ない人・部署から「そのほか」の列にまとめる（会話との境目を動かして欄を広げれば、列は増える）
+      var named = lanes.filter(function (l) { return l.kind === "people"; });
+      named.sort(function (p, q) { return (p.links || 0) - (q.links || 0) || lanes.indexOf(q) - lanes.indexOf(p); });
+      while (named.length > 1 && total(0) > room.w / LANE_MIN_ZOOM) {
+        var drop = named.shift();
+        laneAlias[drop.key] = "others";
+        lanes = lanes.filter(function (l) { return l !== drop; });
+        if (!lanes.some(function (l) { return l.key === "others"; })) lanes.push(LANE_DEFS.others);
+      }
+      lanes = laneOrdered(lanes);
+    }
     // 欄の幅に合わせて箱の幅を決める（列が多ければ細く、少なければ少し太く。字は箱の中で折り返す）
     var t = total(1) === total(0) ? 1 : Math.max(0, Math.min(1.45, (room.w - total(0)) / (total(1) - total(0))));
     var x = LG.side + LG.edge;
     var cols = lanes.map(function (l, i) {
       var w = LANE_W[l.kind] || LANE_W.people, c = { key: l.key, x: x, w: Math.round(w[0] + (w[1] - w[0]) * t), lane: l, i: i };
       at[l.key] = c;
-      x += c.w + LG.gut;
+      x += c.w + gutW(i);
       return c;
     });
     var home = at.me || cols[0];
@@ -18011,8 +18030,11 @@ document.addEventListener("DOMContentLoaded", function () {
     }
     spread(); spread(); spread();
     G.nodes.forEach(function (n) { if (bandOf[n.id] === undefined) bandOf[n.id] = steps.length; });
-    var top = LG.edge, y = top + LG.head + LG.gap, bands = [], order = {};
+    var top = LG.edge, y = top + LG.head + gapH(0), bands = [], order = {};
     G.nodes.forEach(function (n, i) { order[n.id] = i; });
+    // 業務マップ: 業務へ渡すほうの箱（受け取り元）。段の中で、使う人より上に置く
+    var gives = {};
+    if (MAPVIEW) G.edges.forEach(function (e) { var to = nodeById(headOf(e)); if (to && rowNo(to)) gives[tailOf(e)] = true; });
     // 業務マップ: システム・ファイルの列の箱は、はじめに使う業務の段に並べ、段の高さをその箱のぶんまで取る（業務が多くても、箱が業務の段からずれていかないように）
     var inBand = {};
     if (MAPVIEW && at.things) G.nodes.forEach(function (n) { if (colOf(n) === at.things && !n.ghost_on) (inBand[bandOf[n.id]] = inBand[bandOf[n.id]] || []).push(n); });
@@ -18021,21 +18043,26 @@ document.addEventListener("DOMContentLoaded", function () {
       var rest = G.nodes.filter(function (n) { return bandOf[n.id] === b && n !== step && colOf(n) !== at.things && !n.ghost_on; });
       if (!step && !rest.length && !shelf.length) continue;
       // 手順の列から遠い列の箱ほど上に置く（遠い列への線が、近い列の箱の上を通らないように、段の中で階段に並べる）
-      rest.sort(function (p, q) { return Math.abs(colOf(q).i - stepCol.i) - Math.abs(colOf(p).i - stepCol.i) || order[p.id] - order[q.id]; });
+      rest.sort(function (p, q) { return (MAPVIEW ? (gives[p.id] ? 0 : 1) - (gives[q.id] ? 0 : 1) : 0) || Math.abs(colOf(q).i - stepCol.i) - Math.abs(colOf(p).i - stepCol.i) || order[p.id] - order[q.id]; });
       var bandTop = y, cur = y, own = y, h = 0;
       if (step) { step.x = stepCol.x; step.y = y; h = size(step).h; own = y + h + (MAPVIEW ? 26 : LG.sub); }  // 業務マップ: すぐ下の同じ列の箱とのあいだに、線の名前の札が入るすきまを空ける
+      // 業務マップ: 箱1つが1段（その高さを、その箱への線が横に通る）。業務の左の列の箱と右の列の箱は別々に上から並べ、「システム・ファイル」の列と同じ側の箱は、その列の箱の下に置く（横の線が箱に重ならない）
+      var shelfH = shelf.reduce(function (sum, n) { return sum + size(n).h + LG.sub; }, 0), thingSide = at.things ? (at.things.i < stepCol.i ? -1 : 1) : 0;
+      var curL = y + (thingSide < 0 ? shelfH : 0), curR = y + (thingSide > 0 ? shelfH : 0);
       rest.forEach(function (n) {
         var c = colOf(n), s = size(n);
         n.x = c.x;
         if (MAPVIEW && c === stepCol) { n.y = own; own = n.y + s.h + LG.sub; }  // 業務マップ: 業務と同じ列の箱（同じ Gr・役割の上司・人）は、業務のすぐ下に並べる
+        else if (MAPVIEW && c.i < stepCol.i) { n.y = curL; curL = n.y + s.h + LG.sub; }
+        else if (MAPVIEW) { n.y = curR; curR = n.y + s.h + LG.sub; }
         else { n.y = c === stepCol ? Math.max(cur, own) : cur; cur = n.y + s.h + LG.sub; }
         h = Math.max(h, n.y + s.h - bandTop);
       });
-      if (shelf.length) h = Math.max(h, shelf.reduce(function (sum, n) { return sum + size(n).h + LG.sub; }, -LG.sub));
+      if (shelf.length) h = Math.max(h, shelfH - LG.sub);
       bands.push({ y: bandTop, h: h });
-      y = bandTop + h + LG.gap;
+      y = bandTop + h + gapH(bands.length);
     }
-    var bottom = y - LG.gap;
+    var bottom = y - gapH(bands.length);
     // システム・ファイルの列: 同じ置き場所（枠）のものをまとめて、はじめに使う段の高さから下へ並べる
     if (at.things) {
       var groups = [], byKey = {};
@@ -18049,7 +18076,7 @@ document.addEventListener("DOMContentLoaded", function () {
       // 業務マップ: 同じ段では、取り出し元を上に、できるものを下に
       function outRank(g) { return MAPVIEW && /^(output|dupout)$/.test(g.nodes[0].cls) ? 1 : 0; }
       groups.sort(function (p, q) { return p.band - q.band || outRank(p) - outRank(q); });
-      var cur2 = top + LG.head + LG.gap;
+      var cur2 = top + LG.head + gapH(0);
       groups.forEach(function (g) {
         var band = bands[Math.min(g.band, bands.length - 1)], ty = Math.max(cur2, band ? band.y : cur2) + (g.frame ? FRAME_TOP : 0);
         g.nodes.sort(function (p, q) { return bandOf[p.id] - bandOf[q.id]; });
@@ -18061,9 +18088,6 @@ document.addEventListener("DOMContentLoaded", function () {
     G.nodes.forEach(function (n) { if (n.ghost_on) ghostPlace(n, home.x); });
     var last = cols[cols.length - 1];
     laneGeo = { cols: cols, bands: bands, top: top, bottom: bottom + LG.pad, right: last.x + last.w + LG.side + LG.edge };
-    hostDir = "TB";
-    updateNodePositions();
-    drawEdges();
   }
   // 箱を手で動かしたあと（並べ直さない）に増えた箱: その箱の列の、つながっている箱の高さに置く（ほかの箱に重なるなら、その下へ）
   function lanePlaceFresh(ids) {
@@ -18183,18 +18207,13 @@ document.addEventListener("DOMContentLoaded", function () {
   function laneRoute(aId, bId, plain, rects, seq) {
     var A = bounds(aId), B = bounds(bId);
     var ca = laneColAt(A), cb = laneColAt(B), cols = laneGeo.cols, bands = laneGeo.bands;
-    var same = MAPVIEW && ca >= 0 && ca === cb;  // 業務マップ: 同じ列の、あいだに箱をはさんだ線
-    if (ca < 0 || cb < 0 || (Math.abs(ca - cb) < 2 && !same) || !bands.length) return null;
+    if (ca < 0 || cb < 0 || Math.abs(ca - cb) < 2 || !bands.length) return null;
     var hit = false;
     for (var k = 1; k < 24 && !hit; k++) {
       var pt = plain.at(k / 24);
       hit = rects.some(function (r) { return r.id !== aId && r.id !== bId && pt[0] > r.l && pt[0] < r.r && pt[1] > r.t && pt[1] < r.b; });
     }
     if (!hit) return null;
-    if (same) {  // 列の左のふちを回す（あいだの箱のうしろを通さない）
-      var sx = Math.min(A.cx - A.rx, B.cx - B.rx) - 9 - (seq % 3) * 3, lx = A.cx - A.rx, tx = B.cx - B.rx - TIP_GAP;
-      return { d: roundPath([[lx, A.cy], [sx, A.cy], [sx, B.cy], [tx, B.cy]], 7), mx: sx, my: (A.cy + B.cy) / 2, ends: [lx, A.cy, tx, B.cy] };
-    }
     var dir = cb > ca ? 1 : -1, off = ((seq % 5) - 2) * 4;
     function gutter(i) { return (cols[i].x + cols[i].w + cols[i + 1].x) / 2 + off; }  // i 番目と i+1 番目の列のあいだ
     var bi = 0;
@@ -18204,6 +18223,329 @@ document.addEventListener("DOMContentLoaded", function () {
     var gA = gutter(dir > 0 ? ca : ca - 1), gB = gutter(dir > 0 ? cb - 1 : cb);
     var ax = A.cx + dir * A.rx, bx = B.cx - dir * (B.rx + TIP_GAP);
     return { d: roundPath([[ax, A.cy], [gA, A.cy], [gA, yc], [gB, yc], [gB, B.cy], [bx, B.cy]], 9), mx: (gA + gB) / 2, my: yc, ends: [ax, A.cy, bx, B.cy] };
+  }
+
+  // ---------- 業務マップの線（スイムレーン）: 列と列のあいだ（縦の通り道）と段と段のあいだ（横の通り道）に、直角に通す ----------
+  // ・線は、箱の左右の決まった所から出入りさせる（入る線は上、出る線は下）。同じ所を出入りする線は、通り道で1本にまとめる（業務から何本も出る線が、1点から扇に広がらない）
+  // ・業務と、その段の箱（取り出し元・できるもの・使う人）を結ぶ線は、業務のそばの通り道で枝分かれし、箱の高さを横に通る（箱1つが1段なので、ほかの箱に重ならない）
+  // ・ほかの段の箱と結ぶ線は、箱のそばの通り道を縦に通り、業務の段のすぐ上の「段と段のあいだ」を横に通る。仕事の流れは、業務の上から入る
+  // ・通り道の中の線は、重ならないように場所を分け、通す線の数に合わせて通り道を広げる（need。laneLayout が置き直す）
+  // sp: 通り道の中の線と線のあいだ / pad: 箱から最初の線まで / mid: 左右の線の束のあいだ（渡し方のアイコンを置く） / ch: 段から最初の線まで / lift: 仕事の線と情報の線のあいだ / tag: 札の高さ（出入り口どうしを、これだけはなす）
+  var MR = { sp: 6, pad: 8, mid: 20, ch: 9, lift: 6, tag: 20 };
+  function mapPlan() {
+    var cols = laneGeo.cols, bands = laneGeo.bands, merged = laneMerged(), box = {}, inCol = cols.map(function () { return []; }), netBox = {};
+    var out = { routes: {}, need: { gut: [], gap: [], grow: false } };
+    if (!bands.length || cols.length < 2) return out;
+    G.nodes.forEach(function (n) {
+      var s = hiddenNode(n) || n.ghost_on ? null : bounds(n.id), c = s ? laneColAt(s) : -1, band = 0;
+      if (c < 0) return;
+      bands.forEach(function (b, i) { if (b.y <= s.cy) band = i; });
+      box[n.id] = { id: n.id, c: c, band: band, row: !!rowNo(n), l: s.cx - s.rx, r: s.cx + s.rx, t: s.cy - s.ry, b: s.cy + s.ry, cx: s.cx, cy: s.cy, h: s.h, ports: {}, py: {} };
+      inCol[c].push(box[n.id]);
+    });
+    // 出入り口（箱 | 左右・上下 | 入る・出る）。同じ出入り口の線は、通り道で1本にまとまる
+    function port(bx, side, key) { var net = bx.id + "|" + side + "|" + key; (bx.ports[side] = bx.ports[side] || {})[key] = true; netBox[net] = bx.id; return net; }
+    function sideTo(from, to) { return to.c > from.c ? "r" : "l"; }
+    // 同じ列の箱どうしを結ぶ線が通る側（情報の線は左、仕事の線は右。はしの列は、通り道のある側）
+    function busSide(bx, right) { return (right ? bx.c < cols.length - 1 : bx.c === 0) ? "r" : "l"; }
+    function gutter(bx, side, net) { return ["g", side === "r" ? bx.c : bx.c - 1, side === "r" ? "L" : "R", net]; }  // 箱のとなりの通り道（L: 通り道の左の束 = 左の列の箱の線）
+    // c1 と c2 のあいだの列（両はしは入れない）の、高さ lo〜hi に箱がないか
+    function clear(lo, hi, c1, c2) {
+      for (var c = Math.min(c1, c2) + 1; c < Math.max(c1, c2); c++) if (inCol[c].some(function (o) { return hi > o.t - 5 && lo < o.b + 5; })) return false;
+      return true;
+    }
+
+    // 業務 hub と、同じ段の箱 leaf（toLeaf: 業務 → 箱 の向き）
+    function localRoute(r, hub, leaf, toLeaf) {
+      var kH = toLeaf ? "out" : "in", kL = toLeaf ? "in" : "out", same = hub.c === leaf.c, tail = toLeaf ? hub : leaf, head = toLeaf ? leaf : hub;
+      if (same && !inCol[hub.c].some(function (o) { return o !== hub && o !== leaf && (o.cy - hub.cy) * (o.cy - leaf.cy) < 0; })) {
+        // すぐ上下の箱（あいだに箱がない）: まっすぐ縦に結ぶ
+        r.kind = "v";
+        r.pts = tail.cy < head.cy ? [[["m", tail], ["b", tail]], [["m", head], ["t", head]]] : [[["m", tail], ["t", tail]], [["m", head], ["b", head]]];
+        return true;
+      }
+      var sH = same ? busSide(hub) : sideTo(hub, leaf), sL = same ? sH : sideTo(leaf, hub);
+      if (!same && Math.abs(hub.c - leaf.c) > 1 && !clear(leaf.cy - 8, leaf.cy + 8, hub.c, leaf.c)) return false;
+      var net = port(hub, sH, kH), g = gutter(hub, sH, net), yH = ["p", hub, sH, kH], yL = ["p", leaf, sL, kL], pH = [["p", hub, sH], yH], pL = [["p", leaf, sL], yL];
+      port(leaf, sL, kL);
+      r.kind = "local";
+      r.leaf = leaf;
+      r.bus = same;
+      r.snap = same ? null : [hub, sH + kH, leaf, sL + kL];
+      r.pts = toLeaf ? [pH, [g, yH], [g, yL], pL] : [pL, [g, yL], [g, yH], pH];
+      return true;
+    }
+    // ほかの段の箱どうし（と、同じ段でも横に通れなかった線）
+    function crossRoute(r) {
+      var A = r.a, B = r.b, s, g;
+      r.kind = "cross";
+      r.end = B.row || !A.row ? B : A;  // 札を置くほうのはし（業務のはし。どちらも業務でないときは行き先）
+      if (A.c === B.c) {
+        s = busSide(A);
+        g = gutter(A, s, port(A, s, "out"));
+        port(B, s, "in");
+        r.bus = true;
+        r.pts = [[["p", A, s], ["p", A, s, "out"]], [g, ["p", A, s, "out"]], [g, ["p", B, s, "in"]], [["p", B, s], ["p", B, s, "in"]]];
+        return;
+      }
+      var sA = sideTo(A, B), sB = sideTo(B, A), nA = port(A, sA, "out"), nB = port(B, sB, "in");
+      var gA = gutter(A, sA, nA), gB = gutter(B, sB, nB), yA = ["p", A, sA, "out"], yB = ["p", B, sB, "in"], pA = [["p", A, sA], yA], pB = [["p", B, sB], yB];
+      // となりの列: あいだの通り道を縦に通る（縦の線は、業務でないほうの箱のそば）
+      if (Math.abs(A.c - B.c) === 1) { g = B.row || !A.row ? gA : gB; r.pts = [pA, [g, yA], [g, yB], pB]; return; }
+      // はなれた列: 業務でないほうの箱のそばを縦に通り、業務の段のすぐ上（相手が下の段にあるときは、すぐ下）の「段と段のあいだ」を横に通る。
+      // 業務の高さは通さない（その段の箱へ横に通る線と、重なって見分けられなくなる）
+      var E = r.end, O = E === A ? B : A, yc = ["c", O.band > E.band ? E.band + 1 : E.band, A.row && !B.row ? nA : nB];
+      r.pts = [pA, [gA, yA], [gA, yc], [gB, yc], [gB, yB], pB];
+    }
+    // 仕事の流れ（業務 → 業務）: 相手の業務の上から入る。業務の下に箱がなければ下から出て、あれば相手の列の側から出る
+    function workRoute(r) {
+      var A = r.a, B = r.b, nB = port(B, "t", "in"), top = [["m", B], ["t", B]], yc = ["c", B.band, nB];
+      var s = A.c === B.c ? busSide(A, true) : sideTo(A, B), nA, g;
+      r.kind = "work";
+      if (A.band + 1 < bands.length && !inCol[A.c].some(function (o) { return o !== A && o.band === A.band && o.t > A.t; })) {
+        var bot = [["m", A], ["b", A]];
+        nA = port(A, "b", "out");
+        if (B.band === A.band + 1) { r.pts = Math.abs(A.cx - B.cx) < 1 ? [bot, top] : [bot, [["m", A], yc], [["m", B], yc], top]; return; }
+        var y1 = ["c", A.band + 1, nA];
+        g = gutter(A, s, nA);
+        r.pts = [bot, [["m", A], y1], [g, y1], [g, yc], [["m", B], yc], top];
+        return;
+      }
+      nA = port(A, s, "w");
+      g = gutter(A, s, nA);
+      r.pts = [[["p", A, s], ["p", A, s, "w"]], [g, ["p", A, s, "w"]], [g, yc], [["m", B], yc], top];
+    }
+    var list = [];
+    G.edges.forEach(function (e) {
+      if (hiddenEdge(e) || merged.hide[e.id]) return;
+      var a = box[merged.tail[e.id] || tailOf(e)], b = box[headOf(e)];
+      if (!a || !b || a === b) return;
+      var r = { id: e.id, a: a, b: b };
+      list.push(r);
+      if (e.type === "work" && a.row && b.row) workRoute(r);
+      else if (!(a.row !== b.row && a.band === b.band && localRoute(r, a.row ? a : b, a.row ? b : a, a.row))) crossRoute(r);
+    });
+
+    // 出入り口の高さ: 入る線を上、出る線を下に。業務の箱は、まっすぐ引ける相手（同じ段の箱）があれば、その高さに合わせる（小さな段を作らない）
+    var ORDER = ["in", "out", "w"];
+    Object.keys(box).forEach(function (id) {
+      var bx = box[id];
+      ["l", "r"].forEach(function (side) {
+        var keys = ORDER.filter(function (k) { return bx.ports[side] && bx.ports[side][k]; }), d = Math.min(MR.tag, (bx.h - 8) / Math.max(1, keys.length));
+        keys.forEach(function (k, i) { bx.py[side + k] = bx.cy + (i - (keys.length - 1) / 2) * d; });
+      });
+    });
+    list.forEach(function (r) {
+      if (!r.snap) return;
+      var want = r.snap[0].want = r.snap[0].want || {};
+      (want[r.snap[1]] = want[r.snap[1]] || []).push(r.snap[2].py[r.snap[3]]);
+    });
+    Object.keys(box).forEach(function (id) {
+      var bx = box[id];
+      if (!bx.want) return;
+      ["l", "r"].forEach(function (side) {
+        var keys = ORDER.filter(function (k) { return bx.py[side + k] !== undefined; }), lo = bx.t + 7, hi = bx.b - 7, set = {}, rows = [];
+        keys.forEach(function (k) { (bx.want[side + k] || []).forEach(function (y) { rows.push({ k: k, y: y }); }); });
+        function free(y, k, gap) { return keys.every(function (o) { return o === k || set[o] === undefined || Math.abs(set[o] - y) >= gap; }); }
+        // まっすぐ引ける相手の高さに合わせられる出入り口から、先に決める
+        keys.forEach(function (k) {
+          var def = bx.py[side + k];
+          var ys = (bx.want[side + k] || []).filter(function (y) { return y >= lo && y <= hi && free(y, k, 10); }).sort(function (p, q) { return Math.abs(p - def) - Math.abs(q - def); });
+          if (ys.length) set[k] = ys[0];
+        });
+        // 残りの出入り口: ほかの出入り口と、ほかの出入り口の相手の高さ（そこを線が横に通る）から、札1つぶんはなす。箱が低くて取れないときは、せばめる
+        keys.forEach(function (k) {
+          if (set[k] !== undefined) return;
+          var def = Math.min(Math.max(bx.py[side + k], lo), hi), up = k === "in" ? -1 : 1;
+          [[MR.tag, MR.tag], [16, 16], [10, 5]].forEach(function (gap) {
+            function ok(y) { return y >= lo && y <= hi && free(y, k, gap[0]) && rows.every(function (o) { return o.k === k || Math.abs(o.y - y) >= gap[1]; }); }
+            for (var step = 0; step <= bx.h && set[k] === undefined; step++) {
+              if (ok(def + up * step)) set[k] = def + up * step;
+              else if (ok(def - up * step)) set[k] = def - up * step;
+            }
+          });
+          if (set[k] === undefined) set[k] = def;
+        });
+        keys.forEach(function (k) { bx.py[side + k] = set[k]; });
+      });
+    });
+
+    // 通り道の中の場所を決める（縦: 列と列のあいだ g の、左の束 L・右の束 R / 横: 段 c の上）
+    var VS = {}, HS = {}, vt = {}, ht = {};
+    function gutBox(g) { return { l: cols[g].x + cols[g].w, r: cols[g + 1].x }; }
+    function chBox(c) { return { t: c ? bands[c - 1].y + bands[c - 1].h : laneGeo.top + LG.head, b: bands[c].y }; }
+    function X(s, rough) {  // rough: 場所を決める前の、おおよその所（通り道のまん中）
+      if (s[0] === "p") return s[2] === "r" ? s[1].r : s[1].l;
+      if (s[0] === "m") return s[1].cx;
+      var gb = gutBox(s[1]), sp = (VS[s[1] + s[2]] || {})[s[3]];
+      if (rough || !sp || sp.t === undefined) return (gb.l + gb.r) / 2;
+      return s[2] === "L" ? gb.l + MR.pad + sp.t * vt[s[1]].sp : gb.r - MR.pad - sp.t * vt[s[1]].sp;
+    }
+    function Y(s, rough) {
+      if (s[0] === "p") return s[1].py[s[2] + s[3]];
+      if (s[0] === "t") return s[1].t;
+      if (s[0] === "b") return s[1].b;
+      var cb = chBox(s[1]), sp = (HS[s[1]] || {})[s[2]];
+      if (rough || !sp || sp.t === undefined) return (cb.t + cb.b) / 2;
+      return cb.b - MR.ch - sp.t * ht[s[1]].sp - (sp.work ? 0 : ht[s[1]].lift);
+    }
+    function span(store, key, net, a, b, work) {
+      if (Math.abs(a - b) < 1) return;
+      var m = store[key] = store[key] || {}, s = m[net] = m[net] || { net: net, box: netBox[net], rank: ORDER.indexOf(net.slice(net.lastIndexOf("|") + 1)), lo: Infinity, hi: -Infinity, work: work };
+      s.lo = Math.min(s.lo, a, b);
+      s.hi = Math.max(s.hi, a, b);
+    }
+    list.forEach(function (r) {
+      for (var i = 0; i + 1 < r.pts.length; i++) {
+        var p = r.pts[i], q = r.pts[i + 1];
+        if (p[0] === q[0] && p[0][0] === "g") span(VS, p[0][1] + p[0][2], p[0][3], Y(p[1], true), Y(q[1], true), r.kind === "work");
+        else if (p[1] === q[1] && p[1][0] === "c") span(HS, p[1][1], p[1][2], X(p[0], true), X(q[0], true), r.kind === "work");
+      }
+    });
+    function vals(m) { return Object.keys(m || {}).map(function (k) { return m[k]; }); }
+    // 重ならないように、場所（何本目か）を分ける。同じ箱の線は、同じ場所にしない
+    function pack(spans, cmp) {
+      var rows = [];
+      spans.sort(cmp).forEach(function (s) {
+        for (var t = 0; s.t === undefined; t++) {
+          var row = rows[t] = rows[t] || [];
+          if (!row.some(function (o) { return o.box === s.box || (s.lo < o.hi + 12 && s.hi > o.lo - 12); })) { row.push(s); s.t = t; }
+        }
+      });
+      return rows.length;
+    }
+    function bandAt(y) { var k = 0; bands.forEach(function (b, i) { if (chBox(i).t <= y) k = i; }); return k; }
+    // 縦: 1つの段の中の線（業務のそばの枝分かれ）を箱の近くに、段をまたぐ長い線をその外に。業務の出る線は、入る線より箱の近く（線が交わらない）
+    function vOrder(p, q) {
+      var lp = bandAt(p.lo) !== bandAt(p.hi) ? 1 : 0, lq = bandAt(q.lo) !== bandAt(q.hi) ? 1 : 0;
+      return lp - lq || (lp ? p.lo - q.lo || p.hi - q.hi : (p.rank === 1 ? 0 : 1) - (q.rank === 1 ? 0 : 1) || p.lo - q.lo);
+    }
+    // 横: 短い線から（仕事の流れは、情報の線より下 = 入る業務の近くにまとめる）
+    function hOrder(p, q) { return (p.hi - p.lo) - (q.hi - q.lo) || p.lo - q.lo; }
+    for (var g = 0; g + 1 < cols.length; g++) {
+      var nL = pack(vals(VS[g + "L"]), vOrder), nR = pack(vals(VS[g + "R"]), vOrder), gw = gutBox(g).r - gutBox(g).l, wantW = MR.pad * 2 + MR.mid + (nL + nR) * MR.sp;
+      vt[g] = { L: nL, R: nR, sp: nL + nR && gw < wantW ? Math.max(2.5, (gw - MR.pad * 2 - 8) / (nL + nR)) : MR.sp };
+      out.need.gut[g] = nL + nR ? wantW : 0;
+      if (nL + nR && wantW > gw + 0.5) out.need.grow = true;
+    }
+    bands.forEach(function (b, c) {
+      // 仕事の流れ（太い線）と情報の線が同じ通り道を通るときは、あいだを少し空ける（情報の線の札が、仕事の線に重ならない）
+      var hs = vals(HS[c]), info = hs.filter(function (s) { return !s.work; }), nW = pack(hs.filter(function (s) { return s.work; }), hOrder), lift = nW && info.length ? MR.lift : 0;
+      var n = nW + pack(info, hOrder), ch = chBox(c).b - chBox(c).t, wantH = MR.ch * 2 + n * MR.sp + lift;
+      info.forEach(function (s) { s.t += nW; });
+      ht[c] = { n: n, lift: lift, sp: n > 1 && ch < wantH ? Math.max(2.5, (ch - MR.ch * 2 - lift) / n) : MR.sp };
+      out.need.gap[c] = n ? wantH : 0;
+      if (n && wantH > ch + 0.5) out.need.grow = true;
+    });
+
+    // 左右の線の束のあいだ（渡し方のアイコンを置く所）
+    function midOf(g) { var gb = gutBox(g), tk = vt[g]; return ((tk.L ? gb.l + MR.pad + (tk.L - 1) * tk.sp : gb.l) + (tk.R ? gb.r - MR.pad - (tk.R - 1) * tk.sp : gb.r)) / 2; }
+    // 線の名前の札を置く所。同じ段の線は、業務でないほうの箱（取り出し元・できるもの・使う人）のそば。ほかの段との線は、業務のそば
+    function labelAt(r, pts) {
+      var n = pts.length;
+      if (r.kind === "work") return null;
+      if (r.kind === "v") return { mode: "mid", x: (pts[0][0] + pts[n - 1][0]) / 2, y: (pts[0][1] + pts[n - 1][1]) / 2 };
+      var E = r.kind === "local" ? r.leaf : r.end, O = E === r.a ? r.b : r.a, pe = E === r.b ? pts[n - 1] : pts[0], pn = E === r.b ? pts[n - 2] : pts[1];
+      // 同じ列: 箱へ曲がる角（箱に重ならないように、少し外へ）。ほかの札に重なるときは、縦の線に沿ってずらす
+      if (r.bus) { var far = E === r.b ? pts[n - 3] : pts[2]; return { mode: "ico", x: pn[0] + (pn[0] < pe[0] ? -5 : 5), y: pn[1], slide: far && far[1] < pn[1] ? -1 : 1, room: far ? Math.abs(far[1] - pn[1]) - 12 : 0 }; }
+      var dir = O.c > E.c ? 1 : -1, gi = dir > 0 ? E.c : E.c - 1;
+      if (Math.abs(O.c - E.c) === 1) return { mode: "ico", x: midOf(gi), y: pe[1], lim: [gutBox(gi).l + 2, gutBox(gi).r - 2] };  // となりの列: 通り道のまん中
+      // はなれた列: 箱のとなりの列の中（横に通る線の上）。入らないときは、相手の側へずらす
+      var yRun = pe[1], best = 0;
+      for (var i = 0; i + 1 < n; i++) if (Math.abs(pts[i][1] - pts[i + 1][1]) < 0.5 && Math.abs(pts[i][0] - pts[i + 1][0]) > best) { best = Math.abs(pts[i][0] - pts[i + 1][0]); yRun = pts[i][1]; }
+      var x0 = dir > 0 ? cols[E.c + 1].x : cols[E.c - 1].x + cols[E.c - 1].w;
+      return { mode: "run", x: x0, y: yRun, dir: dir, room: dir > 0 ? cols[O.c - 1].x + cols[O.c - 1].w - x0 : x0 - cols[O.c + 1].x };
+    }
+    list.forEach(function (r) {
+      var pts = [];
+      r.pts.forEach(function (p) {
+        var x = X(p[0]), y = Y(p[1]), n = pts.length;
+        if (n && Math.abs(pts[n - 1][0] - x) < 0.5 && Math.abs(pts[n - 1][1] - y) < 0.5) return;
+        // まっすぐ続く点は、まとめる
+        if (n > 1 && ((Math.abs(pts[n - 2][0] - pts[n - 1][0]) < 0.5 && Math.abs(pts[n - 1][0] - x) < 0.5) || (Math.abs(pts[n - 2][1] - pts[n - 1][1]) < 0.5 && Math.abs(pts[n - 1][1] - y) < 0.5))) pts.pop();
+        pts.push([x, y]);
+      });
+      // 3px までの小さな段は、まっすぐにする
+      for (var j = 1; j + 2 < pts.length; j++) {
+        if (Math.abs(pts[j][0] - pts[j + 1][0]) < 0.5 && Math.abs(pts[j][1] - pts[j + 1][1]) <= 3 && Math.abs(pts[j - 1][1] - pts[j][1]) < 0.5 && Math.abs(pts[j + 2][1] - pts[j + 1][1]) < 0.5) { pts.splice(j, 2); j--; }
+      }
+      var n = pts.length;
+      if (n < 2) return;
+      var lab = labelAt(r, pts), e1 = pts[n - 2], e2 = pts[n - 1], len = Math.hypot(e2[0] - e1[0], e2[1] - e1[1]) || 1, best = -1, mx = 0, my = 0;
+      pts[n - 1] = [e2[0] - (e2[0] - e1[0]) / len * TIP_GAP, e2[1] - (e2[1] - e1[1]) / len * TIP_GAP];  // 矢印の先は、ふちの少し手前で止める
+      for (var i = 0; i + 1 < n; i++) {
+        var seg = Math.abs(pts[i + 1][0] - pts[i][0]) + Math.abs(pts[i + 1][1] - pts[i][1]);
+        if (seg > best) { best = seg; mx = (pts[i][0] + pts[i + 1][0]) / 2; my = (pts[i][1] + pts[i + 1][1]) / 2; }
+      }
+      out.routes[r.id] = { d: roundPath(pts, 8), mx: mx, my: my, ends: [pts[0][0], pts[0][1], pts[n - 1][0], pts[n - 1][1]], lab: lab };
+    });
+    return out;
+  }
+  // 業務マップの線の名前の札: その線だけが通る所に置く。入らないときは渡し方のアイコンだけにし（文は、ポインターを置くと出る）、ほかの札に重なるときは線に沿ってずらす。
+  // 同じ出入り口へまとまって入る線の札が同じ所に出るときは、1つにまとめる（同じ名前は1つ。アイコンだけの札は、渡し方のアイコンを並べる）
+  function mapLabel(e, at, lab, layer, pills) {
+    var mr = edgeMethodRow(e), glyph = mr ? iconGlyph(mr.icon) : "", gc = e.method_guess ? "fe-edge-guess" : "";
+    var spot = [at.mode, Math.round(at.x), Math.round(at.y)].join("|");
+    var same = pills.filter(function (o) { return o.spot === spot && (at.mode === "ico" || o.labs.indexOf(lab) >= 0); })[0];
+    function boxOf(o) {
+      var bb = o.text.getBBox(), w = bb.width + 8, h = bb.height + 2;
+      o.text.setAttribute("x", o.cx);
+      o.text.setAttribute("y", o.cy - (bb.y - (+o.text.getAttribute("y") || 0) + bb.height / 2));
+      o.rect.setAttribute("x", o.cx - w / 2); o.rect.setAttribute("y", o.cy - h / 2); o.rect.setAttribute("width", w); o.rect.setAttribute("height", h);
+      o.l = o.cx - w / 2; o.r = o.cx + w / 2; o.t = o.cy - h / 2; o.b = o.cy + h / 2;
+    }
+    if (same) {
+      if (same.labs.indexOf(lab) >= 0) return;
+      same.labs.push(lab);
+      same.title.textContent = same.labs.join("\n");
+      if (glyph && same.glyphs.indexOf(glyph) < 0) { same.glyphs.push(glyph); tspan(same.text, { dx: 3, "class": ("fe-edge-icon " + gc).trim() }, glyph); boxOf(same); }
+      return;
+    }
+    var pill = layer.appendChild(svgEl("g", { "class": "fe-edge-pill" })), rect = pill.appendChild(svgEl("rect", { rx: 7 })), t = pill.appendChild(svgEl("text", { x: 0, y: 0, "class": "fe-edge-label", "text-anchor": "middle" }));
+    var o = { spot: spot, labs: [lab], glyphs: glyph ? [glyph] : [], text: t, rect: rect, title: pill.appendChild(svgEl("title")), cx: at.x, cy: at.y };
+    o.title.textContent = lab;
+    // full: 受け取るもの＋渡し方のアイコン / name: アイコン＋渡し方 / icon: アイコンだけ
+    function fill(mode) {
+      while (t.firstChild) t.removeChild(t.firstChild);
+      if (!mr) { var cut = mode === "icon" ? 4 : 9; t.textContent = lab.length > cut ? lab.slice(0, cut - 1) + "…" : lab; return; }
+      var name = mr.label.replace(/（[^）]*）$/, "");
+      if (mode === "full") { tspan(t, {}, (e.note.length > 10 ? e.note.slice(0, 9) + "…" : e.note) + " "); if (glyph) name = ""; }
+      if (glyph) tspan(t, { "class": ("fe-edge-icon " + gc).trim() }, glyph);
+      if (name && (!glyph || mode !== "icon")) tspan(t, glyph ? { dx: 2, "class": gc } : { "class": gc }, name);
+    }
+    var modes = at.mode === "run" ? (e.note ? ["full", "name", "icon"] : ["name", "icon"]) : at.mode === "mid" ? ["name"] : ["icon"], bb = null, w = 0, h = 0, k;
+    function hits(x, y) { return pills.some(function (q) { return x - w / 2 < q.r + 2 && x + w / 2 > q.l - 2 && y - h / 2 < q.b && y + h / 2 > q.t; }); }
+    for (var i = 0; i < modes.length; i++) {
+      fill(modes[i]);
+      try { bb = t.getBBox(); } catch (err) { bb = null; }  // 図が出ていないあいだは、札の大きさを測れない
+      if (!bb) break;
+      w = bb.width + 8;
+      h = bb.height + 2;
+      o.cx = at.x;
+      o.cy = at.y;
+      if (at.mode !== "run") {
+        // 縦の線の角（slide）は線に沿って、ほかは横へずらす（lim: はみ出せない範囲）
+        var spots = [[at.x, at.y]];
+        for (k = 1; k <= 4; k++) {
+          var dx = (k % 2 ? -1 : 1) * Math.ceil(k / 2) * (w + 4);
+          if (at.slide) { if (k * (h + 3) <= at.room) spots.push([at.x, at.y + at.slide * k * (h + 3)]); }
+          else if (!at.lim || (at.x + dx - w / 2 >= at.lim[0] && at.x + dx + w / 2 <= at.lim[1])) spots.push([at.x + dx, at.y]);
+        }
+        var best = spots.filter(function (q) { return !hits(q[0], q[1]); })[0] || spots[0];
+        o.cx = best[0];
+        o.cy = best[1];
+        break;
+      }
+      var last = i === modes.length - 1;
+      if (w + 12 > at.room && !last) continue;
+      // 横に通る線の上を、箱のそばから相手のほうへずらしていく
+      o.cx = at.x + at.dir * (6 + w / 2);
+      for (k = 1; hits(o.cx, o.cy) && 6 + w + k * (w + 4) <= at.room; k++) o.cx += at.dir * (w + 4);
+      if (!hits(o.cx, o.cy) || last) break;
+    }
+    if (!bb) { layer.removeChild(pill); return; }
+    boxOf(o);
+    pills.push(o);
   }
 
   applyView();
@@ -18227,7 +18569,10 @@ document.addEventListener("DOMContentLoaded", function () {
       markEdges: function (ids, cls) {
         edgeMarks = {};
         (ids || []).forEach(function (id) { edgeMarks[id] = cls; });
-        els.edges.querySelectorAll(".fe-edge-group").forEach(function (g) { g.setAttribute("class", edgeClass(g.getAttribute("data-id"))); });
+        els.edges.querySelectorAll(".fe-edge-group").forEach(function (g) {
+          g.setAttribute("class", edgeClass(g.getAttribute("data-id")));
+          if (edgeMarks[g.getAttribute("data-id")]) els.edges.appendChild(g);  // 印の付いた線を上に（同じ通り道に重なっている、ほかの線の下に隠れないように）
+        });
       },
       fitted: function () { return mapFitted; }
     };
