@@ -603,11 +603,18 @@ class Setting(db.Model):
 
     @staticmethod
     def get(key, default=""):
-        row = db.session.get(Setting, key)
+        # 読んだ設定の行は、リクエストのあいだ手元に置く（session はどこからも使われていない行を忘れるので、業務マップを描くと、語彙の設定を何千回も DB に読みに行っていた）。
+        # まだない設定も「ない」と覚え、読みに行かない
+        seen = g.setdefault("settings_rows", {}) if has_app_context() else {}
+        if key in seen and seen[key] is None:
+            return default
+        row = seen[key] = db.session.get(Setting, key)
         return row.value if row and row.value is not None else default
 
     @staticmethod
     def set(key, value):
+        if has_app_context():
+            g.get("settings_rows", {}).pop(key, None)
         row = db.session.get(Setting, key)
         if row is None:
             row = Setting(key=key, value=value)
@@ -8204,7 +8211,7 @@ def seed_masters():
         changed = True
     for key, value in DEFAULT_SETTINGS.items():
         if db.session.get(Setting, key) is None:
-            db.session.add(Setting(key=key, value=value))
+            Setting.set(key, value)  # 同じリクエストの中で「ない」と覚えた設定も、読めるようにする
             changed = True
     sub = db.session.get(Setting, "project_subtitle")
     if sub is not None and sub.value in OLD_SUBTITLES:  # 前の既定のままなら、いまの既定に（管理で変えたものはそのまま）
