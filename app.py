@@ -4745,11 +4745,12 @@ def graph_lanes(g, d, own_wp="", me="", wp_keys=None):
     return lanes
 
 
-def steps_graph(d, at=None, own_wp="", me="", wp_keys=None):
+def steps_graph(d, at=None, own_wp="", me="", wp_keys=None, main=None):
     """聞き取りの流れ図を、図の上で手直しする部品（業務マップの編集と同じ部品）に渡す形にする。
     置き場所の箱と枠の両方があるときは、箱を枠の中に入れる（同じ置き場所を2つ描かない）。
     at: 箱の id／線の (from, to) → その箱・線が出てくる手順の数（育つ様子を1つずつ出すため）。
-    own_wp・me: 本人の Gr と、本人の手順の箱の「だれが」（スイムレーンの列分けに使う）。wp_keys: 列の並びを業務マップと同じにするための、Gr・役割の名前 → 列の key"""
+    own_wp・me: 本人の Gr と、本人の手順の箱の「だれが」（スイムレーンの列分けに使う）。wp_keys: 列の並びを業務マップと同じにするための、Gr・役割の名前 → 列の key。
+    main: 手順のない業務の流れ図で、本人の手順1つとして出す箱（業務の箱）の id"""
     at = at or {}
     g = d.to_graph()
     alias = d.frame_alias()
@@ -4757,7 +4758,7 @@ def steps_graph(d, at=None, own_wp="", me="", wp_keys=None):
         if n["id"] in alias:
             n["group"], n["group_title"] = alias[n["id"]], d.subgraphs.get(alias[n["id"]])
         m = _STEP_ID_RX.fullmatch(n["id"])
-        n["step"] = int(m.group(1)) if m else 0
+        n["step"] = int(m.group(1)) if m else (1 if n["id"] == main else 0)
         n["at"] = at.get(n["id"], 0)
         n["ghost"] = bool(d.nodes[n["id"]].get("ghost"))  # 名前のない「渡すもの」の箱（依頼・連絡など）。スイムレーンでは箱を出さず、手順から相手へじかに線を引く
     for e in g["edges"]:
@@ -4766,6 +4767,28 @@ def steps_graph(d, at=None, own_wp="", me="", wp_keys=None):
     g["frames"] = {key: {"title": d.subgraphs.get(key) or "", "icon": icon or ""} for key, icon in d.places.items() if key in used}
     g["lanes"] = graph_lanes(g, d, own_wp, me, wp_keys)
     return g
+
+
+def case_lane_graph(t, d, names=True):
+    """案件詳細の「この業務の流れ」を、聞き取りの流れ図と同じスイムレーン（手順1つが1段。本人の列の見出しは Gr・役割）で出す形にする（見るだけ）。
+    d: build_task_flow の図。names=False（登録者の氏名を出さない設定の案件進捗）のときは、箱・線・列の見出しの人の名前も伏せる"""
+    if d is None or d.empty:
+        return None
+    g = steps_graph(d, None, _own_wp(t), task_doer(t, with_name=names), lane_wp_keys(), main=None if t.steps else f"t{t.id}")
+    if not names:
+        for n in g["nodes"]:
+            n["text"], n["who"] = mask_person_names(n.get("text") or ""), _mask_lines(n.get("who"))
+        for e in g["edges"]:
+            e["label"], e["note"] = mask_person_names(e.get("label") or ""), mask_person_names(e.get("note") or "")
+        for row in g["lanes"]:
+            row["title"], row["sub"] = mask_person_names(row.get("title") or ""), mask_person_names(row.get("sub") or "")
+    return g
+
+
+def case_kinds(public=False):
+    """スイムレーンの図（flowedit.js）が箱の形・アイコンを決めるのに使う設定。利用者に見せる図には、編集・管理の案内（！の説明など）を入れない"""
+    kinds = editor_config()
+    return _script_json(dict(kinds, tips=dict.fromkeys(kinds["tips"], ""), classify_url="") if public else kinds)
 
 
 MAP_LANE_PEOPLE_MAX = 6  # 業務マップのスイムレーンで、Gr・役割の列のほかに出す人・部署の列の上限（多いときは、線の少ないものを「そのほか」にまとめる）
@@ -10468,7 +10491,9 @@ def detail(task_id):
     names = set(task.ai_related_list)
     related_by_ai = Task.query.filter(Task.name.in_(list(names)), Task.id != task.id).all() if names else []
     with show_names():
-        task_flow, task_legend = flow_view(build_task_flow(task))
+        flow = build_task_flow(task)
+        task_flow, task_legend = flow_view(flow)
+        lane_graph = case_lane_graph(task, flow)
     return render_template(
         "cases/detail.html",
         task=task,
@@ -10476,6 +10501,8 @@ def detail(task_id):
         related_by_ai=related_by_ai,
         task_flow=task_flow,
         task_legend=task_legend,
+        lane_graph=lane_graph,
+        kinds_json=case_kinds() if lane_graph else "",
     )
 
 _NAME_ITEM_SEP_RX = re.compile(r"([、，,\n]+)")
@@ -12065,7 +12092,9 @@ def task_detail(task_id):
         for n in flow.nodes.values():
             n["text"] = mask_person_names(n["text"])
     task_flow, task_legend = flow_view(flow)
-    return render_template("board/detail.html", task=task, task_flow=task_flow, task_legend=task_legend, show_names=names, plan=start_plan().get(task.id))
+    lane_graph = case_lane_graph(task, flow, names)
+    return render_template("board/detail.html", task=task, task_flow=task_flow, task_legend=task_legend, show_names=names, plan=start_plan().get(task.id),
+                           lane_graph=lane_graph, kinds_json=case_kinds(public=True) if lane_graph else "")
 
 def board_shows_names():
     return Setting.get("board_show_names", "1") != "0"
@@ -13542,7 +13571,7 @@ document.addEventListener("click", function (e) {
 ''',
     'board/detail.html': r'''{% extends "base.html" %}
 {% from "ui/_macros.html" import crumbs %}
-{% from "flow/_macros.html" import zoom_toolbar, flow_canvas %}
+{% from "flow/_macros.html" import zoom_toolbar, flow_canvas, fe_stage with context %}
 {% from "board/_macros.html" import stepper with context %}
 {# 登録者の氏名を出さない設定のときは、文の中の人の名前も伏せる #}
 {% macro tx(v) %}{{ C.board_text(v, show_names) }}{% endmacro %}
@@ -13602,9 +13631,18 @@ document.addEventListener("click", function (e) {
           <h5 class="mb-1">この業務の流れ</h5>
           {{ task_legend|safe }}
         </div>
-        {{ zoom_toolbar('task') }}
+        <div class="d-flex flex-wrap justify-content-end align-items-center gap-1">
+          {% if lane_graph %}<button type="button" class="btn btn-sm btn-outline-secondary bm-lane-btn active" id="cf-lane" aria-pressed="true" title="人・部署ごとの列（スイムレーン）に並べる。もう一度押すと、いままでの図に戻す"><i class="bi bi-layout-three-columns"></i> レーン</button>
+          <div class="btn-group btn-group-sm cf-lane-tools" role="group" aria-label="表示操作">
+            <button type="button" class="btn btn-outline-secondary" id="fe-zoom-out" title="縮小">－</button>
+            <button type="button" class="btn btn-outline-secondary" id="fe-zoom-label" title="画面の幅に合わせる">100%</button>
+            <button type="button" class="btn btn-outline-secondary" id="fe-zoom-in" title="拡大">＋</button>
+          </div>{% endif %}
+          <span class="cf-net-tools{{ ' d-none' if lane_graph else '' }}">{{ zoom_toolbar('task') }}</span>
+        </div>
       </div>
-      {{ flow_canvas('task', task_flow) }}
+      {% if lane_graph %}<div id="fe-app" class="bm-lanes" data-host="view" data-lane-order="{{ settings.get('lane_order') or '[]' }}">{{ fe_stage(intake=True) }}</div>{% endif %}
+      <div id="cf-net"{% if lane_graph %} class="d-none"{% endif %}>{{ flow_canvas('task', task_flow) }}</div>
     </div></div>
   </div>
 </div>
@@ -13612,6 +13650,10 @@ document.addEventListener("click", function (e) {
 {% block scripts %}
 <script src="{{ C.MERMAID_JS }}"></script>
 <script src="{{ url_for('static', filename='flows.js') }}"></script>
+{% if lane_graph %}<script type="application/json" id="fe-kinds">{{ kinds_json|safe }}</script>
+<script type="application/json" id="cf-lane-graph">{{ lane_graph|tojson }}</script>
+<script src="{{ url_for('static', filename='flowedit.js') }}"></script>
+<script src="{{ url_for('static', filename='caseflow.js') }}"></script>{% endif %}
 {% endblock %}
 ''',
     'board/index.html': r'''{% extends "base.html" %}
@@ -13689,7 +13731,7 @@ document.addEventListener("click", function (e) {
 ''',
     'cases/detail.html': r'''{% extends "base.html" %}
 {% from "ui/_macros.html" import crumbs %}
-{% from "flow/_macros.html" import zoom_toolbar, flow_canvas %}
+{% from "flow/_macros.html" import zoom_toolbar, flow_canvas, fe_stage with context %}
 {% from "board/_macros.html" import stepper with context %}
 {% block title %}{{ task.name }}{% endblock %}
 {% block content %}
@@ -13750,9 +13792,18 @@ document.addEventListener("click", function (e) {
           <p class="small text-muted mb-0"><a href="{{ url_for('bizmap.index', workplace_id=task.workplace_id) }}">Gr・役割全体の流れ図</a></p>
           {{ task_legend|safe }}
         </div>
-        {{ zoom_toolbar('task') }}
+        <div class="d-flex flex-wrap justify-content-end align-items-center gap-1">
+          {% if lane_graph %}<button type="button" class="btn btn-sm btn-outline-secondary bm-lane-btn active" id="cf-lane" aria-pressed="true" title="人・部署ごとの列（スイムレーン）に並べる。もう一度押すと、いままでの図に戻す"><i class="bi bi-layout-three-columns"></i> レーン</button>
+          <div class="btn-group btn-group-sm cf-lane-tools" role="group" aria-label="表示操作">
+            <button type="button" class="btn btn-outline-secondary" id="fe-zoom-out" title="縮小">－</button>
+            <button type="button" class="btn btn-outline-secondary" id="fe-zoom-label" title="画面の幅に合わせる">100%</button>
+            <button type="button" class="btn btn-outline-secondary" id="fe-zoom-in" title="拡大">＋</button>
+          </div>{% endif %}
+          <span class="cf-net-tools{{ ' d-none' if lane_graph else '' }}">{{ zoom_toolbar('task') }}</span>
+        </div>
       </div>
-      {{ flow_canvas('task', task_flow) }}
+      {% if lane_graph %}<div id="fe-app" class="bm-lanes" data-host="view" data-lane-order="{{ settings.get('lane_order') or '[]' }}">{{ fe_stage(intake=True) }}</div>{% endif %}
+      <div id="cf-net"{% if lane_graph %} class="d-none"{% endif %}>{{ flow_canvas('task', task_flow) }}</div>
     </div></div>
 
     <div class="card mb-3"><div class="card-body">
@@ -13994,6 +14045,10 @@ document.addEventListener("click", function (e) {
 {% block scripts %}
 <script src="{{ C.MERMAID_JS }}"></script>
 <script src="{{ url_for('static', filename='flows.js') }}"></script>
+{% if lane_graph %}<script type="application/json" id="fe-kinds">{{ kinds_json|safe }}</script>
+<script type="application/json" id="cf-lane-graph">{{ lane_graph|tojson }}</script>
+<script src="{{ url_for('static', filename='flowedit.js') }}"></script>
+<script src="{{ url_for('static', filename='caseflow.js') }}"></script>{% endif %}
 {% endblock %}
 ''',
     'cases/index.html': r'''{% extends "base.html" %}
@@ -16097,10 +16152,13 @@ document.addEventListener("DOMContentLoaded", function () {
   if (!app) return;
   // 聞き取りの画面に載せたとき（HOSTED）: 図は画面（host）から受け取り、直した内容は host に知らせる（保存・履歴・凡例は持たない）
   // 業務マップの閲覧に載せたとき（MAPVIEW）: 聞き取りと同じスイムレーンで出すだけ（箱も線も直さない。業務の箱を押したら host に知らせる）
-  var MAPVIEW = app.dataset.host === "map";
+  // 案件詳細の「この業務の流れ」に載せたとき（data-host="view"）: 聞き取りの流れ図と同じスイムレーン（手順1つが1段）で出すだけ。MAPVIEW は、見るだけの図（業務マップの閲覧と、案件詳細）
+  var VIEWONLY = app.dataset.host === "view";
+  var MAPVIEW = app.dataset.host === "map" || VIEWONLY;
   var HOSTED = app.dataset.host === "intake" || MAPVIEW, host = null, revealUpto = Infinity;
-  // 業務マップの図（閲覧と編集画面。HOSTED でないのは、業務マップの編集画面だけ）: スイムレーンは Gr・役割ごとの列で、業務1つが1段。線は直角の通り道に通す（聞き取りの流れ図は、手順1つが1段）
-  var MAPSTYLE = MAPVIEW || !HOSTED;
+  // 業務マップの図（閲覧と編集画面。HOSTED でないのは、業務マップの編集画面だけ）: スイムレーンは Gr・役割ごとの列で、業務1つが1段。線は直角の通り道に通す（聞き取りの流れ図・案件詳細は、手順1つが1段）
+  var MAPSTYLE = app.dataset.host === "map" || !HOSTED;
+  var ROUTED = MAPSTYLE || VIEWONLY;  // 線を直角の通り道に通す図（業務マップの図と、案件詳細）
 
   var cfg = {
     kind: app.dataset.kind,
@@ -16544,7 +16602,7 @@ document.addEventListener("DOMContentLoaded", function () {
     els.edges.innerHTML = "";
     drawnEnds = {};
     var topLayer = document.getElementById("fe-top"), lanes = laneMode() && !!laneGeo, merged = lanes ? laneMerged() : null, rects = lanes ? laneRects() : null, seq = 0;
-    var routes = lanes && MAPSTYLE ? mapPlan().routes : null, pills = [];  // 業務マップ: 線は、列と列のあいだ・段と段のあいだの通り道に通す
+    var routes = lanes && ROUTED ? mapPlan().routes : null, pills = [];  // 業務マップ: 線は、列と列のあいだ・段と段のあいだの通り道に通す
     if (topLayer) topLayer.innerHTML = "";
     // 印（点滅）の付いた線は、あとに描く（同じ通り道に重なっている、ほかの線の下に隠れないように）
     G.edges.slice().sort(function (p, q) { return (edgeMarks[p.id] ? 1 : 0) - (edgeMarks[q.id] ? 1 : 0); }).forEach(function (e) {
@@ -16577,7 +16635,7 @@ document.addEventListener("DOMContentLoaded", function () {
           var before = lanes ? "" : lab.slice(0, lab.length - mr.label.length), name = lanes ? mr.label.replace(/（[^）]*）$/, "") : mr.label;
           // 業務マップの閲覧: 受け取るもの（線のメモ）は、ほかの箱からは分からないので、短くして書く（渡し方はアイコンだけ。全部の文は、札にポインターを置くと出る）。
           // となりの列を結ぶ短い線は、札が箱にかぶるので、渡し方だけにする
-          if (MAPVIEW && e.note && Math.hypot(c.ends[2] - c.ends[0], c.ends[3] - c.ends[1]) >= MAP_NOTE_SPAN) { before = (e.note.length > 10 ? e.note.slice(0, 9) + "…" : e.note) + " "; name = glyph ? "" : name; }
+          if (MAPSTYLE && e.note && Math.hypot(c.ends[2] - c.ends[0], c.ends[3] - c.ends[1]) >= MAP_NOTE_SPAN) { before = (e.note.length > 10 ? e.note.slice(0, 9) + "…" : e.note) + " "; name = glyph ? "" : name; }
           if (before) tspan(t, {}, before);
           if (glyph) tspan(t, { "class": ("fe-edge-icon " + gc).trim() }, glyph);
           tspan(t, glyph ? { dx: 2, "class": gc } : { "class": gc }, name);
@@ -18123,8 +18181,8 @@ document.addEventListener("DOMContentLoaded", function () {
   }
   function laneLayout() {
     lanePlace(null);
-    if (MAPSTYLE) {
-      // 業務マップ: 線の通り道（列と列のあいだ・段と段のあいだ）を、通す線の数に合わせて広げてから、置き直す
+    if (ROUTED) {
+      // 業務マップ・案件詳細: 線の通り道（列と列のあいだ・段と段のあいだ）を、通す線の数に合わせて広げてから、置き直す
       var need = mapPlan().need;
       if (need.grow) lanePlace(need);
     }
@@ -18136,7 +18194,7 @@ document.addEventListener("DOMContentLoaded", function () {
   function lanePlace(wide) {
     if (!wide) laneAlias = {};
     var lanes = wide ? laneGeo.cols.map(function (c) { return c.lane; }) : laneList(), at = {}, room = hostRoom();
-    function gutW(i) { return Math.max(LG.gut, (wide && wide.gut[i]) || 0); }
+    function gutW(i) { return Math.max(VIEWONLY && !i && lanes[0] && lanes[0].key === "things" ? LG.gut + 24 : LG.gut, (wide && wide.gut[i]) || 0); }
     function gapH(i) { return Math.max(LG.gap, (wide && wide.gap[i]) || 0); }
     function total(t) { return lanes.reduce(function (s, l, i) { var w = LANE_W[l.kind] || LANE_W.people; return s + w[0] + (w[1] - w[0]) * t + (i ? gutW(i - 1) : 0); }, 0) + (LG.side + LG.edge) * 2; }
     if (!wide) {
@@ -18733,6 +18791,44 @@ document.addEventListener("DOMContentLoaded", function () {
   }
   laneButton();
   load();
+})();
+''',
+    'caseflow.js': r'''// 案件詳細の「この業務の流れ」: スイムレーン（聞き取りの流れ図と同じ部品 flowedit.js。見るだけ）と、いままでの図（Mermaid）を「レーン」で切り替える
+(function () {
+  var app = document.getElementById("fe-app"), btn = document.getElementById("cf-lane"), net = document.getElementById("cf-net");
+  var graph = null;
+  try { graph = JSON.parse((document.getElementById("cf-lane-graph") || {}).textContent || "null"); } catch (e) { graph = null; }
+  if (!app || !btn || !net || !window.FlowEdit || !graph || !graph.nodes || !graph.nodes.length) return;
+  var KEY = "case-flow-lanes", on = true, drawn = false;  // 選んだほうを、このブラウザーに覚える
+  try { on = localStorage.getItem(KEY) !== "0"; } catch (e) { on = true; }
+  window.FlowEdit.host({ nodeClick: function () {}, moved: function () {}, changed: function () {}, dragged: function () {}, arranged: function () {} });
+  function set(v) {
+    on = !!v;
+    app.classList.toggle("d-none", !on);
+    net.classList.toggle("d-none", on);
+    document.querySelectorAll(".cf-lane-tools").forEach(function (el) { el.classList.toggle("d-none", !on); });
+    document.querySelectorAll(".cf-net-tools").forEach(function (el) { el.classList.toggle("d-none", on); });
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+    if (on) {
+      if (drawn) window.FlowEdit.layout();
+      else { drawn = true; window.FlowEdit.set(graph); }
+    } else if (window.FlowView) {
+      window.FlowView.show("task");
+    }
+  }
+  btn.addEventListener("click", function () {
+    set(!on);
+    try { localStorage.setItem(KEY, on ? "1" : "0"); } catch (e) { /* 覚えられなくても切り替えられる */ }
+  });
+  // 画面の幅が変わったら、幅に合わせたままの図を並べ直す（字の形が読み込まれたあとも）
+  var relay = 0;
+  window.addEventListener("resize", function () {
+    if (!on || relay) return;
+    relay = requestAnimationFrame(function () { relay = 0; if (on && window.FlowEdit.fitted()) window.FlowEdit.layout(); });
+  });
+  if (document.fonts && document.fonts.status !== "loaded" && document.fonts.ready) document.fonts.ready.then(function () { if (on && window.FlowEdit.fitted()) window.FlowEdit.layout(); });
+  set(on);
 })();
 ''',
     'bizmap.js': r'''// 業務マップ: 箱を押すと、画面を移らずにサイドバーへ業務の中身を出す（図を見ながら見比べる）。ユーザーIDを入れると、その人の業務の箱を点滅させる。
