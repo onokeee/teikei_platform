@@ -16507,11 +16507,30 @@ document.addEventListener("DOMContentLoaded", function () {
     return b;
   }
 
+  // sizeMemo: 線を描いているあいだだけ、箱の大きさを覚えておく（線や札を足したあとに箱を測ると、そのたびに画面の配置を計算し直すので、はじめにまとめて測る）
+  var sizeMemo = null;
   function bounds(id) {
-    var n = nodeById(id), el = nodeEl(id);
-    if (!n || !el) return null;
-    var w = el.offsetWidth, h = el.offsetHeight;
+    var n = nodeById(id), sz = sizeMemo && sizeMemo[id];
+    if (!n) return null;
+    if (!sz) {
+      var el = nodeEl(id);
+      if (!el) return null;
+      sz = { w: el.offsetWidth, h: el.offsetHeight };
+      if (sizeMemo) sizeMemo[id] = sz;
+    }
+    var w = sz.w, h = sz.h;
     return { cx: n.x + w / 2, cy: n.y + h / 2, rx: w / 2, ry: h / 2, w: w, h: h, doc: shapeOf(n) === "doc" };
+  }
+  // 札の文字の大きさ（text の x・y からのずれと幅・高さ）。同じ中身の札は測り直さない（線を描くたびに測ると、そのたびに画面の配置を計算し直して遅い）
+  var textBoxes = {};
+  if (document.fonts && document.fonts.addEventListener) document.fonts.addEventListener("loadingdone", function () { textBoxes = {}; });  // 字の形（日本語の字・アイコンの字）を読み込んだら、測り直す
+  function textBox(t) {
+    var key = (window.devicePixelRatio || 1) + "|" + t.getAttribute("class") + "|" + t.innerHTML, hit = textBoxes[key], bb;  // 字の大きさは画面の倍率で少し変わる
+    if (hit) return hit;
+    try { bb = t.getBBox(); } catch (err) { return null; }  // 図が出ていないあいだは、札の大きさを測れない
+    hit = { x: bb.x - (+t.getAttribute("x") || 0), y: bb.y - (+t.getAttribute("y") || 0), width: bb.width, height: bb.height };
+    if (bb.width && (!document.fonts || document.fonts.status === "loaded")) textBoxes[key] = hit;  // 字の形（アイコンの字）を読み込む前の大きさは覚えない
+    return hit;
   }
   function pointBox(pt) { return { cx: pt.x, cy: pt.y, rx: 0, ry: 0 }; }  // 引いている途中の線の先（ポインター）
 
@@ -16597,6 +16616,15 @@ document.addEventListener("DOMContentLoaded", function () {
   var edgeMarks = {};  // 線の id → 付ける印（class）。業務マップの閲覧で、押した業務の流れを点滅させる（描き直しても残す）
   function edgeClass(id) { return "fe-edge-group" + (id === selectedEdge ? " fe-edge-selected" : "") + (edgeMarks[id] ? " " + edgeMarks[id] : ""); }  // 線の g の class（選んだ線と、付けた印）
   function drawEdges() {
+    sizeMemo = {};
+    try {
+      G.nodes.forEach(function (n) { bounds(n.id); });  // 箱の大きさを、線を描く前にまとめて測る
+      drawEdgesNow();
+    } finally {
+      sizeMemo = null;
+    }
+  }
+  function drawEdgesNow() {
     drawLanes();
     drawFrames();
     els.edges.innerHTML = "";
@@ -16648,10 +16676,8 @@ document.addEventListener("DOMContentLoaded", function () {
           topLayer.appendChild(pill);
           pill.appendChild(t);
           if (MAPVIEW) pill.appendChild(svgEl("title")).textContent = lab;
-          try {
-            var bb = t.getBBox();
-            pill.insertBefore(svgEl("rect", { x: bb.x - 4, y: bb.y - 1, width: bb.width + 8, height: bb.height + 2, rx: 7 }), t);
-          } catch (err) { /* 図が出ていないあいだは、札の大きさを測れない */ }
+          var bb = textBox(t);
+          if (bb) pill.insertBefore(svgEl("rect", { x: lx + bb.x - 4, y: ly + bb.y - 1, width: bb.width + 8, height: bb.height + 2, rx: 7 }), t);
         } else {
           g.appendChild(t);
         }
@@ -18698,9 +18724,9 @@ document.addEventListener("DOMContentLoaded", function () {
     var spot = [at.mode, Math.round(at.x), Math.round(at.y)].join("|");
     var same = pills.filter(function (o) { return o.spot === spot && (at.mode === "ico" || o.labs.indexOf(lab) >= 0); })[0];
     function boxOf(o) {
-      var bb = o.text.getBBox(), w = bb.width + 8, h = bb.height + 2;
+      var bb = textBox(o.text) || { y: 0, width: 0, height: 0 }, w = bb.width + 8, h = bb.height + 2;
       o.text.setAttribute("x", o.cx);
-      o.text.setAttribute("y", o.cy - (bb.y - (+o.text.getAttribute("y") || 0) + bb.height / 2));
+      o.text.setAttribute("y", o.cy - (bb.y + bb.height / 2));
       o.rect.setAttribute("x", o.cx - w / 2); o.rect.setAttribute("y", o.cy - h / 2); o.rect.setAttribute("width", w); o.rect.setAttribute("height", h);
       o.l = o.cx - w / 2; o.r = o.cx + w / 2; o.t = o.cy - h / 2; o.b = o.cy + h / 2;
     }
@@ -18728,7 +18754,7 @@ document.addEventListener("DOMContentLoaded", function () {
     function hits(x, y) { return pills.some(function (q) { return x - w / 2 < q.r + 2 && x + w / 2 > q.l - 2 && y - h / 2 < q.b && y + h / 2 > q.t; }); }
     for (var i = 0; i < modes.length; i++) {
       fill(modes[i]);
-      try { bb = t.getBBox(); } catch (err) { bb = null; }  // 図が出ていないあいだは、札の大きさを測れない
+      bb = textBox(t);  // 図が出ていないあいだは、札の大きさを測れない（null）
       if (!bb) break;
       w = bb.width + 8;
       h = bb.height + 2;
