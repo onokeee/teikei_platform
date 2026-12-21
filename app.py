@@ -4678,6 +4678,9 @@ class FlowEditRefused(Exception):
     """流れ図の上の手直しを、手順に書けなかった（理由を画面に出す）"""
 
 
+MERGE_GIVE_TAKE = "受け取り元の箱と、渡す相手の箱は、まとめられません（同じ人・部署にするときは、箱をその人・部署の列へ動かしてください）"
+
+
 _STEP_NO_RX = re.compile(r"^(?:[①-⑳]|\(\d+\))\s*")
 _STEP_ID_RX = re.compile(r"st(\d+)")
 _NEW_STEP = {"action": "", "who": "", "system": "", "input": "", "output": "", "to": "", "how": "", "use": "", "how_from": ""}
@@ -5204,6 +5207,115 @@ def flow_edit(steps, vsteps, ops, d, limit=20, renamed=None):
         moved_to.extend(hit)
         notes.append(said or (lambda: f"{name(hit[0])}の渡す相手を、{who}にしました"))
 
+    def real_name(i):
+        """箱の、手順に書いてある名前（図の名前は人の名前を伏せていることがあるので、手順の項目から取る）"""
+        n = d.nodes[i]
+        seen_as = n.get("who") or n["text"] if n["type"] == "work" else n["text"]
+        same = lambda v: bool(v) and normalize_text(v) == normalize_text(seen_as)
+        for (a, b), its in d.origins.items():
+            if i not in (a, b):
+                continue
+            for no, field, idx in its:
+                x, v = orig.get(no), shown.get(no)
+                if x is None or v is None:
+                    continue
+                if field == "receive" and n["type"] != "work":
+                    rows, vrows = step_receives(x), step_receives(v)
+                    part = next((k for k in ("from", "what") if idx < len(vrows) and same(vrows[idx][k])), "")
+                    if part and idx < len(rows):
+                        return rows[idx][part]
+                elif field in ("to", "system") and (field == "to" or n["type"] != "work"):
+                    names, vnames = _names(x.get(field)), _names(v.get(field))
+                    if idx < len(names) and idx < len(vnames) and (n["type"] == "work" or same(vnames[idx])):
+                        return names[idx]
+                elif field in ("input", "output") and n["type"] != "work" and same(v.get(field)):
+                    return x.get(field) or seen_as
+        return seen_as
+
+    def is_party(i, n):
+        """人・部署の箱か（スイムレーンで、人・部署の列に置く箱。graph_lanes と同じ見分け方）"""
+        if n["type"] == "work":
+            return True
+        if n.get("group") or i in d.place_boxes or n["cls"] != "source":
+            return False
+        return is_actor_name(n["text"]) or any(m["type"] == "work" and normalize_text(m.get("who")) == normalize_text(n["text"]) for m in d.nodes.values())
+
+    def doer(x):
+        w = (x.get("who") or "").strip()
+        return "" if w in _SELF_WHO else normalize_text(w)
+
+    def merge_steps(xb, xa):
+        """手順 xb を、手順 xa にまとめる（xa の文と「だれが」はそのまま。xb の受け取るもの・使うもの・できるもの・渡す相手を、xa に足す）"""
+        if doer(xa) != doer(xb):
+            refuse("だれがやるかがちがう手順は、まとめられません（先に、同じ列へ動かしてください）")
+        oa, ob = (xa.get("output") or "").strip(), (xb.get("output") or "").strip()
+        if oa and ob and not same_info_box(oa, ob):
+            refuse(f"どちらの手順にも「できるもの」があります（「{_short(oa)}」と「{_short(ob)}」）。1つの手順でできるものは1つなので、先にどちらかの線を消してください")
+        inner = lambda r: step_ref_no(r["from"]) in (xa["no"], xb["no"])  # まとめる2つの手順のあいだの受け渡し（1つの手順の中のことになる）
+        before = step_receives(xa)
+        rows = [r for r in before if not inner(r)]
+        for r in step_receives(xb):
+            if not inner(r) and not any(normalize_text(r["from"]) == normalize_text(k["from"]) and normalize_text(r["what"]) == normalize_text(k["what"]) for k in rows):
+                rows.append(r)
+        if len(rows) > FLOW_RECEIVE_LIMIT:
+            refuse(f"まとめると、受け取るものが {FLOW_RECEIVE_LIMIT} つより多くなります。先に、いらない受け取りの線を消してください")
+        union = lambda a, b: "、".join(OrderedDict((normalize_text(v), v) for v in _names(a) + _names(b)).values())
+        whats = lambda recs: "、".join(r["what"] for r in recs if r["what"])
+        tied = lambda x: (x.get("input") or "") == whats(step_receives(x))  # 「元になる情報」が、受け取るものの「何を」をつないだもの（_set_receive と同じ）
+        extra = "" if tied(xb) else xb.get("input")  # xb の、受け取るものとは別に書いた「元になる情報」
+        xa["input"] = union(whats(rows) if tied(xa) else xa.get("input"), extra)
+        xa["receive"] = rows
+        xa["system"] = union(xa.get("system"), xb.get("system"))
+        xa["output"] = oa or ob
+        if (xb.get("to") or "").strip():
+            xa["to"] = union(xa.get("to"), xb.get("to"))
+            for k in ("how", "use"):
+                xa[k] = (xa.get(k) or "").strip() or (xb.get(k) or "").strip()
+        xa["how_from"] = (xa.get("how_from") or "").strip() or (xb.get("how_from") or "").strip()
+        xa["na"] = [k for k in xa.get("na") or [] if k in (xb.get("na") or [])]  # 片方の手順にある要素は、まとめた手順にある
+        for x in steps:  # ほかの手順の、xb から受け取っていたもの（「手順3」）は、xa から受け取る
+            for r in x.get("receive") or []:
+                if x is not xa and isinstance(r, dict) and step_ref_no(r.get("from")) == xb["no"]:
+                    r["from"] = f"手順{xa['no']}"
+        drops.append(xb)
+        notes.append(lambda: f"「{_short(xb.get('action'))}」の手順を、手順{name(xa)}にまとめました")
+
+    def merge(i, into):
+        """箱を重ねて1つにまとめた（i の箱を、下の箱 into にまとめる）。手順どうしは1つの手順に、ファイル・システムどうし・人・部署どうしは、into の名前にそろえる"""
+        xa, xb = step_at(into), step_at(i)
+        if i == into or (xa is not None and xa is xb):
+            refuse("同じ箱です")
+        if (xa is None) != (xb is None):
+            refuse("手順の箱と、ほかの箱は、まとめられません")
+        if xa is not None:
+            merge_steps(xb, xa)
+            return
+        a, b = d.nodes.get(into), d.nodes.get(i)
+        if a is None or b is None:
+            refuse("図が変わっていました。もう一度お試しください")
+        if (into in d.place_boxes) != (i in d.place_boxes):
+            refuse("置き場所（共有フォルダ・システムなど）の箱と、ファイルの箱は、まとめられません")
+        if is_party(into, a) != is_party(i, b):
+            refuse("人・部署の箱と、ファイル・システムの箱は、まとめられません")
+        if a["type"] != b["type"]:
+            refuse(MERGE_GIVE_TAKE)
+        old, text = real_name(i), real_name(into)
+        if not text.strip():
+            refuse("相手の分からない箱には、まとめられません")
+        if b["type"] == "work":
+            party(i, text, False, "")  # 渡す相手を、下の箱の人・部署にする
+            use = next((orig[no].get("use") for (s, t), its in d.origins.items() if into in (s, t) for no, field, _k in its
+                        if field == "to" and orig.get(no) is not None and (orig[no].get("use") or "").strip()), "")
+            for x in moved_to:  # 使いみちも下の箱と同じにする（使いみちがちがうと、同じ相手でも別の箱になる）。ほかの相手にも渡している手順は、そのまま
+                if use and len(_names(x.get("to"))) == 1:
+                    x["use"] = use
+        else:
+            rename(i, text)  # 受け取り元・ファイル・システムの名前を、下の箱の名前にする（同じ名前の箱は、図で1つになる）
+        if normalize_text(old) != normalize_text(text):
+            notes[-1] = f"「{_short(old)}」を「{_short(text)}」にまとめました"
+        else:  # 同じ名前の箱（使いみち・置き場所がちがう）
+            notes[-1] = f"「{_short(text)}」に渡す箱を、1つにまとめました" if b["type"] == "work" else f"「{_short(text)}」の箱を、1つにまとめました"
+
     def set_method(a, b, method):
         how = (vocab_label("methods", method) if method and method != "-" else "") or ""
         hit = False
@@ -5240,6 +5352,8 @@ def flow_edit(steps, vsteps, ops, d, limit=20, renamed=None):
             set_method(text_of(op, "a"), text_of(op, "b"), text_of(op, "method"))
         elif kind == "party":
             party(text_of(op, "id"), text_of(op, "name"), bool(op.get("me")), text_of(op, "lane"))
+        elif kind == "merge":
+            merge(text_of(op, "id"), text_of(op, "into"))
     for op in ops:
         kind = op.get("kind")
         if kind == "reverse":
@@ -13256,7 +13370,7 @@ document.addEventListener("click", function (e) {
      data-lane-order="{{ settings.get('lane_order') or '[]' }}" data-lane-save="{{ url_for('bizmap.api_lane_order') }}">
   <div class="fe-toolbar">
     <div class="fe-title">
-      <strong>{{ C.tab('admin_bizmap') }}</strong> <span class="text-muted">— {{ scope_label }}</span>{{ C.tip("操作:\n「レーン」: 閲覧の業務マップと同じ、Gr・役割ごとの列（スイムレーン）に並べる。箱は列と段に自動で並ぶ（ホイールで上下に動く。Ctrl を押しながらで拡大・縮小。列の見出しをつまむと、列を並べ替える）。箱をつまんでほかの列の上で離すと、その列へ動かす（相手の作業の箱は「だれ」が、受け取り元の人・部署の箱は名前が、その列の人・部署・Gr・役割になる。登録した業務の箱とファイル・システムの箱は動かせない。いま離すと入る列は点線、入れない列は赤い点線で囲む）。箱を自由に並べるときは「レーン」を外す\n箱をつまんで動かす（「レーン」を外したとき。何もない所をつまむと画面が動く。ホイールで拡大・縮小）\n箱のふちの ● から引っぱると線を引く（相手の箱の上で離す。何もない所で離すと、そこに新しい箱ができる）\n線をクリックして、端の ● をつまむと別の箱につなぎ替える\n箱をダブルクリックで名前を直す。何もない所をダブルクリックで箱を足す\n箱や線をクリックして Delete で消す\n箱をクリックして ⚙ で種類・だれ・媒体・色。線をクリックで方法・引き継ぎ方・向き\nShift を押しながらつまむと、まとめて選ぶ\n作業どうしは仕事の流れ、作業と情報は情報の流れ。情報どうしは結べません") }}
+      <strong>{{ C.tab('admin_bizmap') }}</strong> <span class="text-muted">— {{ scope_label }}</span>{{ C.tip("操作:\n「レーン」: 閲覧の業務マップと同じ、Gr・役割ごとの列（スイムレーン）に並べる。箱は列と段に自動で並ぶ（ホイールで上下に動く。Ctrl を押しながらで拡大・縮小。列の見出しをつまむと、列を並べ替える）。箱をつまんでほかの列の上で離すと、その列へ動かす（相手の作業の箱は「だれ」が、受け取り元の人・部署の箱は名前が、その列の人・部署・Gr・役割になる。登録した業務の箱とファイル・システムの箱は動かせない。いま離すと入る列は点線、入れない列は赤い点線で囲む）。箱を自由に並べるときは「レーン」を外す\n箱をつまんで動かす（「レーン」を外したとき。何もない所をつまむと画面が動く。ホイールで拡大・縮小）\n箱をほかの箱の上で離すと、2つを1つにまとめる（離した箱の線を、下の箱につなぎ直す。作業どうし・情報どうしだけ。登録した業務どうしはまとめない。いま離すとまとめる箱は点線、まとめられない箱は赤い点線で囲む。Ctrl+Z で戻せる）\n箱のふちの ● から引っぱると線を引く（相手の箱の上で離す。何もない所で離すと、そこに新しい箱ができる）\n線をクリックして、端の ● をつまむと別の箱につなぎ替える\n箱をダブルクリックで名前を直す。何もない所をダブルクリックで箱を足す\n箱や線をクリックして Delete で消す\n箱をクリックして ⚙ で種類・だれ・媒体・色。線をクリックで方法・引き継ぎ方・向き\nShift を押しながらつまむと、まとめて選ぶ\n作業どうしは仕事の流れ、作業と情報は情報の流れ。情報どうしは結べません") }}
       <span id="fe-status" class="fe-status text-muted"></span>
     </div>
     <div class="fe-buttons">
@@ -15598,7 +15712,7 @@ document.addEventListener("click", function (e) {
       <div id="rq-intake" class="rq-intake d-none">
         <div class="rq-flowpane" id="rq-flowpane">
           <div class="rq-flowhead">
-            <span class="rq-flowtitle"><span id="rq-flow-title">流れ図</span>{{ C.tip("流れ図は、人・部署ごとの列（レーン）に分けて、手順を上から下へ並べます。左の列がシステム・ファイル、そのとなりが自分の Gr・役割、右が相手です。太い線は仕事の流れ、青い線は情報の流れです（「レーン」を押すと、自由な並びと切り替わります。列が多いときは、会話との境目を右へ動かすと列が増えます）。" ~ ("列の見出しをつまんで左右に動かすと、列を並べ替えられます（並びは業務マップと同じで、全員の画面に同じに出ます。「システム・ファイル」か Gr・役割の列の見出しをダブルクリックすると、もとの並びに戻ります）。" if current_user else "") ~ "\n流れ図は、図の上で自由に直せます（直した内容は、手順と会話にも入ります）。\n箱をつまんで動かす（何もない所をつまむと図が動く。Ctrl を押しながらホイールで拡大・縮小）\n箱をほかの列の上で離すと、その列へ動かす（手順の箱は、その人・部署がやる手順に。相手の箱は、渡す相手・受け取り元がその人・部署に。いま離すと入る列は点線、入れない列は赤い点線で囲む）\n人・部署の列の見出しをダブルクリックすると、列の名前を直す（登録してある Gr・役割の列と「システム・ファイル」は直せません）\n箱のふちの ● から引っぱると線を引く（相手の箱の上で離す。何もない所で離すと、そこに新しい箱ができる）\n線を押すと、向きを反転・渡し方を直す・消す。線の端の ● をつまむと、つなぎ替える\n番号つきの箱を押すと、図の上に入力欄が出る（だれが・受け取るもの・渡す相手まで直せる）\n情報の箱はダブルクリックで名前を直す。箱を選んで ✕（か Delete）で消す\n何もない所をダブルクリックすると、箱を足す。「＋ 手順」「＋ 情報」でも足せる\n「整える」で、箱を並べ直す。「元に戻す」で、ひとつ前の流れに戻す\n手順の左の ⋮⋮ をつまんで上下に動かしても、順番を入れ替えられます。\n流れ図と会話の境目を左右に動かすと、幅を変えられます。") }}</span>
+            <span class="rq-flowtitle"><span id="rq-flow-title">流れ図</span>{{ C.tip("流れ図は、人・部署ごとの列（レーン）に分けて、手順を上から下へ並べます。左の列がシステム・ファイル、そのとなりが自分の Gr・役割、右が相手です。太い線は仕事の流れ、青い線は情報の流れです（「レーン」を押すと、自由な並びと切り替わります。列が多いときは、会話との境目を右へ動かすと列が増えます）。" ~ ("列の見出しをつまんで左右に動かすと、列を並べ替えられます（並びは業務マップと同じで、全員の画面に同じに出ます。「システム・ファイル」か Gr・役割の列の見出しをダブルクリックすると、もとの並びに戻ります）。" if current_user else "") ~ "\n流れ図は、図の上で自由に直せます（直した内容は、手順と会話にも入ります）。\n箱をつまんで動かす（何もない所をつまむと図が動く。Ctrl を押しながらホイールで拡大・縮小）\n箱をほかの列の上で離すと、その列へ動かす（手順の箱は、その人・部署がやる手順に。相手の箱は、渡す相手・受け取り元がその人・部署に。いま離すと入る列は点線、入れない列は赤い点線で囲む）\n箱をほかの箱の上で離すと、2つを1つにまとめる（手順どうしは1つの手順に。ファイル・システムどうし、人・部署どうしは、下の箱の名前にそろえる。いま離すとまとめる箱は点線、まとめられない箱は赤い点線で囲む）\n人・部署の列の見出しをダブルクリックすると、列の名前を直す（登録してある Gr・役割の列と「システム・ファイル」は直せません）\n箱のふちの ● から引っぱると線を引く（相手の箱の上で離す。何もない所で離すと、そこに新しい箱ができる）\n線を押すと、向きを反転・渡し方を直す・消す。線の端の ● をつまむと、つなぎ替える\n番号つきの箱を押すと、図の上に入力欄が出る（だれが・受け取るもの・渡す相手まで直せる）\n情報の箱はダブルクリックで名前を直す。箱を選んで ✕（か Delete）で消す\n何もない所をダブルクリックすると、箱を足す。「＋ 手順」「＋ 情報」でも足せる\n「整える」で、箱を並べ直す。「元に戻す」で、ひとつ前の流れに戻す\n手順の左の ⋮⋮ をつまんで上下に動かしても、順番を入れ替えられます。\n流れ図と会話の境目を左右に動かすと、幅を変えられます。") }}</span>
             <span class="rq-flowhead-right"><button type="button" class="btn btn-sm rq-step-add d-none" id="rq-step-add" title="手順を足す（図の上に入力欄が出ます）"><i class="bi bi-plus-lg"></i> 手順</button><button type="button" class="btn btn-sm rq-step-add rq-fe-tool d-none" id="fe-add-info" title="情報（ファイル・帳票・相手など）の箱を足す"><i class="bi bi-plus-lg"></i> 情報</button><button type="button" class="btn btn-link btn-sm rq-undo rq-lane rq-fe-tool d-none" id="fe-lane" aria-pressed="true" title="人・部署ごとの列（スイムレーン）に並べる。もう一度押すと、自由な並びに戻す"><i class="bi bi-layout-three-columns"></i> レーン</button><button type="button" class="btn btn-link btn-sm rq-undo rq-fe-tool d-none" id="fe-layout" title="箱を並べ直して、全体を出す"><i class="bi bi-grid-3x2-gap"></i> 整える</button><button type="button" class="btn btn-link btn-sm rq-undo d-none" id="rq-undo"><i class="bi bi-arrow-counterclockwise"></i> 元に戻す</button><button type="button" class="btn btn-link btn-sm rq-replay d-none" id="rq-replay"><i class="bi bi-play-fill"></i> 最初から見る</button><span class="rq-stepcount" id="rq-stepcount">手順 0</span></span>
           </div>
           <div class="rq-flowwrap">
@@ -16975,10 +17089,11 @@ document.addEventListener("DOMContentLoaded", function () {
   function endGesture() {
     var g = gesture;
     gesture = null;
-    els.container.classList.remove("fe-panning", "fe-moving", "fe-lane-moving", "fe-deny");
+    els.container.classList.remove("fe-panning", "fe-moving", "fe-lane-moving", "fe-deny", "fe-merging");
     els.selection.style.display = "none";
     if (g && g.kind === "lane" && g.moved) drawLanes();  // 列を動かしていた: 列の写しと、入る場所の印を消す
     if (laneAim || laneDeny) { laneAim = laneDeny = null; drawLanes(); }  // 箱を動かしていた: 入る列・入れない列の印を消す
+    if (mergeAim) { mergeAim = null; markMerge(null); }  // 箱を動かしていた: まとめる箱・まとめられない箱の印を消す
     if (g && g.kind === "reattach") {
       els.canvas.classList.remove("fe-linking");
       els.temp.innerHTML = "";
@@ -17346,8 +17461,10 @@ document.addEventListener("DOMContentLoaded", function () {
         var n = nodeById(id);
         if (n) { n.x = Math.round(g.origin[id].x + dx); n.y = Math.round(g.origin[id].y + dy); }
       });
-      laneAimOf(g.moved ? g : null);  // スイムレーン: いま離すと入る、ほかの列・入れない列（drawEdges が列を描き直すときに、印を付ける）
-      els.container.classList.toggle("fe-deny", !!laneDeny);
+      var mg = g.moved ? mergeAimOf(g, e.clientX, e.clientY) : null;  // ほかの箱の上: 離すと、その箱にまとめる（列へは動かさない）
+      laneAimOf(g.moved && !mg ? g : null);  // スイムレーン: いま離すと入る、ほかの列・入れない列（drawEdges が列を描き直すときに、印を付ける）
+      els.container.classList.toggle("fe-deny", !!laneDeny || !!(mg && mg.bad));
+      els.container.classList.toggle("fe-merging", !!mg);  // 動かしている箱を薄くして、下の箱の印を見せる
       updateNodePositions(Object.keys(g.origin));
       drawEdges();
     } else if (g && g.kind === "pan") {
@@ -17385,8 +17502,10 @@ document.addEventListener("DOMContentLoaded", function () {
     var g = gesture;
     if (!g) return;
     if (g.kind === "move") {
+      var mg = g.moved ? mergeAim : null;
       endGesture();
-      if (g.moved) { if (HOSTED) { if (!laneShift(g) && host) host.dragged(); } else if (freePos) editShift(g); else pushHistory(); }  // 聞き取りの図: ほかの列の上で離したら、その列へ動かす。動かしただけなら、位置を覚えるだけ。編集画面のスイムレーン: editShift
+      if (mg) mergeDrop(g, mg);  // ほかの箱の上で離した: その箱にまとめる
+      else if (g.moved) { if (HOSTED) { if (!laneShift(g) && host) host.dragged(); } else if (freePos) editShift(g); else pushHistory(); }  // 聞き取りの図: ほかの列の上で離したら、その列へ動かす。動かしただけなら、位置を覚えるだけ。編集画面のスイムレーン: editShift
       else if (HOSTED && host && !e.shiftKey) host.nodeClick(g.id);  // 動かさずに離した = 箱を押した
       return;
     }
@@ -18154,6 +18273,99 @@ document.addEventListener("DOMContentLoaded", function () {
       if (m && OWN_CLS.indexOf(m.cls) >= 0 && m.group_title) hit = m.group_title;
     });
     return hit;
+  }
+  // ---------- 箱を重ねて1つにまとめる: 箱をつまんで、ほかの箱の上で離すと、その箱（下の箱）にまとめる ----------
+  // 業務マップの編集画面: 離した箱の線を下の箱につなぎ直して、離した箱は消す（Ctrl+Z で戻せる）。登録した業務の箱は消さない（登録した業務を重ねたら、下の箱のほうをまとめる）
+  // 聞き取りの流れ図: サーバーが手順に書き戻す（手順どうしは1つの手順に、ファイル・システムどうし・人・部署どうしは、下の箱の名前にそろえる）
+  var mergeAim = null;  // 箱を動かしているあいだ: いま離すとまとめる箱 { id, bad: まとめられない理由（まとめられるなら ""）}
+  var REG_CLS = ["task", "done", "hold", "abolished"];  // 業務マップの、登録した業務の箱（まとめて消さない）
+  function mergeCan() { return !MAPVIEW && (!HOSTED || !!(host && host.party)); }
+  // まとめる・まとめられる箱か（聞き取りの図で手で足して、まだ手順に入っていない箱・出していない箱は、まとめない）
+  function mergeable(n) { return !!n && !n.ghost_on && !hiddenNode(n) && !(HOSTED && n.source === "manual"); }
+  // ポインターの下の、動かしている箱でない箱の id（1つだけ動かしているときだけ）
+  function mergeTargetAt(g, x, y) {
+    var ids = Object.keys(g.origin);
+    if (ids.length !== 1 || !document.elementsFromPoint) return null;
+    var hit = document.elementsFromPoint(x, y);
+    for (var i = 0; i < hit.length; i++) {
+      var el = hit[i].closest ? hit[i].closest(".fe-node") : null;
+      if (el && els.nodes.contains(el) && ids.indexOf(el.dataset.id) < 0) return el.dataset.id;
+    }
+    return null;
+  }
+  // a（動かしている箱）を b（下の箱）にまとめられない理由（まとめられるなら ""）。最後はサーバーが確かめる（聞き取りの図）
+  function mergeError(a, b) {
+    if (HOSTED) {
+      if (!!a.step !== !!b.step) return "手順の箱と、ほかの箱は、まとめられません";
+      if (a.step) return laneKey(a) === laneKey(b) ? "" : "だれがやるかがちがう手順は、まとめられません（先に、同じ列へ動かしてください）";
+      if ((laneKey(a) === "things") !== (laneKey(b) === "things")) return "人・部署の箱と、ファイル・システムの箱は、まとめられません";
+      return typeOf(a) === typeOf(b) ? "" : "受け取り元の箱と、渡す相手の箱は、まとめられません（同じ人・部署にするときは、箱をその人・部署の列へ動かしてください）";
+    }
+    if (typeOf(a) !== typeOf(b)) return "作業の箱と情報の箱は、まとめられません";
+    if (REG_CLS.indexOf(a.cls) >= 0 && REG_CLS.indexOf(b.cls) >= 0) return "登録した業務どうしは、まとめられません（別々に登録された業務です）";
+    if (typeOf(a) === "info" && !!a.person !== !!b.person) return "人・部署の箱と、ファイル・システムの箱は、まとめられません";
+    return "";
+  }
+  function clipText(text, n) { text = String(text || "").replace(/\s+/g, " ").trim(); return text.length > n ? text.slice(0, n) + "…" : text; }
+  // 案内に出す箱の名前（相手の作業の箱は、だれと使いみちで。同じ使いみちの、ちがう相手の箱を見分ける）
+  function boxName(n) {
+    var who = typeOf(n) === "work" && !n.step && OWN_CLS.indexOf(n.cls) < 0 ? String(n.who || "").split("\n")[0].trim() : "";
+    return who && normText(who) !== normText(n.text) ? clipText(who, 12) + "：" + clipText(n.text, 14) : clipText(n.text, 18);
+  }
+  // 箱を動かしているあいだ: ポインターの下の箱を、まとめる箱（点線）・まとめられない箱（赤い点線）にする。戻り値は mergeAim
+  function mergeAimOf(g, x, y) {
+    var a = nodeById(g.id), t = mergeCan() && mergeable(a) ? mergeTargetAt(g, x, y) : null, b = t ? nodeById(t) : null;
+    var aim = mergeable(b) ? { id: t, bad: mergeError(a, b) } : null;
+    if ((aim ? aim.id + "|" + aim.bad : "") !== (mergeAim ? mergeAim.id + "|" + mergeAim.bad : "")) markMerge(aim);
+    mergeAim = aim;
+    return aim;
+  }
+  function markMerge(aim) {
+    els.nodes.querySelectorAll(".fe-merge-ok, .fe-merge-bad").forEach(function (el) { el.classList.remove("fe-merge-ok", "fe-merge-bad"); });
+    var el = aim ? nodeEl(aim.id) : null, b = aim ? nodeById(aim.id) : null;
+    if (el) el.classList.add(aim.bad ? "fe-merge-bad" : "fe-merge-ok");
+    setMode(b ? aim.bad || "離すと、「" + boxName(b) + "」に1つにまとめます" : "");
+  }
+  // 動かした箱を、元の位置に戻す
+  function mergeBack(g) {
+    var ids = Object.keys(g.origin);
+    ids.forEach(function (id) { var n = nodeById(id); if (n) { n.x = g.origin[id].x; n.y = g.origin[id].y; } });
+    updateNodePositions(ids);
+    drawEdges();
+  }
+  // ほかの箱の上で離した: まとめられなければ、元の位置に戻して理由を出す
+  function mergeDrop(g, mg) {
+    if (mg.bad) { mergeBack(g); flash(mg.bad, 6000); return; }
+    if (HOSTED) { host.party([{ kind: "merge", id: g.id, into: mg.id }], function () { mergeBack(g); }); return; }
+    editMerge(g.id, mg.id);
+  }
+  // 業務マップの編集画面: 2つの箱を1つにまとめる（消す箱の線を、残す箱につなぎ直す。同じ線・逆向きの線がもうあれば、足さない）
+  function editMerge(dragId, targetId) {
+    var a = nodeById(dragId), b = nodeById(targetId);
+    if (!a || !b) return;
+    var keep = b, gone = a;
+    if (REG_CLS.indexOf(a.cls) >= 0 && REG_CLS.indexOf(b.cls) < 0) { keep = a; gone = b; keep.x = b.x; keep.y = b.y; }  // 登録した業務を重ねた: 登録した業務を残して、下の箱の場所に置く
+    var have = {}, add = [];
+    G.edges.forEach(function (e) { if (e.from !== gone.id && e.to !== gone.id) have[tailOf(e) + ">" + headOf(e)] = true; });
+    G.edges.forEach(function (e) {
+      if (e.from !== gone.id && e.to !== gone.id) return;
+      var t = tailOf(e) === gone.id ? keep.id : tailOf(e), h = headOf(e) === gone.id ? keep.id : headOf(e);
+      if (t === h || have[t + ">" + h] || have[h + ">" + t] || edgeById(t + "->" + h)) return;  // 同じ線・逆向きの線がもうある（手で引くときと同じく、逆向きの線は足さない）
+      have[t + ">" + h] = true;
+      var m = manualEdge(t, h, e.type);
+      ["label", "method", "handoff", "note"].forEach(function (k) { m[k] = e[k] || ""; });
+      ["show_method", "inferred", "label_edited", "method_edited", "handoff_edited"].forEach(function (k) { m[k] = !!e[k]; });
+      unsuppressEdge(m.id);
+      add.push(m);
+    });
+    dropNode(gone.id);
+    G.edges = G.edges.concat(add);
+    if (editingId === gone.id) editingId = null;
+    selected = [keep.id];
+    closePopovers();
+    renderAll();
+    pushHistory();  // スイムレーンでは、列と段に並べ直して、履歴に入れる
+    flash("「" + boxName(gone) + "」を「" + boxName(keep) + "」にまとめました（Ctrl+Z で戻せます）", 4000);
   }
   // ---------- 列の名前を直す（聞き取りの流れ図）: 人・部署の列の見出しをダブルクリックすると、名前を直せる（管理者が登録した Gr・役割の列と「システム・ファイル」は直せない） ----------
   var LANE_NAME_TIP = "ダブルクリックすると、名前を直せます", laneEdit = null;  // laneEdit: 名前を直している列 { key, input, close }
@@ -20587,6 +20799,9 @@ body.rq-resizing { cursor: col-resize; user-select: none; }
 .fe-lane-drop { fill: var(--ui-accent); }
 .fe-lane.fe-lane-aim { stroke: var(--ui-accent); stroke-width: 2.5px; stroke-dasharray: 7 5; fill: var(--ui-accent-soft); }  /* 箱を動かしているあいだ: いま離すと入る列 */
 .fe-lane.fe-lane-deny { stroke: var(--c-red); stroke-width: 2.5px; stroke-dasharray: 4 4; fill: var(--ui-red-soft); }  /* 箱を動かしているあいだ: 入れない列（離すと、元に戻る） */
+.fe-node.fe-merge-ok { outline: 3px dashed var(--ui-accent); outline-offset: 4px; box-shadow: 0 0 0 9px var(--ui-accent-soft); }  /* 箱を動かしているあいだ: いま離すと、この箱にまとめる */
+.fe-node.fe-merge-bad { outline: 3px dashed var(--c-red); outline-offset: 4px; box-shadow: 0 0 0 9px var(--ui-red-soft); }  /* 箱を動かしているあいだ: この箱にはまとめられない（離すと、元に戻る） */
+.fe-container.fe-merging .fe-node.fe-selected { opacity: 0.5; }  /* ほかの箱の上: 動かしている箱を薄くして、下の箱の印を見せる */
 .fe-lane-head.fe-lane-name { pointer-events: auto; cursor: pointer; }  /* ダブルクリックで名前を直せる列の見出し */
 .fe-lane-head.fe-lane-grab.fe-lane-name { cursor: grab; }
 .fe-lane-input { position: absolute; z-index: 30; box-sizing: border-box; padding: 0 6px; border: 2px solid var(--ui-accent); border-radius: 9px; background: var(--ui-surface); color: var(--ui-text); font-size: 12.5px; font-weight: 700; text-align: center; outline: none; }
@@ -21442,7 +21657,7 @@ body.rq-step-dragging, body.rq-step-dragging * { cursor: grabbing !important; us
       addNote("✎ " + note);
     }
     redrawSteps();
-    if ((ops || []).some(function (o) { return o.kind === "party"; })) c.pinned = false;  // 箱をほかの列へ動かした・列の名前を直した: 列が変わるので、全体を並べ直す
+    if ((ops || []).some(function (o) { return o.kind === "party" || o.kind === "merge"; })) c.pinned = false;  // 箱をほかの列へ動かした・列の名前を直した・箱を重ねてまとめた: 列や箱が変わるので、全体を並べ直す
     drawFlow(c.graph, { used: j.used || [] });
     $("rq-replay").classList.toggle("d-none", !c.view.steps.length);
     return true;  // 反映できた（できなかったときは、何も返さない）
